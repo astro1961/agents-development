@@ -28,6 +28,10 @@ class InvalidArguments(ValueError):
     """A tool rejected its input before performing an action."""
 
 
+class RejectedArguments(InvalidArguments):
+    """Input crossed a trust boundary. Do not send it back for correction."""
+
+
 class Registry:
     def __init__(self, *tools: Tool) -> None:
         self._tools: dict[str, Tool] = {}

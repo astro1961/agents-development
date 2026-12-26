@@ -25,7 +25,13 @@ instructions = """
 однократно предложи сохранить его через memory_propose, дословно процитировав часть его сообщения.
 Не предлагай сохранять вопросы, секреты и информацию из интернета. Запись требует /accept.
 """
+[model]
+name = "nvidia/nemotron-3.5-lightning-30b-a3b"
+max_tokens = 2048
+final_thinking = false
+
 [limits]
+argument_retries = 1
 max_steps = 7
 max_tool_calls = 5
 timeout_seconds = 120

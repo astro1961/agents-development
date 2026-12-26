@@ -194,7 +194,7 @@ class Session:
                     [
                         o.result
                         for o in observations
-                        if o.call.name in {"web_search", "web_extract"}
+                        if not o.error and o.call.name in {"web_search", "web_extract"}
                     ],
                     ensure_ascii=False,
                 )
@@ -206,9 +206,22 @@ class Session:
                     "Без URL и вызовов инструментов."
                 )
                 return Request(
-                    instructions, self._history.turns(), question, (), (), final_only=True
+                    instructions,
+                    self._history.turns(),
+                    question,
+                    (),
+                    (),
+                    final_only=True,
+                    model=self.profile.model,
                 )
-        return Request(instructions, self._history.turns(), question, tools, observations)
+        return Request(
+            instructions,
+            self._history.turns(),
+            question,
+            tools,
+            observations,
+            model=self.profile.model,
+        )
 
     def reuse_observation(self, call: ToolCall, observations: list[Observation]) -> bool:
         """Stop collecting evidence when the model requests the same read again."""

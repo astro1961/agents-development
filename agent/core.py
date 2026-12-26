@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 from .harness import Session
 from .observability import LOG
-from .providers import Answer, Observation, Provider, ProviderFailure
-from .tools import InvalidArguments, ToolCall, ToolFailure
+from .providers import Answer, Decision, Observation, Provider, ProviderFailure, ToolBatch
+from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ def run_task(
     limits = session.profile.limits
     started = time.monotonic()
     deadline = started + limits.timeout_seconds
-    steps = calls = 0
+    steps = calls = repairs = 0
     observations: list[Observation] = []
 
     def remaining() -> float:
@@ -56,7 +56,7 @@ def run_task(
         while steps < limits.max_steps:
             phase = "provider"
             if initial is not None:
-                reply: Answer | ToolCall = initial
+                reply: Decision = initial
                 initial = None
             else:
                 request = session.request(question, tuple(observations))
@@ -72,39 +72,58 @@ def run_task(
                 if text is None:
                     continue
                 return finish("ok", text)
-            if not isinstance(reply, ToolCall) or not isinstance(reply.name, str):
+            batch = reply.calls if isinstance(reply, ToolBatch) else (reply,)
+            if not batch or any(
+                not isinstance(c, ToolCall) or not isinstance(c.name, str) for c in batch
+            ):
                 return finish("invalid_response")
-
-            # A tool may only run if another step remains to interpret its result.
             if steps == limits.max_steps:
                 return finish("step_limit")
-            if session.reuse_observation(reply, observations):
-                continue
-            if calls >= limits.max_tool_calls:
+            if len(batch) > limits.max_tool_calls - calls:
                 return finish("tool_limit")
-            phase = "tool"
-            try:
-                tool = session.resolve(reply)
-            except LookupError:
-                return finish("unknown_tool")
-            except PermissionError:
-                return finish("forbidden_tool")
-            LOG.debug("tool_call", extra={"tool_calls": calls + 1})
-            timeout = remaining()
-            calls += 1
-            before = time.monotonic() if on_tool else 0
-            text = tool.execute(reply.arguments, timeout)
-            remaining()
-            if on_tool:
-                on_tool(reply, time.monotonic() - before)
-            if not isinstance(text, str):
-                return finish("tool_error")
-            if len(text) > limits.max_result_chars:
-                return finish("result_too_large")
-            observation = Observation(reply, text)
-            if observation in observations:
-                return finish("no_progress")
-            observations.append(observation)
+            group = steps if len(batch) > 1 else None
+            for call in batch:
+                if session.reuse_observation(call, observations):
+                    break
+                phase = "tool"
+                try:
+                    try:
+                        tool = session.resolve(call)
+                    except LookupError:
+                        return finish("unknown_tool")
+                    except PermissionError:
+                        return finish("forbidden_tool")
+                    LOG.debug("tool_call", extra={"tool_calls": calls + 1})
+                    timeout = remaining()
+                    calls += 1
+                    before = time.monotonic() if on_tool else 0
+                    text = tool.execute(call.arguments, timeout)
+                    remaining()
+                except InvalidArguments as exc:
+                    if (
+                        isinstance(exc, RejectedArguments)
+                        or repairs >= limits.argument_retries
+                        or steps + 1 >= limits.max_steps
+                        or calls >= limits.max_tool_calls
+                    ):
+                        return finish("invalid_arguments")
+                    repairs += 1
+                    LOG.warning("tool_arguments_retry")
+                    hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                    observations.append(
+                        Observation(call, hint[: limits.max_result_chars], group, error=True)
+                    )
+                    continue
+                if on_tool:
+                    on_tool(call, time.monotonic() - before)
+                if not isinstance(text, str):
+                    return finish("tool_error")
+                if len(text) > limits.max_result_chars:
+                    return finish("result_too_large")
+                observation = Observation(call, text, group)
+                if observation in observations:
+                    return finish("no_progress")
+                observations.append(observation)
     except (ProviderFailure, ToolFailure) as exc:
         return finish(exc.status)
     except InvalidArguments:

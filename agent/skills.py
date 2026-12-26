@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .observability import LOG
 from .storage import MemoryErrorLocal, private_dir, profile_path, read_md
-from .tools import InvalidArguments, Tool, ToolSpec
+from .tools import RejectedArguments, Tool, ToolSpec
 
 _BUILTIN = Path(__file__).with_name("builtin_skills")
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -133,7 +133,7 @@ class Skills:
     def _load(self, args: Mapping[str, str], timeout: float) -> str:
         skill = self.entries.get(args["name"])
         if not self.can_load or not skill:
-            raise InvalidArguments
+            raise RejectedArguments
         self.selected = skill
         self.can_load = False
         LOG.info("skill_selected")

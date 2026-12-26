@@ -15,7 +15,12 @@ tools = [
     "get_stock_levels", "forecast_stockout", "get_problem_products",
 ]
 
+[model]
+name = "nvidia/nemotron-3.5-lightning-30b-a3b"
+max_tokens = 2048
+
 [limits]
+argument_retries = 1
 max_steps = 6
 max_tool_calls = 5
 timeout_seconds = 60

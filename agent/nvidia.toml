@@ -2,5 +2,10 @@ provider = "nvidia"
 instructions = "Отвечай по-русски. Для арифметики используй calculate с выражением из двух чисел и одной операции. Вызывай только один инструмент за шаг. Вакансии вымышленные, всегда отмечай это."
 tools = ["calculate", "search_demo_jobs"]
 
+[model]
+name = "nvidia/nemotron-3.5-lightning-30b-a3b"
+max_tokens = 2048
+
 [limits]
+argument_retries = 1
 timeout_seconds = 60

@@ -26,7 +26,7 @@ from .demo import DemoProvider
 from .harness import Session
 from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
-from .nvidia import MODEL, NVIDIAProvider
+from .nvidia import NVIDIAProvider
 from .observability import LOG
 from .providers import Provider
 from .runtime import open_session
@@ -100,8 +100,12 @@ class Stats:
     requests: int = 0
     measured: int = 0
     tools: int = 0
+    reasoning_chars: int = 0
+    reasoning_tokens: int = 0
 
     def record(self, counts: dict[str, int]) -> None:
+        self.reasoning_chars += counts.get("reasoning_chars", 0)
+        self.reasoning_tokens += counts.get("reasoning_tokens", 0)
         self.context = counts.get("prompt_tokens")
         if self.context is not None and "completion_tokens" in counts:
             self.measured += 1
@@ -147,7 +151,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
 def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -> int:
     profile = session.profile
     cloud = profile.provider == "nvidia"
-    model = MODEL if cloud else "DemoProvider"
+    model = profile.model.name if cloud else "DemoProvider"
     commands = COMMANDS.copy()
     if session.memory:
         commands.update(MEMORY_COMMANDS)
@@ -320,6 +324,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                     f"  ·  с данными о расходе: {stats.measured}/{stats.requests}"
                 )
                 print("  ctx — вход последнего запроса. * — неполные данные.")
+                if stats.reasoning_chars or stats.reasoning_tokens:
+                    print(
+                        f"  Рассуждения по данным API · символов: {stats.reasoning_chars or '—'}"
+                        f" · токенов: {stats.reasoning_tokens or '—'}"
+                    )
         elif line.startswith("/") and not (session.web and line.startswith("/search ")):
             for name, desc in commands.items():
                 print(f"  {name:8}  {desc}")

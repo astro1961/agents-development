@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
 from .storage import SECRET
-from .tools import InvalidArguments, Tool, ToolFailure, ToolSpec
+from .tools import RejectedArguments, Tool, ToolFailure, ToolSpec
 
 
 @dataclass(frozen=True)
@@ -196,7 +196,7 @@ class Web:
     def search(self, args: Mapping[str, str], timeout: float) -> str:
         query = args["query"].strip()
         if len(query) > 512 or not query.isprintable() or SECRET.search(query):
-            raise InvalidArguments
+            raise RejectedArguments
         self.searches += 1
         site = _SITE.search(self.question) or _SITE.search(query)
         domain = site[1].lower() if site else ""
@@ -234,7 +234,7 @@ class Web:
             and ref
             not in [u.rstrip(".,;!?)") for u in re.findall(r'https?://[^\s<>"]+', self.question)]
         ):
-            raise InvalidArguments
+            raise RejectedArguments
         self.extracts += 1
         raw = _tavily(url, timeout, extract=True)
         for row in raw:

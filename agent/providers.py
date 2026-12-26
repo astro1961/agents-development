@@ -1,8 +1,9 @@
 """Provider boundary. No transport or vendor-specific formats in the engine."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
+from .config import Model
 from .tools import ToolCall, ToolSpec
 
 
@@ -16,6 +17,8 @@ class Turn:
 class Observation:
     call: ToolCall
     result: str
+    batch: int | None = field(default=None, compare=False)
+    error: bool = False
 
 
 @dataclass(frozen=True)
@@ -26,11 +29,26 @@ class Request:
     tools: tuple[ToolSpec, ...]
     observations: tuple[Observation, ...]
     final_only: bool = False
+    model: Model = Model()
 
 
 @dataclass(frozen=True)
 class Answer:
     text: str
+
+
+@dataclass(frozen=True)
+class ToolBatch:
+    calls: tuple[ToolCall, ...]
+
+
+Decision = Answer | ToolCall | ToolBatch
+
+
+@dataclass(frozen=True)
+class ResponseInfo:
+    finish_reason: str
+    usage: dict[str, int]
 
 
 class ProviderFailure(Exception):
@@ -39,6 +57,6 @@ class ProviderFailure(Exception):
 
 
 class Provider(Protocol):
-    def complete(self, request: Request, *, timeout: float) -> Answer | ToolCall:
-        """Return one decision within the remaining task budget in seconds."""
+    def complete(self, request: Request, *, timeout: float) -> Decision:
+        """Return the next decision within the remaining task budget in seconds."""
         ...

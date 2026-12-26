@@ -7,6 +7,28 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 DEFAULT_PROFILE = Path(__file__).with_name("default.toml")
+DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str = DEFAULT_MODEL
+    max_tokens: int = 2048
+    temperature: float | None = None
+    thinking: bool | None = None
+    final_thinking: bool | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip() or not self.name.isprintable():
+            raise ValueError("name")
+        if type(self.max_tokens) is not int or self.max_tokens < 1:
+            raise ValueError("max_tokens")
+        if self.temperature is not None and (
+            type(self.temperature) not in (int, float) or not 0 <= self.temperature <= 2
+        ):
+            raise ValueError("temperature")
+        if any(v is not None and type(v) is not bool for v in (self.thinking, self.final_thinking)):
+            raise ValueError("thinking")
 
 
 @dataclass(frozen=True)
@@ -17,11 +39,12 @@ class Limits:
     max_result_chars: int = 4000
     history_turns: int = 4
     history_chars: int = 0
+    argument_retries: int = 0
 
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            minimum = 0 if field.name in {"max_tool_calls", "history_turns", "history_chars"} else 1
+            minimum = 1 if field.name in {"max_steps", "timeout_seconds", "max_result_chars"} else 0
             if type(value) is not int or value < minimum:
                 raise ValueError(field.name)
         if 0 < self.history_chars < 512:
@@ -37,6 +60,7 @@ class Profile:
     toolsets: tuple[str, ...] = ()
     profile_id: str = "default"
     sessions: bool = False
+    model: Model = Model()
 
 
 def _profile_id(path: Path) -> str:
@@ -57,8 +81,12 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
     groups = data.get("toolsets", [])
     sessions = data.get("sessions", False)
     limits = data.get("limits", {})
+    model = data.get("model", {})
     if (
-        data.keys() - {"instructions", "tools", "limits", "provider", "toolsets", "sessions"}
+        data.keys()
+        - {"instructions", "tools", "limits", "provider", "toolsets", "sessions", "model"}
+        or not isinstance(model, dict)
+        or model.keys() - {field.name for field in fields(Model)}
         or type(sessions) is not bool
         or not isinstance(groups, list)
         or any(not isinstance(g, str) or not g for g in groups)
@@ -81,4 +109,5 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         tuple(groups),
         _profile_id(path),
         sessions,
+        Model(**model),
     )

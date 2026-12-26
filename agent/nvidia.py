@@ -6,11 +6,33 @@ from collections.abc import Callable
 from http.client import HTTPResponse, HTTPSConnection
 from typing import Any
 
+from .config import DEFAULT_MODEL
 from .observability import LOG
-from .providers import Answer, ProviderFailure, Request
+from .providers import Answer, Decision, ProviderFailure, Request, ResponseInfo, ToolBatch
 from .tools import ToolCall
 
-MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+MODEL = DEFAULT_MODEL
+
+
+def _tool_messages(request: Request) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    reserved = {o.call.call_id for o in request.observations}
+    used: set[str] = set()
+    for i, item in enumerate(request.observations):
+        call = item.call
+        identifier = call.call_id
+        if not identifier or identifier in used:
+            identifier = f"local_{i + 1}"
+            while identifier in reserved or identifier in used:
+                identifier += "_"
+        used.add(identifier)
+        if item.batch is None or i == 0 or request.observations[i - 1].batch != item.batch:
+            actions: list[dict[str, Any]] = []
+            messages.append({"role": "assistant", "content": None, "tool_calls": actions})
+        function = {"name": call.name, "arguments": json.dumps(dict(call.arguments))}
+        actions.append({"id": identifier, "type": "function", "function": function})
+        messages.append({"role": "tool", "tool_call_id": identifier, "content": item.result})
+    return messages
 
 
 def payload(request: Request) -> dict[str, Any]:
@@ -19,15 +41,22 @@ def payload(request: Request) -> dict[str, Any]:
         messages.append({"role": "user", "content": turn.question})
         messages.append({"role": "assistant", "content": turn.answer})
     messages.append({"role": "user", "content": request.question})
-    for item in request.observations:
-        call = item.call
-        function = {"name": call.name, "arguments": json.dumps(dict(call.arguments))}
-        action = {"id": call.call_id, "type": "function", "function": function}
-        messages.append({"role": "assistant", "content": None, "tool_calls": [action]})
-        messages.append({"role": "tool", "tool_call_id": call.call_id, "content": item.result})
-    body: dict[str, Any] = {"model": MODEL, "messages": messages, "max_tokens": 2048}
-    if request.final_only:
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+    messages.extend(_tool_messages(request))
+    model = request.model
+    body: dict[str, Any] = {
+        "model": model.name,
+        "messages": messages,
+        "max_tokens": model.max_tokens,
+    }
+    if model.temperature is not None:
+        body["temperature"] = model.temperature
+    thinking = (
+        model.final_thinking
+        if request.final_only and model.final_thinking is not None
+        else model.thinking
+    )
+    if thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": thinking}
     if request.tools:
         body["tools"] = [
             {
@@ -48,7 +77,33 @@ def payload(request: Request) -> dict[str, Any]:
     return body
 
 
-def decode(raw: bytes, record: Callable[[dict[str, int]], None] | None = None) -> Answer | ToolCall:
+def _call(call: dict[str, Any]) -> ToolCall:
+    function = call["function"]
+    name, identifier = function["name"], call.get("id")
+    args = json.loads(function["arguments"])
+    if (
+        call["type"] != "function"
+        or not isinstance(args, dict)
+        or not isinstance(name, str)
+        or not name.strip()
+        or (identifier is not None and (not isinstance(identifier, str) or not identifier.strip()))
+    ):
+        raise ProviderFailure("invalid_response")
+    return ToolCall(name, args, identifier)
+
+
+def _reasoning_size(message: dict[str, Any]) -> int:
+    value = message.get("reasoning_content")
+    return len(value) if isinstance(value, str) else 0
+
+
+def decode(
+    raw: bytes,
+    record: Callable[[dict[str, int]], None] | None = None,
+    *,
+    report: Callable[[ResponseInfo], None] | None = None,
+    reasoning_chars: int = 0,
+) -> Decision:
     try:
         data = json.loads(raw)
         usage = data.get("usage") or {}
@@ -57,31 +112,35 @@ def decode(raw: bytes, record: Callable[[dict[str, int]], None] | None = None) -
             for k in ("prompt_tokens", "completion_tokens", "total_tokens")
             if type(usage.get(k)) is int and usage[k] >= 0
         }
+        details = usage.get("completion_tokens_details") or {}
+        tokens = details.get("reasoning_tokens")
+        if type(tokens) is int and tokens >= 0:
+            counts["reasoning_tokens"] = tokens
+        choice = data["choices"][0]
+        message = choice.get("message") or {}
+        reason = choice["finish_reason"]
+        reasoning_chars += _reasoning_size(message)
+        if reasoning_chars:
+            counts["reasoning_chars"] = reasoning_chars
         if record:
             record(counts)
         if counts:
             LOG.info("nvidia_usage", extra=counts)
-        choice = data["choices"][0]
-        message = choice["message"]
+        if report and reason in ("stop", "tool_calls", "length"):
+            report(ResponseInfo(reason, counts))
+        if reason == "length":
+            raise ProviderFailure("output_limit")
         calls = message.get("tool_calls")
-        if not calls and choice["finish_reason"] == "stop":
+        if not calls and reason == "stop":
             answer = message["content"]
             if isinstance(answer, str) and answer.strip():
                 return Answer(answer)
-        if choice["finish_reason"] == "tool_calls" and isinstance(calls, list):
-            (call,) = calls
-            function = call["function"]
-            name, identifier = function["name"], call["id"]
-            args = json.loads(function["arguments"])
-            if (
-                call["type"] == "function"
-                and isinstance(args, dict)
-                and isinstance(name, str)
-                and name
-                and isinstance(identifier, str)
-                and identifier
-            ):
-                return ToolCall(name, args, identifier)
+        if reason == "tool_calls" and isinstance(calls, list) and calls:
+            batch = tuple(_call(call) for call in calls)
+            ids = [call.call_id for call in batch if call.call_id]
+            if len(set(ids)) != len(ids):
+                raise ProviderFailure("invalid_response")
+            return batch[0] if len(batch) == 1 else ToolBatch(batch)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         pass
     raise ProviderFailure("invalid_response")
@@ -92,9 +151,12 @@ def read_stream(
     emit: Callable[[str], None],
     usage: Callable[[dict[str, int]], None],
     deadline: float,
-) -> Answer | ToolCall:
+    *,
+    report: Callable[[ResponseInfo], None] | None = None,
+) -> Decision:
     content: list[str] = []
-    name = identifier = arguments = ""
+    fragments: dict[int, dict[str, Any]] = {}
+    reasoning_chars = 0
     finish = None
     counts: dict[str, int] = {}
     remaining = 1048576
@@ -121,30 +183,38 @@ def read_stream(
             choice = event["choices"][0]
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
+            reasoning_chars += _reasoning_size(delta)
             if text := delta.get("content"):
                 if not isinstance(text, str):
                     raise ProviderFailure("invalid_response")
                 content.append(text)
                 emit(text)
-            if calls := delta.get("tool_calls"):
-                (call,) = calls
-                if call.get("index", 0) != 0 or call.get("type", "function") != "function":
+            for call in delta.get("tool_calls") or ():
+                index = call.get("index", 0)
+                if (
+                    type(index) is not int
+                    or index < 0
+                    or call.get("type", "function") != "function"
+                ):
                     raise ProviderFailure("invalid_response")
-                identifier += call.get("id") or ""
+                entry = fragments.setdefault(
+                    index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
+                entry["id"] += call.get("id") or ""
                 function = call.get("function") or {}
-                name += function.get("name") or ""
-                arguments += function.get("arguments") or ""
+                for key in ("name", "arguments"):
+                    entry["function"][key] += function.get(key) or ""
         message: dict[str, Any] = {"content": "".join(content)}
-        if identifier or name or arguments:
-            message["tool_calls"] = [
-                {
-                    "type": "function",
-                    "id": identifier,
-                    "function": {"name": name, "arguments": arguments},
-                }
-            ]
+        if fragments:
+            calls = [fragments[i] for i in range(len(fragments))]
+            for fragment in calls:
+                if not fragment["id"]:
+                    fragment["id"] = None
+            message["tool_calls"] = calls
         result = {"choices": [{"message": message, "finish_reason": finish}], "usage": counts}
-        return decode(json.dumps(result).encode(), usage)
+        return decode(
+            json.dumps(result).encode(), usage, report=report, reasoning_chars=reasoning_chars
+        )
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise ProviderFailure("invalid_response") from None
 
@@ -160,8 +230,13 @@ class NVIDIAProvider:
         self._key = key
         self.emit = emit
         self.usage = usage
+        self.last_response: ResponseInfo | None = None
 
-    def complete(self, request: Request, *, timeout: float) -> Answer | ToolCall:
+    def _record(self, info: ResponseInfo) -> None:
+        self.last_response = info
+
+    def complete(self, request: Request, *, timeout: float) -> Decision:
+        self.last_response = None
         start = time.monotonic()
         conn = HTTPSConnection("integrate.api.nvidia.com", timeout=timeout)
         status = 0
@@ -187,11 +262,13 @@ class NVIDIAProvider:
             if status != 200:
                 raise ProviderFailure("provider_error")
             if self.emit:
-                return read_stream(response, self.emit, self.usage, start + timeout)
+                return read_stream(
+                    response, self.emit, self.usage, start + timeout, report=self._record
+                )
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ProviderFailure("invalid_response")
-            return decode(raw, self.usage)
+            return decode(raw, self.usage, report=self._record)
         finally:
             conn.close()
             LOG.info(

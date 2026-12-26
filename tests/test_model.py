@@ -1,0 +1,169 @@
+import io
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from agent.config import load_profile
+from agent.core import run_task
+from agent.nvidia import NVIDIAProvider, decode, payload, read_stream
+from agent.providers import Answer, Observation, ProviderFailure, Request
+from agent.runtime import open_session
+from agent.tools import ToolCall
+
+
+def function(index: int, expression: str) -> dict[str, object]:
+    return {
+        "type": "function",
+        "id": f"id{index}",
+        "index": index,
+        "function": {"name": "calculate", "arguments": json.dumps({"expression": expression})},
+    }
+
+
+def response(reason: str, **message: object) -> bytes:
+    return json.dumps(
+        {
+            "choices": [{"finish_reason": reason, "message": message}],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            },
+        }
+    ).encode()
+
+
+class ModelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.profile = load_profile(Path(__file__).resolve().parents[1] / "agent" / "nvidia.toml")
+        self.session = self.enterContext(open_session(self.profile))
+
+    def test_model_settings_and_validation(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "model.toml"
+        base = 'provider="nvidia"\ninstructions="text"\ntools=[]\n[model]\n'
+        path.write_text(base + 'name="demo/name"\nmax_tokens=4096\ntemperature=0.25\nthinking=true')
+        with open_session(load_profile(path)) as session:
+            body = payload(session.request("q", ()))
+            self.assertEqual(body["model"], "demo/name")
+            self.assertEqual(body["max_tokens"], 4096)
+            self.assertEqual(body["temperature"], 0.25)
+            self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
+        for setting in (
+            'name=""',
+            "max_tokens=true",
+            "max_tokens=0",
+            "thinking=1",
+            "temperature=nan",
+            "temperature=-1",
+            "unknown=1",
+        ):
+            path.write_text(base + setting)
+            with self.assertRaises(ValueError):
+                load_profile(path)
+
+    def test_local_ids_are_nonempty_distinct_and_match(self) -> None:
+        calls = [
+            ToolCall("calculate", {"expression": "1+1"}, key) for key in (None, None, "local_1")
+        ]
+        req = Request("", (), "test", (), tuple(Observation(call, "2") for call in calls))
+        messages = payload(req)["messages"][2:]
+        ids = [m["tool_calls"][0]["id"] for m in messages[::2]]
+        self.assertTrue(all(ids))
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(ids, [m["tool_call_id"] for m in messages[1::2]])
+
+    def test_batch_roundtrip_and_budgets(self) -> None:
+        batch = decode(response("tool_calls", tool_calls=[function(0, "1+2"), function(1, "3+4")]))
+        model = Mock()
+        model.complete.side_effect = [batch, Answer("Итог")]
+        result = run_task("q", self.session, model)
+        self.assertEqual((result.status, result.steps, result.tool_calls), ("ok", 2, 2))
+        messages = payload(model.complete.call_args.args[0])["messages"]
+        self.assertEqual(len(messages[-3]["tool_calls"]), 2)
+        self.assertEqual([m["content"] for m in messages[-2:]], ["3", "7"])
+        model.complete.side_effect = [
+            decode(response("tool_calls", tool_calls=[function(i, "1+2") for i in range(3)]))
+        ]
+        result = run_task("q", self.session, model)
+        self.assertEqual((result.status, result.tool_calls), ("tool_limit", 0))
+
+    def test_stream_interleaved_calls_and_reasoning(self) -> None:
+        events = [
+            {"delta": {"reasoning_content": "hidden"}},
+            {
+                "delta": {
+                    "tool_calls": [
+                        function(1, "1+2"),
+                        {
+                            "index": 0,
+                            "id": "id0",
+                            "function": {"name": "calculate", "arguments": '{"expression":'},
+                        },
+                    ]
+                }
+            },
+            {
+                "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"2+3"}'}}]},
+                "finish_reason": "tool_calls",
+            },
+        ]
+        raw = (
+            "".join("data: " + json.dumps({"choices": [e]}) + "\n" for e in events)
+            + "data: [DONE]\n"
+        )
+        stream = Mock()
+        stream.readline = io.BytesIO(raw.encode()).readline
+        counts = Mock()
+        emit = Mock()
+        batch = read_stream(stream, emit, counts, float("inf"))
+        self.assertEqual(
+            batch,
+            decode(response("tool_calls", tool_calls=[function(0, "2+3"), function(1, "1+2")])),
+        )
+        self.assertEqual(counts.call_args.args[0]["reasoning_chars"], 6)
+        emit.assert_not_called()
+        self.assertNotIn("hidden", repr(batch))
+
+    @patch("agent.nvidia.HTTPSConnection")
+    def test_truncated_output_counted_and_not_archived(self, http: Mock) -> None:
+        reply = http.return_value.getresponse.return_value
+        reply.status = 200
+        reply.read.return_value = response("length", content="partial", reasoning_content="hidden")
+        provider = NVIDIAProvider("placeholder")
+        with self.assertLogs("agent", level="INFO") as log:
+            result = run_task("q", self.session, provider)
+        self.assertEqual(result.status, "output_limit")
+        self.assertEqual(self.session.history_size, 0)
+        meta = provider.last_response
+        assert meta is not None
+        self.assertEqual(meta.finish_reason, "length")
+        self.assertEqual(meta.usage["reasoning_tokens"], 3)
+        self.assertNotIn("hidden", repr(meta) + repr(log.output))
+
+    def test_malformed_batch(self) -> None:
+        call = function(0, "1+2")
+        for group in ([], [call, call], [call, {}]):
+            with self.assertRaises(ProviderFailure):
+                decode(response("tool_calls", tool_calls=group))
+
+    def test_retry_bad_calculation_and_no_automatic_repeat(self) -> None:
+        bad = ToolCall("calculate", {"expression": "(1+2)*3"})
+        model = Mock()
+        model.complete.side_effect = [
+            bad,
+            ToolCall("calculate", {"expression": "3*3"}),
+            Answer("9"),
+        ]
+        result = run_task("q", self.session, model)
+        self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 2))
+        sent = model.complete.call_args_list[1].args[0].observations[0]
+        self.assertIn("invalid_arguments", sent.result)
+        self.assertNotIn("(1+2)*3", sent.result)
+        model.complete.side_effect = [bad, bad, Answer("ignored")]
+        result = run_task("q", self.session, model)
+        self.assertEqual((result.status, result.steps), ("invalid_arguments", 2))
+        model.complete.side_effect = [ToolCall("calculate", {}), Answer("corrected")]
+        self.assertEqual(run_task("q", self.session, model).answer, "corrected")
