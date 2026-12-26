@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from agent.chat import chat_loop
 from agent.cli import main
 from agent.config import load_profile
 from agent.core import Result, run_task
@@ -159,9 +160,7 @@ class HookTests(unittest.TestCase):
         self.provider.complete.side_effect = KeyboardInterrupt
         self.assertEqual(run_task("test", session, self.provider).status, "cancelled")
         self.assertEqual(run_task(" ", session, self.provider).status, "empty_task")
-        self.assertEqual(
-            self.trace.events, ["start", "request", "cancelled", "start", "empty_task"]
-        )
+        self.assertEqual(self.trace.events, ["start", "request", "cancelled"])
 
     def test_initial_search_obeys_hooks_before_network(self) -> None:
         with (
@@ -188,3 +187,74 @@ class HookTests(unittest.TestCase):
             self.assertIn(
                 "web_search", {t.name for t in self.provider.complete.call_args.args[0].tools}
             )
+
+    def test_cached_loop_stops(self) -> None:
+        self.provider.complete.side_effect = [CALL] * 4
+        result = run_task("q", self.session(Rule(Cached("done"))), self.provider)
+        self.assertEqual((result.status, result.steps), ("no_progress", 2))
+
+    def test_mixed_and_repeated_web_batch(self) -> None:
+        first = ToolCall("web_search", {"query": "A"})
+        second = ToolCall("web_search", {"query": "B"})
+        extract = ToolCall("web_extract", {"source": "1"})
+        with open_session(load_profile(PROFILE)) as session:
+            for batch, count in [((second, CALL), 3), ((first, extract), 1)]:
+                self.provider.complete.side_effect = [first, ToolBatch(batch), Answer("Факт [1]")]
+                with patch(
+                    "agent.web._tavily",
+                    return_value=[{"url": "https://example.org", "content": "hit"}],
+                ):
+                    result = run_task("q", session, self.provider)
+                self.assertEqual((result.status, result.tool_calls), ("ok", count))
+                self.assertTrue(self.provider.complete.call_args.args[0].final_only)
+
+    def test_rejected_shape_cannot_bypass_policy_and_retry_has_a_slot(self) -> None:
+        profile = replace(
+            self.profile, limits=replace(self.profile.limits, argument_retries=1, max_tool_calls=1)
+        )
+        for hook in (Rule(Deny()), Rule(AskUser())):
+            self.provider.complete.side_effect = [ToolCall("calculate", {}), Answer("ignored")]
+            with open_session(profile, hooks=[hook]) as session:
+                result = run_task("q", session, self.provider)
+                self.assertEqual((result.status, result.steps), ("forbidden_tool", 1))
+        with open_session(profile) as session:
+            self.provider.complete.side_effect = [
+                ToolCall("calculate", {"expression": "bad"}),
+                CALL,
+                Answer("12"),
+            ]
+            result = run_task("q", session, self.provider)
+            self.assertEqual((result.status, result.tool_calls), ("ok", 1))
+
+    def test_wait_for_confirmation_does_not_use_execution_budget(self) -> None:
+        now = 0
+
+        def pause(call: ToolCall) -> bool:
+            nonlocal now
+            now += 90
+            return True
+
+        with patch("agent.core.time.monotonic", side_effect=lambda: now):
+            result = run_task("q", self.session(Rule(AskUser())), self.provider, approve=pause)
+        self.assertEqual((result.status, result.duration_ms), ("ok", 90000))
+
+    def test_chat_waits_for_output_transform(self) -> None:
+        class Transform(Hook):
+            def after_model(self, reply: Decision, *, last: bool) -> Answer:
+                return Answer("edited")
+
+        out = io.StringIO()
+        with (
+            open_session(
+                load_profile(PROFILE.with_name("nvidia.toml")), hooks=[Transform()]
+            ) as session,
+            patch("agent.chat.api_key", return_value="placeholder"),
+            patch("agent.chat.NVIDIAProvider") as model,
+            patch("sys.stdin", io.StringIO("test\n/exit\n")),
+            redirect_stdout(out),
+        ):
+            model.return_value.complete.return_value = Answer("original")
+            self.assertEqual(chat_loop(session, {}), 0)
+        self.assertIsNone(model.call_args.kwargs["emit"])
+        self.assertIn("edited", out.getvalue())
+        self.assertNotIn("original", out.getvalue())

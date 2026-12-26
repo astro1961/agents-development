@@ -161,16 +161,22 @@ class Session:
                 raise MemoryErrorLocal("Проверьте файлы памяти и права доступа.") from exc
         return None
 
-    def request(self, question: str, observations: tuple[Observation, ...]) -> Request:
+    def request(
+        self, question: str, observations: tuple[Observation, ...], *, final_only: bool = False
+    ) -> Request:
         request = Request(
             self.profile.instructions,
             self._history.turns(),
             question,
-            self.tools,
+            () if final_only else self.tools,
             observations,
+            final_only=final_only,
             model=self.profile.model,
         )
         return self.hooks.before_model(request)
+
+    def authorize(self, name: str) -> None:
+        self._registry.authorize(name, self.profile.tools)
 
     def resolve(self, call: ToolCall) -> Tool:
         return self._registry.resolve(call, self.profile.tools)

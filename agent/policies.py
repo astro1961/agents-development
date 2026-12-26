@@ -6,7 +6,7 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from .config import Limits
-from .hooks import Allow, AskUser, Cached, Deny, Hook, Verdict
+from .hooks import Allow, AskUser, Deny, FinishTools, Hook, Verdict
 from .memory import Memory
 from .observability import LOG
 from .providers import Answer, Decision, Observation, ProviderFailure, Request
@@ -140,17 +140,18 @@ class WebPolicy(ToolPolicy):
         return None
 
     def permits(self, name: str) -> bool:
-        return not self.synthesize and self.web.searches < 2 and self.web.extracts < 2
+        return not self.synthesize and (
+            name not in _WEB or (self.web.searches < 2 and self.web.extracts < 2)
+        )
 
     def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
-        if not self.permits(call.name):
+        if self.synthesize:
             return Deny()
-        if call.name in _WEB:
-            for obs in observations:
-                if not obs.error and obs.call == call:
-                    self.synthesize = True
-                    LOG.info("web_repeat_synthesis")
-                    return Cached(obs.result)
+        if call.name in _WEB and (
+            not self.permits(call.name)
+            or any(not obs.error and obs.call == call for obs in observations)
+        ):
+            return FinishTools()
         return Allow()
 
     def before_model(self, request: Request) -> Request:
@@ -170,7 +171,9 @@ class WebPolicy(ToolPolicy):
         request = replace(request, instructions=instructions)
         budget = min(self.limits.max_tool_calls, self.limits.max_steps - 1)
         if self.web.used and (
-            not self.permits("web_search") or len(request.observations) >= budget
+            request.final_only
+            or not self.permits("web_search")
+            or len(request.observations) >= budget
         ):
             self.synthesize = True
             evidence = json.dumps(

@@ -45,12 +45,16 @@ class Registry:
             raise ValueError("Unknown tool in profile")
         return tuple(tool.spec for name, tool in self._tools.items() if name in names)
 
-    def resolve(self, call: ToolCall, allowed: frozenset[str]) -> Tool:
-        tool = self._tools.get(call.name)
+    def authorize(self, name: str, allowed: frozenset[str]) -> Tool:
+        tool = self._tools.get(name)
         if tool is None:
             raise LookupError
-        if call.name not in allowed:
+        if name not in allowed:
             raise PermissionError
+        return tool
+
+    def resolve(self, call: ToolCall, allowed: frozenset[str]) -> Tool:
+        tool = self.authorize(call.name, allowed)
         args = call.arguments
         if (
             not isinstance(args, Mapping)

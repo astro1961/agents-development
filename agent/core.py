@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from .harness import Session
-from .hooks import Approval, Cached, Deny
+from .hooks import Approval, Cached, Deny, FinishTools
 from .observability import LOG
 from .providers import Answer, Decision, Observation, Provider, ProviderFailure, ToolBatch
 from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure
@@ -48,11 +48,22 @@ def run_task(
         session.hooks.on_task_end(result)
         return result
 
-    def invoke(call: ToolCall, group: int | None) -> None:
+    def confirm(call: ToolCall) -> bool:
+        nonlocal deadline
+        if approve is None:
+            return False
+        remaining()
+        start = time.monotonic()
+        try:
+            return approve(call)
+        finally:
+            deadline += time.monotonic() - start
+
+    def invoke(call: ToolCall, group: int | None) -> bool:
         nonlocal phase, calls
         phase = "tool"
         try:
-            tool = session.resolve(call)
+            session.authorize(call.name)
         except LookupError:
             raise ToolFailure("unknown_tool") from None
         except PermissionError:
@@ -60,9 +71,13 @@ def run_task(
 
         phase = "hook"
         call = replace(call, arguments=MappingProxyType(dict(call.arguments)))
-        verdict = session.hooks.before_tool(call, tuple(observations), approve)
+        verdict = session.hooks.before_tool(call, tuple(observations), confirm)
         if isinstance(verdict, Deny):
             raise ToolFailure("forbidden_tool")
+        if isinstance(verdict, FinishTools):
+            return True
+        phase = "tool"
+        tool = session.resolve(call)
         if isinstance(verdict, Cached):
             text = verdict.result
             remaining()
@@ -72,7 +87,11 @@ def run_task(
             timeout = remaining()
             calls += 1
             before = time.monotonic() if on_tool else 0
-            text = tool.execute(call.arguments, timeout)
+            try:
+                text = tool.execute(call.arguments, timeout)
+            except InvalidArguments:
+                calls -= 1
+                raise
             remaining()
             phase = "hook"
             if on_tool:
@@ -86,15 +105,15 @@ def run_task(
         if len(observation.result) > limits.max_result_chars:
             raise ToolFailure("result_too_large")
         if observation in observations:
-            if isinstance(verdict, Cached):
-                return
             raise ToolFailure("no_progress")
         observations.append(observation)
+        return False
 
+    if not question.strip():
+        return Result("empty_task", None, 0, 0, 0)
+    final_only = False
     try:
         initial = session.begin(question.strip())
-        if not question.strip():
-            return finish("empty_task")
         while steps < limits.max_steps:
             phase = "hook"
             if initial is not None:
@@ -102,7 +121,7 @@ def run_task(
                 initial = None
                 remaining()
             else:
-                request = session.request(question, tuple(observations))
+                request = session.request(question, tuple(observations), final_only=final_only)
                 phase = "provider"
                 timeout = remaining()
                 steps += 1
@@ -129,6 +148,8 @@ def run_task(
                 not isinstance(c, ToolCall) or not isinstance(c.name, str) for c in batch
             ):
                 return finish("invalid_response")
+            if final_only:
+                return finish("forbidden_tool")
             if steps == limits.max_steps:
                 return finish("step_limit")
             if len(batch) > limits.max_tool_calls - calls:
@@ -136,7 +157,9 @@ def run_task(
             group = steps if len(batch) > 1 else None
             for call in batch:
                 try:
-                    invoke(call, group)
+                    if invoke(call, group):
+                        final_only = True
+                        break
                 except InvalidArguments as exc:
                     if (
                         phase != "tool"

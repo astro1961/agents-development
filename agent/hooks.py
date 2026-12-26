@@ -34,7 +34,12 @@ class Cached:
     result: str
 
 
-Verdict = Allow | Deny | AskUser | Cached
+@dataclass(frozen=True)
+class FinishTools:
+    """Stop the batch and ask for a final answer from the evidence collected."""
+
+
+Verdict = Allow | Deny | AskUser | Cached | FinishTools
 
 
 class Hook:
@@ -92,15 +97,17 @@ class Hooks:
 
     def before_tool(
         self, call: ToolCall, observations: tuple[Observation, ...], approve: Approval | None
-    ) -> Allow | Cached | Deny:
+    ) -> Allow | Cached | Deny | FinishTools:
         choice: Allow | Cached = Allow()
-        ask = False
+        ask = finish = False
         for hook in self.entries:
             verdict = hook.before_tool(call, observations)
             if isinstance(verdict, Deny):
                 LOG.warning("hook_denied")
                 return verdict
-            if isinstance(verdict, AskUser):
+            if isinstance(verdict, FinishTools):
+                finish = True
+            elif isinstance(verdict, AskUser):
                 ask = True
             elif isinstance(verdict, Cached):
                 if isinstance(choice, Cached) and choice != verdict:
@@ -108,6 +115,8 @@ class Hooks:
                 choice = verdict
             elif not isinstance(verdict, Allow):
                 raise TypeError("Invalid hook verdict")
+        if finish:
+            return FinishTools()
         if ask:
             LOG.info("approval_requested")
             if approve is None or approve(call) is not True:

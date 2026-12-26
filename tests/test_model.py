@@ -158,7 +158,7 @@ class ModelTests(unittest.TestCase):
             Answer("9"),
         ]
         result = run_task("q", self.session, model)
-        self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 2))
+        self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 1))
         sent = model.complete.call_args_list[1].args[0].observations[0]
         self.assertIn("invalid_arguments", sent.result)
         self.assertNotIn("(1+2)*3", sent.result)

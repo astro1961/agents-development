@@ -24,14 +24,16 @@ class Guardrails(unittest.TestCase):
 
     def test_ordinary_words_in_archive_memory_and_skills(self) -> None:
         self.session.remember("Что такое токен?", "Token, пароль, API key и secret.")
-        self.session.remember("Повтори", "токен")
+        self.session.remember("Токен: единица текста в LLM", "Bearer authentication")
         self.session.local("/resume")
         self.assertEqual(self.session.history_size, 2)
         self.session.local("/remember Напомни сменить пароль")
         self.assertIn("сменить пароль", self.session.local("/memory") or "")
         path = self.root / "skills" / "usage"
         path.mkdir()
-        (path / "SKILL.md").write_text("---\nname: usage\ndescription: token usage\n---\nТокен")
+        (path / "SKILL.md").write_text(
+            "---\nname: usage\ndescription: Bearer authentication\n---\nТокен"
+        )
         self.assertIn("usage", self.session.local("/skills") or "")
 
     def test_credential_signatures(self) -> None:
@@ -42,6 +44,8 @@ class Guardrails(unittest.TestCase):
             "secret = test",
             "NVIDIA_API_KEY=sample",
             "пароль: пример",
+            "Authorization: Bearer authentication",
+            "Токен: test_42 передать",
             "api-key: abc",
             "access_token=value",
             "nvapi-synthetic",

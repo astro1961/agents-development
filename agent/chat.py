@@ -25,6 +25,7 @@ from .config import load_profile
 from .core import run_task
 from .demo import DemoProvider
 from .harness import Session
+from .hooks import Hook
 from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider
@@ -199,7 +200,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         print(f"  ✓ {name}  {seconds * 1000:.1f} ms", flush=True)
 
     def approve(call: ToolCall) -> bool:
+        nonlocal writing
         clear_wait()
+        if writing:
+            print()
+            writing = False
         arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
         print(safe(f"  Подтверждение · {call.name} {arguments}"))
         try:
@@ -214,8 +219,9 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         if not key:
             print(errors["missing_key"], file=sys.stderr)
             return 1
+        transforms = any(type(h).after_model is not Hook.after_model for h in session.hooks.entries)
         provider = NVIDIAProvider(
-            key, emit=None if session.web else emit, usage=lambda counts: stats.record(counts)
+            key, emit=None if transforms else emit, usage=lambda counts: stats.record(counts)
         )
     tty = sys.stdin.isatty() and sys.stdout.isatty()
 
