@@ -12,9 +12,10 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from prompt_toolkit import PromptSession
+from prompt_toolkit import PromptSession, print_formatted_text
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.filters import is_done
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Window
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
@@ -39,6 +40,14 @@ COMMANDS = {
     "/help": "справка",
     "/exit": "выход",
 }
+DEMO_STEPS = (
+    ("Сколько магазин заработал за неделю?", "прибыль за 7 дней"),
+    ("Какие товары продаются в убыток?", "убытки за 7 дней"),
+    ("Что съело маржу подсветки на Ozon?", "экономика B02 Ozon"),
+    ("Как тот же товар продаётся на Wildberries?", "экономика B02 WB"),
+)
+
+
 STYLE = Style.from_dict({"bottom-toolbar": "bg:#203039 #b1d6d4", "prompt": "bold #58cfc0"})
 
 
@@ -91,8 +100,12 @@ def safe(text: str) -> str:
 
 def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m agent chat")
-    parser.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
+    mode.add_argument("--demo", action="store_true", help="локальный показ магазина «Люмен»")
     args = parser.parse_args(argv)
+    if args.demo:
+        args.profile = Path(__file__).with_name("marketplace.toml")
     with ExitStack() as stack:
         try:
             session = stack.enter_context(open_session(load_profile(args.profile)))
@@ -100,10 +113,10 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             LOG.error("profile_failed")
             print(errors["config_error"], file=sys.stderr)
             return 1
-        return chat_loop(session, errors)
+        return chat_loop(session, errors, demo=args.demo)
 
 
-def chat_loop(session: Session, errors: dict[str, str]) -> int:
+def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -> int:
     profile = session.profile
     cloud = profile.provider == "nvidia"
     model = MODEL if cloud else "DemoProvider"
@@ -161,23 +174,49 @@ def chat_loop(session: Session, errors: dict[str, str]) -> int:
 
     prompt = editor()
     LOG.info("chat_started")
-    print(f"◆ Agent  ·  {model}  ·  /help")
-    if profile.tools.intersection(REPORTS):
-        print("  " + HINT)
+    steps = DEMO_STEPS if demo else ()
+    step = 0
+
+    def heading(title: str) -> None:
+        if tty:
+            print_formatted_text(FormattedText([("bold #58cfc0", title)]))
+        else:
+            print(title)
+
+    if demo:
+        LOG.info("market_walkthrough_started")
+        heading("◆ ЛЮМЕН    /    Аналитик директора    ·    WB + Ozon")
+        print("  Учебный магазин освещения  ·  локальный показ без сети и LLM")
+    else:
+        print(f"◆ Agent  ·  {model}  ·  /help")
+        if profile.tools.intersection(REPORTS):
+            print("  " + HINT)
+            if cloud and {"get_loss_makers", "get_unit_economics"} <= profile.tools:
+                print("  Спросите «Какой товар убыточен на Ozon за неделю? Разбери расходы».")
     if cloud:
         print("  Сообщения и результаты инструментов отправляются NVIDIA.")
     while True:
         try:
-            line = (prompt.prompt() if prompt else input()).strip()
+            if demo and (not tty or step == 0):
+                line = ""
+            else:
+                line = (prompt.prompt() if prompt else input()).strip()
         except EOFError:
             break
         except KeyboardInterrupt:
             continue
+        if not line and step < len(steps):
+            question, line = steps[step]
+            step += 1
+            heading(f"\n{step:02} / {len(steps):02}   {question}")
+            print(f"  › {line}")
         if not line:
             continue
         if line == "/exit":
             break
         if line == "/new":
+            if demo:
+                step = 0
             session.reset()
             stats = Stats()
             prompt = editor()
@@ -227,7 +266,20 @@ def chat_loop(session: Session, errors: dict[str, str]) -> int:
                 print(errors[result.status])
             elif not writing:
                 print(safe(result.answer))
-            if not tty:
+            if demo and not tty and result.status != "ok":
+                LOG.error("market_walkthrough_failed")
+                return 1
+            if demo and step < len(steps) and tty:
+                print(f"\n  Enter → {steps[step][0]}   ·   /exit")
+            if demo and step == len(steps):
+                LOG.info("market_walkthrough_finished")
+                if tty:
+                    heading("\nПоказ завершён. Локальный чат открыт.")
+                    print("  Попробуйте «сводка», «прогноз WB» или «помощь». Выход — /exit.")
+                demo = False
+                if not tty:
+                    break
+            if not tty and not demo:
                 print(stats.line(), flush=True)
     LOG.info("chat_finished")
     return 0

@@ -10,6 +10,20 @@ from ..observability import LOG
 
 
 @dataclass(frozen=True)
+class Expenses:
+    """Amounts for the reporting period, net of any credits for returns."""
+
+    cost: int
+    commission: int
+    logistics: int
+    advertising: int
+
+    @property
+    def total(self) -> int:
+        return self.cost + self.commission + self.logistics + self.advertising
+
+
+@dataclass(frozen=True)
 class Daily:
     day: date
     sku: str
@@ -20,6 +34,7 @@ class Daily:
     sales_kopecks: int
     refunds_kopecks: int
     available: int | None
+    expenses: Expenses | None = None
 
 
 class Marketplace(Protocol):
@@ -54,6 +69,11 @@ def initialize(db: sqlite3.Connection) -> None:
             sales_kopecks INTEGER NOT NULL CHECK(sales_kopecks >= 0),
             refunds_kopecks INTEGER NOT NULL CHECK(refunds_kopecks >= 0),
             available INTEGER CHECK(available >= 0),
+            cost INTEGER, commission INTEGER, logistics INTEGER, advertising INTEGER,
+            CHECK ((cost IS NULL AND commission IS NULL AND logistics IS NULL
+                    AND advertising IS NULL) OR
+                   (cost IS NOT NULL AND commission IS NOT NULL AND logistics IS NOT NULL
+                    AND advertising IS NOT NULL)),
             PRIMARY KEY(company, platform, store_id, sku, day),
             FOREIGN KEY(company, platform, store_id) REFERENCES stores,
             FOREIGN KEY(company, sku) REFERENCES products
@@ -75,7 +95,10 @@ def sync(db: sqlite3.Connection, company: str, source: Marketplace, through: dat
             ((company, row.sku, row.title) for row in rows),
         )
         db.executemany(
-            """INSERT OR REPLACE INTO daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT OR REPLACE INTO daily (
+                company, platform, store_id, sku, day, ordered, sold, returned,
+                sales_kopecks, refunds_kopecks, available, cost, commission, logistics, advertising
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 (
                     *store,
@@ -87,6 +110,10 @@ def sync(db: sqlite3.Connection, company: str, source: Marketplace, through: dat
                     row.sales_kopecks,
                     row.refunds_kopecks,
                     row.available,
+                    row.expenses.cost if row.expenses else None,
+                    row.expenses.commission if row.expenses else None,
+                    row.expenses.logistics if row.expenses else None,
+                    row.expenses.advertising if row.expenses else None,
                 )
                 for row in rows
             ),
@@ -107,6 +134,7 @@ class Item:
     previous: int
     weekly_sold: int
     available: int | None
+    expenses: Expenses | None = None
 
 
 def items(db: sqlite3.Connection, company: str, platform: str, end: date, days: int) -> list[Item]:
@@ -126,7 +154,12 @@ def items(db: sqlite3.Connection, company: str, platform: str, end: date, days: 
             SUM(CASE WHEN day BETWEEN :previous AND date(:start,'-1 day')
                      THEN sales_kopecks-refunds_kopecks ELSE 0 END),
             SUM(CASE WHEN day >= :week THEN sold ELSE 0 END),
-            MAX(CASE WHEN day = :end THEN available END), COUNT(*)
+            MAX(CASE WHEN day = :end THEN available END), COUNT(*),
+            COUNT(cost) FILTER (WHERE day >= :start),
+            SUM(cost) FILTER (WHERE day >= :start),
+            SUM(commission) FILTER (WHERE day >= :start),
+            SUM(logistics) FILTER (WHERE day >= :start),
+            SUM(advertising) FILTER (WHERE day >= :start)
         FROM daily JOIN products USING(company, sku)
         WHERE company = :company AND (:platform='all' OR platform=:platform)
           AND day BETWEEN :first AND :end
@@ -144,8 +177,10 @@ def items(db: sqlite3.Connection, company: str, platform: str, end: date, days: 
         },
     )
     result = []
-    for *values, count in rows:
+    for *values, count, known, cost, commission, logistics, advertising in rows:
         if count != (end - first).days + 1:
             raise ValueError("Incomplete daily series")
+        expenses = Expenses(cost, commission, logistics, advertising) if known == days else None
+        values.append(expenses)
         result.append(Item(*values))
     return result

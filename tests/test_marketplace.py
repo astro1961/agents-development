@@ -16,7 +16,7 @@ from agent.core import run_task
 from agent.demo import DemoProvider
 from agent.marketplace.analytics import Reports, change, money, risks, stock
 from agent.marketplace.sample import SHOPS
-from agent.marketplace.store import Daily, initialize, items, sync
+from agent.marketplace.store import Daily, Expenses, initialize, items, sync
 from agent.marketplace.tools import REPORTS
 from agent.nvidia import payload
 from agent.observability import LOG_PATH
@@ -116,6 +116,49 @@ class StorageTests(unittest.TestCase):
         sync(self.db, "one", Fixture([replace(row, sales_kopecks=row.sales_kopecks + 100)]), END)
         self.assertEqual(sum(r.net for r in items(self.db, "one", "all", END, 7)), 54_653_650)
 
+    def test_profit_total_uses_combined_turnover(self) -> None:
+        report = self.reports.render("get_profit_summary", "all", 7)
+        self.assertIn("72 630,15 ₽", report)
+        self.assertIn("21 270 ₽", report)
+        self.assertEqual(
+            " ".join(report.splitlines()[-1].split()), "Всего 546 535,50 ₽ 93 900,15 ₽ 17,2%"
+        )
+        self.assertIn("Маржинальная прибыль", self.reports.render("get_daily_brief", "all", 1))
+
+    def test_unit_costs_and_returns_are_scoped_to_store(self) -> None:
+        ozon = next(row for row in items(self.db, "one", "ozon", END, 7) if row.sku == "B02")
+        self.assertEqual((ozon.sold, ozon.returned, ozon.net), (14, 1, 4797000))
+        self.assertEqual(ozon.expenses, Expenses(2730000, 959400, 270000, 1260000))
+        report = self.reports.render("get_unit_economics", "all", 7, "B02")
+        for text in ("−324,92 ₽", "15 450,50 ₽", "8 376 ₽", "572,24 ₽"):
+            self.assertIn(text, report)
+        self.assertNotIn("Ночник", report)
+        losses = self.reports.render("get_loss_makers", "all", 7)
+        self.assertIn("Ozon · B02", losses)
+        self.assertIn("убыток 4 224 ₽", losses)
+        self.assertNotIn("Wildberries · B02", losses)
+        self.assertIn("убытков нет", self.reports.render("get_loss_makers", "wb", 7))
+
+    def test_no_margin_for_zero_turnover_or_zero_net_units(self) -> None:
+        report = self.reports.render("get_unit_economics", "ozon", 1, "B02")
+        self.assertIn("после возвратов — · маржа —", report)
+        self.assertIn("Даже без рекламы", report)
+        self.assertNotIn("Лимит рекламы", report)
+        self.assertIn("−2 160 ₽", report)
+
+    def test_incomplete_costs_do_not_inflate_profit(self) -> None:
+        row = next(SHOPS[0].snapshot(END))
+        sync(self.db, "one", Fixture([replace(row, expenses=None)]), END)
+        report = self.reports.render("get_profit_summary", "all", 7)
+        self.assertEqual(report.count("неполные расходы"), 2)
+        self.assertIn("21 270 ₽", report)
+        self.assertNotIn("93 900,15 ₽", report)
+        self.assertIn(
+            "неполные расходы", self.reports.render("get_unit_economics", "wb", 7, row.sku)
+        )
+        self.assertIn("результат неизвестен", self.reports.render("get_loss_makers", "wb", 7))
+        self.assertIn("546 535,50 ₽", self.reports.render("get_sales_summary", "all", 7))
+
     def test_partial_history_not_counted_as_zero(self) -> None:
         row = next(SHOPS[0].snapshot(END))
         sync(self.db, "two", Fixture([row]), END)
@@ -153,7 +196,11 @@ class MarketplaceTests(unittest.TestCase):
             functions = [tool["function"] for tool in data["tools"]]
             self.assertEqual({f["name"] for f in functions}, set(REPORTS))
             for f in functions:
-                self.assertLessEqual(set(f["parameters"]["properties"]), {"platform", "days"})
+                allowed = {"platform", "days"}
+                if f["name"] == "get_unit_economics":
+                    allowed.add("sku")
+                    self.assertIn("sku", f["parameters"]["required"])
+                self.assertLessEqual(set(f["parameters"]["properties"]), allowed)
             for key in ("company", "sql", "store_id"):
                 with self.assertRaises(InvalidArguments):
                     session.resolve(ToolCall("get_daily_brief", {"platform": "all", key: "other"}))
@@ -182,6 +229,48 @@ class MarketplaceTests(unittest.TestCase):
         self.assertNotIn("51 445", logs)
         self.assertNotIn("Люмен", logs)
         self.assertNotIn("продажи", logs)
+
+    def test_economics_commands_and_limits(self) -> None:
+        with open_session(load_profile(PROFILE)) as session:
+            for question, text in [
+                ("экономика b02 Ozon за 7 дней", "−324,92 ₽"),
+                ("экономика WB B02", "572,24 ₽"),
+                ("прибыль за неделю", "93 900,15 ₽"),
+                ("убытки Ozon", "4 224 ₽"),
+                ("экономика demo", "Артикул не найден"),
+            ]:
+                result = run_task(question, session, DemoProvider())
+                self.assertEqual(result.tool_calls, 1)
+                self.assertIn(text, result.answer or "")
+            for query in ("экономика B02 15", "экономика B02'", "убытки 0"):
+                self.assertEqual(
+                    run_task(query, session, DemoProvider()).status, "invalid_arguments"
+                )
+            with self.assertRaises(InvalidArguments):
+                session.resolve(ToolCall("get_unit_economics", {"platform": "all", "days": "1"}))
+
+    def test_guided_demo_runs_engine_offline(self) -> None:
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        out = io.StringIO()
+        with (
+            redirect_stdout(out),
+            patch("agent.chat.api_key") as key,
+            patch("agent.nvidia.HTTPSConnection") as http,
+        ):
+            self.assertEqual(main(["chat", "--demo"]), 0)
+        key.assert_not_called()
+        http.assert_not_called()
+        text = out.getvalue()
+        self.assertIn("учебные данные", text)
+        self.assertIn("04 / 04", text)
+        self.assertIn("−4 224 ₽", text)
+        self.assertIn("15 450,50 ₽", text)
+        self.assertEqual(text.count("✓ get_unit_economics"), 2)
+        logs = LOG_PATH.read_text()
+        self.assertEqual(logs.count("market_report_finished"), 4)
+        self.assertIn("market_walkthrough_finished", logs)
+        self.assertNotIn("B02", logs)
+        self.assertNotIn("4 224", logs)
 
     def test_chat_reset_and_tools(self) -> None:
         commands = "/tools\nсводка\n/new\nпрогноз Ozon\n/exit\n"

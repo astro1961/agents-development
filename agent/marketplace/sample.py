@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .store import Daily
+from .store import Daily, Expenses
 
 # SKU, title, price in kopecks, prior/current daily sales, final available units.
 _CATALOG = {
@@ -21,6 +21,25 @@ _CATALOG = {
         ("C04", "Светодиодная лента", 69000, 0, 0, 35),
     ),
 }
+
+
+# Fictional terms for the demo, not marketplace tariffs. All values in kopecks.
+_UNIT_COST = {"L01": 125000, "B02": 210000, "T03": 52000, "C04": 30000}
+_DAILY_ADS = {
+    "wb": {"L01": 100000, "B02": 80000, "T03": 35000, "C04": 0},
+    "ozon": {"L01": 90000, "B02": 180000, "T03": 50000, "C04": 0},
+}
+
+
+def _expenses(platform: str, sku: str, price: int, sold: int, returned: int) -> Expenses:
+    fee_pct, delivery = (15, 16000) if platform == "wb" else (20, 18000)
+    units = sold - returned
+    return Expenses(
+        cost=units * _UNIT_COST[sku],
+        commission=(units * price * fee_pct + 50) // 100,
+        logistics=(sold + returned) * delivery,
+        advertising=_DAILY_ADS[platform][sku],
+    )
 
 
 @dataclass(frozen=True)
@@ -46,6 +65,7 @@ class DemoShop:
                     price * sold,
                     price * returned,
                     remaining,
+                    _expenses(self.platform, sku, price, sold, returned),
                 )
                 remaining += sold
 
