@@ -1,0 +1,78 @@
+"""Bounded private Markdown storage shared by profile components."""
+
+import fcntl
+import os
+import re
+import stat
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+SECRET = re.compile(
+    r"(?i)\b(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)\b"
+    r"|(?:sk-|nvapi-|tvly-)[a-zA-Z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY"
+)
+
+
+class MemoryErrorLocal(ValueError):
+    """A safe, user-facing error without file contents."""
+
+
+def read_md(path: Path, limit: int) -> str:
+    if path.is_symlink():
+        raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.")
+    if not path.exists():
+        return ""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise MemoryErrorLocal("Нужен обычный файл Markdown.")
+        data = handle.read(limit + 1)
+        if len(data) > limit or SECRET.search(data):
+            raise MemoryErrorLocal("Проверьте размер и содержимое файла профиля.")
+        return data
+
+
+def write_md(path: Path, content: str) -> None:
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def private_dir(path: Path) -> Path:
+    if path.is_symlink():
+        raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if stat.S_IMODE(path.stat().st_mode) != 0o700:
+        path.chmod(0o700)
+    return path
+
+
+def profile_path(profile_id: str) -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    root = Path(os.environ.get("AGENT_HOME") or state / "agents-development")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", profile_id):
+        raise MemoryErrorLocal("Неверное имя профиля.")
+    if root.is_symlink() or (root / "profiles").is_symlink():
+        raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (root / "profiles").mkdir(exist_ok=True, mode=0o700)
+    return private_dir(root / "profiles" / profile_id)
+
+
+@contextmanager
+def locked(path: Path) -> Iterator[None]:
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)

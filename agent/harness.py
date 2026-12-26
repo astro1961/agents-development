@@ -4,6 +4,7 @@ import json
 from datetime import date
 
 from .config import Profile
+from .conversation import Archive, History
 from .memory import Memory, MemoryErrorLocal
 from .observability import LOG
 from .providers import Observation, ProviderFailure, Request, Turn
@@ -19,11 +20,13 @@ class Session:
         *,
         web: Web | None = None,
         memory: Memory | None = None,
+        archive: Archive | None = None,
     ) -> None:
         self._profile = profile
         self._registry = registry
         self._tools = registry.allowed(profile.tools)
-        self._history: tuple[Turn, ...] = ()
+        self._history = History(profile.limits)
+        self.archive = archive
         self.web = web
         self.memory = memory
         self._correction = False
@@ -40,13 +43,43 @@ class Session:
 
     @property
     def history_size(self) -> int:
-        return len(self._history)
+        return len(self._history.recent)
 
-    def reset(self) -> None:
-        self._history = ()
-        self.begin("")
+    def reset(self, *, private: bool = False) -> None:
         if self.memory:
             self.memory.reload()
+        self._history = History(self.profile.limits)
+        if self.archive:
+            self.archive.reset(private=private)
+        self.begin("")
+
+    def _dialogue(self, cmd: str, arg: str) -> str | None:
+        if cmd == "/compact" and self.profile.limits.history_chars:
+            if self.history_size < 2:
+                return "Нужны хотя бы две свежие пары реплик."
+            self._history.compact()
+            if self.archive:
+                self.archive.save()
+            LOG.info("history_compacted", extra={"rows": self._history.compacted})
+            return "Выдержки из диалога\n" + "\n".join(self._history.notes)
+        if not self.archive:
+            return None
+        if cmd == "/sessions":
+            return self.archive.listing()
+        if cmd == "/private":
+            self.reset(private=True)
+            return "Новый диалог без записи истории на диск. Сообщения по-прежнему получает модель."
+        if cmd == "/resume":
+            if self.memory:
+                self.memory.reload()
+            self._history = self.archive.resume(arg, self.profile.limits)
+            self.begin("")
+            last = self.archive.turns[-1]
+            return (
+                f"Восстановлен диалог {self.archive.id} · пар: {len(self.archive.turns)}\n"
+                f"Вы: {last.question}\nАссистент: {last.answer}"
+            )
+        return None
 
     def begin(self, question: str) -> ToolCall | None:
         self._correction = False
@@ -64,24 +97,42 @@ class Session:
 
     def local(self, line: str) -> str | None:
         """Handle explicit local actions without sending a prompt to a provider."""
-        cmd = line.strip().split(" ", 1)[0].casefold()
+        command, _, arg = line.strip().partition(" ")
+        cmd = command.casefold()
+        try:
+            if (result := self._dialogue(cmd, arg.strip())) is not None:
+                return result
+        except (OSError, UnicodeError) as exc:
+            LOG.error("archive_io_failed")
+            raise MemoryErrorLocal("Проверьте файлы диалогов и права доступа.") from exc
         if cmd == "/profile":
             return f"{self.profile.profile_id} · {self.profile.provider} · " + (
                 ", ".join(self.profile.toolsets) or "отдельные инструменты"
             )
         if cmd == "/context":
             length = len(self.memory.context()) if self.memory else 0
-            return (
-                f"Диалогов: {len(self._history)}/{self.profile.limits.history_turns}"
+            info = (
+                f"Диалогов: {self.history_size}/{self.profile.limits.history_turns}"
                 f" · память: {length} симв. · инструментов: {len(self.tools)}"
             )
+            if limit := self.profile.limits.history_chars:
+                info += (
+                    f"\nИстория: {self._history.size()}/{limit} симв."
+                    f" · сжато пар: {self._history.compacted}"
+                )
+            if self.archive:
+                name = self.archive.id or "новая"
+                info += "\nСессия: " + (name if self.archive.enabled else "без записи")
+            return info
         if cmd == "/sources" and self.web:
             return self.web.links() or "В последнем ответе нет веб-источников."
         if self.memory:
             try:
                 answer = self.memory.command(line)
                 if cmd in ("/forget", "/edit") and answer:
-                    self._history = ()
+                    self._history = History(self.profile.limits)
+                    if self.archive:
+                        self.archive.reset(private=not self.archive.enabled)
                 return answer
             except (OSError, UnicodeError) as exc:
                 LOG.error("memory_io_failed")
@@ -124,8 +175,10 @@ class Session:
                     "Укажи номера источников рядом с фактами, например [1]. "
                     "Без URL и вызовов инструментов."
                 )
-                return Request(instructions, self._history, question, (), (), final_only=True)
-        return Request(instructions, self._history, question, tools, observations)
+                return Request(
+                    instructions, self._history.turns(), question, (), (), final_only=True
+                )
+        return Request(instructions, self._history.turns(), question, tools, observations)
 
     def reuse_observation(self, call: ToolCall, observations: list[Observation]) -> bool:
         """Stop collecting evidence when the model requests the same read again."""
@@ -163,11 +216,14 @@ class Session:
             self._correction = True
             LOG.warning("citation_retry")
             return None
-        # Keep the visible answer, without carrying the URL appendix into later turns.
-        self.remember(question, text.split("\n\nИсточники\n", 1)[0])
+        self.remember(question, text)
         return text
 
     def remember(self, question: str, answer: str) -> None:
-        size = self.profile.limits.history_turns
-        if size:
-            self._history = (*self._history, Turn(question, answer))[-size:]
+        turn = Turn(question, answer)
+        previous = self._history.compacted
+        self._history.add(turn)
+        if self._history.compacted != previous:
+            LOG.info("history_compacted", extra={"rows": self._history.compacted})
+        if self.archive:
+            self.archive.save(turn)

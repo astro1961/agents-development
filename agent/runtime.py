@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
 from .config import Profile
+from .conversation import Archive
 from .demo import basic_tools
 from .harness import Session
 from .marketplace.tools import REPORTS, sample_tools
@@ -15,11 +16,12 @@ from .web import Web
 
 
 @contextmanager
-def open_session(profile: Profile) -> Iterator[Session]:
+def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
     with ExitStack() as stack:
         web = Web(profile.limits.max_result_chars) if "web" in profile.toolsets else None
         try:
             memory = Memory(profile.profile_id) if "memory" in profile.toolsets else None
+            archive = Archive(profile.profile_id) if chat and profile.sessions else None
         except (OSError, UnicodeError) as exc:
             raise MemoryErrorLocal("Ошибка загрузки памяти") from exc
         # Factories stay local to a session: an integration can own a context manager.
@@ -48,4 +50,4 @@ def open_session(profile: Profile) -> Iterator[Session]:
                     allowed.update(tool.spec.name for tool in group)
         bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
-        yield Session(bound, Registry(*tools), web=web, memory=memory)
+        yield Session(bound, Registry(*tools), web=web, memory=memory, archive=archive)

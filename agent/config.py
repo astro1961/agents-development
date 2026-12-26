@@ -16,13 +16,16 @@ class Limits:
     timeout_seconds: int = 15
     max_result_chars: int = 4000
     history_turns: int = 4
+    history_chars: int = 0
 
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            minimum = 0 if field.name in {"max_tool_calls", "history_turns"} else 1
+            minimum = 0 if field.name in {"max_tool_calls", "history_turns", "history_chars"} else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(field.name)
+        if 0 < self.history_chars < 512:
+            raise ValueError("history_chars")
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class Profile:
     provider: str = "demo"
     toolsets: tuple[str, ...] = ()
     profile_id: str = "default"
+    sessions: bool = False
 
 
 def _profile_id(path: Path) -> str:
@@ -51,9 +55,11 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
     instructions = data.get("instructions")
     names = data.get("tools")
     groups = data.get("toolsets", [])
+    sessions = data.get("sessions", False)
     limits = data.get("limits", {})
     if (
-        data.keys() - {"instructions", "tools", "limits", "provider", "toolsets"}
+        data.keys() - {"instructions", "tools", "limits", "provider", "toolsets", "sessions"}
+        or type(sessions) is not bool
         or not isinstance(groups, list)
         or any(not isinstance(g, str) or not g for g in groups)
         or len(set(groups)) != len(groups)
@@ -68,5 +74,11 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
     ):
         raise ValueError("Invalid profile")
     return Profile(
-        instructions, frozenset(names), Limits(**limits), provider, tuple(groups), _profile_id(path)
+        instructions,
+        frozenset(names),
+        Limits(**limits),
+        provider,
+        tuple(groups),
+        _profile_id(path),
+        sessions,
     )

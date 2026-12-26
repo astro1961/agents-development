@@ -1,106 +1,45 @@
 """Private Markdown per profile. Only the local command handler can persist changes."""
 
-import fcntl
-import os
-import re
-import stat
-import tempfile
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-from pathlib import Path
+from collections.abc import Mapping
 
 from .observability import LOG
+from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
+from .storage import MemoryErrorLocal as MemoryErrorLocal
 from .tools import InvalidArguments, Tool, ToolSpec
 
 _FILES = {"U": "USER.md", "M": "MEMORY.md"}
 _HEADERS = {"U": "# Предпочтения пользователя", "M": "# Факты и решения"}
-_SECRET = re.compile(
-    r"(?i)\b(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)\b"
-    r"|(?:sk-|nvapi-|tvly-)[a-zA-Z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY"
-)
-
-
-class MemoryErrorLocal(ValueError):
-    """A safe, user-facing error without file contents."""
 
 
 def _check(text: str) -> str:
     text = text.strip()
     if not text or len(text) > 500 or not text.isprintable():
         raise MemoryErrorLocal("Нужна одна строка длиной до 500 символов.")
-    if _SECRET.search(text):
+    if SECRET.search(text):
         raise MemoryErrorLocal("Не сохраняю возможный секрет.")
     return text
 
 
-def _read(path: Path, limit: int) -> str:
-    if path.is_symlink():
-        raise MemoryErrorLocal("Ссылки в каталоге памяти запрещены.")
-    if not path.exists():
-        return ""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise MemoryErrorLocal("Нужен обычный файл Markdown.")
-        data = handle.read(limit + 1)
-        if len(data) > limit or _SECRET.search(data):
-            raise MemoryErrorLocal("Проверьте размер и содержимое файла памяти.")
-        return data
-
-
-def _write(path: Path, content: str) -> None:
-    fd, temp = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, path)
-    finally:
-        Path(temp).unlink(missing_ok=True)
-
-
 class Memory:
     def __init__(self, profile_id: str) -> None:
-        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        root = Path(os.environ.get("AGENT_HOME") or state / "agents-development")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", profile_id):
-            raise MemoryErrorLocal("Неверное имя профиля.")
-        self.path = root / "profiles" / profile_id
-        self.notes = self.path / "memory"
-        for directory in (root, root / "profiles", self.path, self.notes):
-            if directory.is_symlink():
-                raise MemoryErrorLocal("Каталог памяти не должен быть ссылкой.")
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for directory in (self.path, self.notes):
-            if stat.S_IMODE(directory.stat().st_mode) != 0o700:
-                directory.chmod(0o700)
+        self.path = profile_path(profile_id)
+        self.notes = private_dir(self.path / "memory")
         self.pending: tuple[str, str] | None = None
         self.question = ""
-        with self._lock():
+        with locked(self.path):
             for filename, header in [
                 ("SOUL.md", "# Стиль общения"),
                 *[(_FILES[k], v) for k, v in _HEADERS.items()],
             ]:
                 path = self.path / filename
                 if not path.exists() and not path.is_symlink():
-                    _write(path, header + "\n")
+                    write_md(path, header + "\n")
             self.reload()
         LOG.info("memory_opened")
 
-    @contextmanager
-    def _lock(self) -> Iterator[None]:
-        fd = os.open(self.path, os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
-        finally:
-            os.close(fd)
-
     def reload(self) -> None:
-        soul = _read(self.path / "SOUL.md", 1500)
-        files = {key: _read(self.path / name, 4000) for key, name in _FILES.items()}
+        soul = read_md(self.path / "SOUL.md", 1500)
+        files = {key: read_md(self.path / name, 4000) for key, name in _FILES.items()}
         self.soul, self.files = soul, files
 
     def context(self) -> str:
@@ -123,9 +62,9 @@ class Memory:
     def _change(self, key: str, text: str, index: int | None = None) -> str:
         if text or index is None:
             text = _check(text)
-        with self._lock():
+        with locked(self.path):
             path = self.path / _FILES[key]
-            if _read(path, 4000) != self.files[key]:
+            if read_md(path, 4000) != self.files[key]:
                 raise MemoryErrorLocal("Файл изменён. Введите /memory и повторите команду.")
             lines = self.files[key].splitlines()
             if text and any(t == text and k == key for k, _, t in self.entries().values()):
@@ -141,7 +80,7 @@ class Memory:
                 raise MemoryErrorLocal(
                     "Память заполнена. Сократите записи через /edit или /forget."
                 )
-            _write(path, content)
+            write_md(path, content)
             self.files[key] = content
         LOG.info("memory_updated", extra={"rows": len(self.entries())})
         return "Сохранено в " + _FILES[key] if text else "Запись удалена."
@@ -204,7 +143,7 @@ class Memory:
             raise InvalidArguments
         results = []
         for path in sorted(self.notes.glob("*.md"))[:64]:
-            for line in _read(path, 32000).splitlines():
+            for line in read_md(path, 32000).splitlines():
                 if term in line.casefold():
                     results.append(f"{path.name} · {line[:350]}")
                     if len(results) == 5:

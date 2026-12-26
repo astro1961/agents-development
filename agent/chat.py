@@ -1,4 +1,4 @@
-"""Interactive, in-memory terminal session."""
+"""Interactive terminal session with optional profile-scoped archives."""
 
 import argparse
 import os
@@ -46,6 +46,11 @@ COMMANDS = {
 WEB_COMMANDS = {
     "/search": "принудительный поиск по запросу",
     "/sources": "источники последнего запроса",
+}
+SESSION_COMMANDS = {
+    "/sessions": "последние диалоги профиля",
+    "/resume": "продолжить последний диалог или /resume ID",
+    "/private": "новый диалог без записи истории на диск",
 }
 MEMORY_COMMANDS = {
     "/memory": "показать записи и перечитать файлы",
@@ -123,7 +128,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
         args.profile = Path(__file__).with_name("marketplace.toml")
     with ExitStack() as stack:
         try:
-            session = stack.enter_context(open_session(load_profile(args.profile)))
+            session = stack.enter_context(open_session(load_profile(args.profile), chat=True))
         except MemoryErrorLocal:
             LOG.error("memory_open_failed")
             print(errors["memory_error"], file=sys.stderr)
@@ -144,6 +149,10 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         commands.update(MEMORY_COMMANDS)
     if session.web:
         commands.update(WEB_COMMANDS)
+    if session.archive:
+        commands.update(SESSION_COMMANDS)
+    if profile.limits.history_chars:
+        commands["/compact"] = "сжать историю, оставив последнюю пару реплик"
     stats = Stats()
     writing = False
 
@@ -154,6 +163,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         if waiting:
             print("\r\033[2K", end="", flush=True)
             waiting = False
+
+    def show_warning() -> None:
+        if session.archive and session.archive.warning:
+            print(session.archive.warning)
+            session.archive.warning = ""
 
     def emit(text: str) -> None:
         nonlocal writing
@@ -226,6 +240,10 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         print("  Память · /memory   /remember   /forget   /accept   /reject")
         if cloud:
             print("  Профиль и загруженные заметки входят в запрос к NVIDIA.")
+    if session.archive:
+        print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
+    if profile.limits.history_chars:
+        print("  Контекст · /context   /compact")
     if cloud:
         print("  Сообщения и результаты инструментов отправляются NVIDIA.")
     while True:
@@ -251,7 +269,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print(str(exc))
             continue
         if local is not None:
+            if line.split(" ", 1)[0].casefold() in {"/resume", "/private"}:
+                stats = Stats()
+                prompt = editor()
             print(safe(local))
+            show_warning()
             continue
         if line == "/exit":
             break
@@ -311,6 +333,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                 print(errors[result.status])
             elif not writing:
                 print(safe(result.answer))
+            show_warning()
             if session.memory and session.memory.pending:
                 if result.status == "ok":
                     print(safe(session.memory.suggestion()))
