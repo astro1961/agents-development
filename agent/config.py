@@ -1,5 +1,7 @@
 """Load and validate one profile. A missing permission never grants access."""
 
+import hashlib
+import re
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -29,6 +31,17 @@ class Profile:
     tools: frozenset[str]
     limits: Limits
     provider: str = "demo"
+    toolsets: tuple[str, ...] = ()
+    profile_id: str = "default"
+
+
+def _profile_id(path: Path) -> str:
+    resolved = path.resolve()
+    slug = re.sub("[^a-zA-Z0-9_-]", "_", resolved.stem)[:60]
+    if resolved.parent == DEFAULT_PROFILE.parent.resolve():
+        return slug
+    digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:16]
+    return f"{slug}-{digest}"
 
 
 def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
@@ -37,9 +50,13 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
     provider = data.get("provider", "demo")
     instructions = data.get("instructions")
     names = data.get("tools")
+    groups = data.get("toolsets", [])
     limits = data.get("limits", {})
     if (
-        data.keys() - {"instructions", "tools", "limits", "provider"}
+        data.keys() - {"instructions", "tools", "limits", "provider", "toolsets"}
+        or not isinstance(groups, list)
+        or any(not isinstance(g, str) or not g for g in groups)
+        or len(set(groups)) != len(groups)
         or provider not in ("demo", "nvidia")
         or not isinstance(instructions, str)
         or not instructions.strip()
@@ -50,4 +67,6 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         or limits.keys() - {field.name for field in fields(Limits)}
     ):
         raise ValueError("Invalid profile")
-    return Profile(instructions, frozenset(names), Limits(**limits), provider)
+    return Profile(
+        instructions, frozenset(names), Limits(**limits), provider, tuple(groups), _profile_id(path)
+    )

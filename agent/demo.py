@@ -35,14 +35,17 @@ def search_demo_jobs(args: Mapping[str, str], timeout: float) -> str:
     return "Учебные вакансии (вымышленные)\n" + ("\n".join(matches) or "Совпадений нет.")
 
 
-def demo_registry(*extra: Tool) -> Registry:
-    return Registry(
-        *extra,
+def basic_tools() -> tuple[Tool, ...]:
+    return (
         Tool(ToolSpec("calculate", "Одно арифметическое действие", ("expression",)), calculate),
         Tool(
             ToolSpec("search_demo_jobs", "Поиск по учебным вакансиям", ("query",)), search_demo_jobs
         ),
     )
+
+
+def demo_registry(*extra: Tool) -> Registry:
+    return Registry(*extra, *basic_tools())
 
 
 class DemoProvider(Provider):

@@ -25,6 +25,7 @@ class Request:
     question: str
     tools: tuple[ToolSpec, ...]
     observations: tuple[Observation, ...]
+    final_only: bool = False
 
 
 @dataclass(frozen=True)

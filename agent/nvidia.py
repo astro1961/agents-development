@@ -26,6 +26,8 @@ def payload(request: Request) -> dict[str, Any]:
         messages.append({"role": "assistant", "content": None, "tool_calls": [action]})
         messages.append({"role": "tool", "tool_call_id": call.call_id, "content": item.result})
     body: dict[str, Any] = {"model": MODEL, "messages": messages, "max_tokens": 2048}
+    if request.final_only:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     if request.tools:
         body["tools"] = [
             {
@@ -189,7 +191,7 @@ class NVIDIAProvider:
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ProviderFailure("invalid_response")
-            return decode(raw)
+            return decode(raw, self.usage)
         finally:
             conn.close()
             LOG.info(

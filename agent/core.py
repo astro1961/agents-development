@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from .harness import Session
 from .observability import LOG
 from .providers import Answer, Observation, Provider, ProviderFailure
-from .tools import InvalidArguments, ToolCall
+from .tools import InvalidArguments, ToolCall, ToolFailure
 
 
 @dataclass(frozen=True)
@@ -50,27 +50,36 @@ def run_task(
     if not question.strip():
         return finish("empty_task")
 
+    initial = session.begin(question.strip())
     phase = "provider"
     try:
         while steps < limits.max_steps:
             phase = "provider"
-            request = session.request(question, tuple(observations))
-            LOG.debug("provider_call", extra={"steps": steps + 1})
-            timeout = remaining()
-            steps += 1
-            reply = provider.complete(request, timeout=timeout)
+            if initial is not None:
+                reply: Answer | ToolCall = initial
+                initial = None
+            else:
+                request = session.request(question, tuple(observations))
+                timeout = remaining()
+                steps += 1
+                LOG.debug("provider_call", extra={"steps": steps})
+                reply = provider.complete(request, timeout=timeout)
             remaining()
             if isinstance(reply, Answer):
                 if not isinstance(reply.text, str) or not reply.text.strip():
                     return finish("invalid_response")
-                session.remember(question, reply.text)
-                return finish("ok", reply.text)
+                text = session.finalize(question, reply.text, last=steps == limits.max_steps)
+                if text is None:
+                    continue
+                return finish("ok", text)
             if not isinstance(reply, ToolCall) or not isinstance(reply.name, str):
                 return finish("invalid_response")
 
             # A tool may only run if another step remains to interpret its result.
             if steps == limits.max_steps:
                 return finish("step_limit")
+            if session.reuse_observation(reply, observations):
+                continue
             if calls >= limits.max_tool_calls:
                 return finish("tool_limit")
             phase = "tool"
@@ -96,7 +105,7 @@ def run_task(
             if observation in observations:
                 return finish("no_progress")
             observations.append(observation)
-    except ProviderFailure as exc:
+    except (ProviderFailure, ToolFailure) as exc:
         return finish(exc.status)
     except InvalidArguments:
         return finish("invalid_arguments")

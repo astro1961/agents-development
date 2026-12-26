@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo analyst
+.PHONY: check test lint typecheck demo analyst research
 check: test lint typecheck
 
 test:
@@ -20,3 +20,6 @@ demo:
 
 analyst:
 	@$(PYTHON) -m agent chat --profile agent/marketplace-nvidia.toml
+
+research:
+	@$(PYTHON) -m agent chat --profile agent/research.toml

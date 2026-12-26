@@ -1,0 +1,291 @@
+import io
+import json
+import os
+import subprocess
+import unittest
+from contextlib import chdir, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from agent.cli import main
+from agent.config import load_profile
+from agent.core import run_task
+from agent.memory import Memory, MemoryErrorLocal
+from agent.nvidia import payload
+from agent.observability import LOG_PATH
+from agent.providers import Answer
+from agent.runtime import open_session
+from agent.tools import ToolCall
+from agent.web import Web, excerpt, public_url
+
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+URL = "https://docs.example.org/page"
+SEARCH = ToolCall("web_search", {"query": "sample"}, "step1")
+READ = ToolCall("web_extract", {"source": "1"}, "step2")
+HIT = {"title": "Guide", "url": URL, "content": "Useful fact."}
+
+
+def model(*replies: Answer | ToolCall) -> Mock:
+    provider = Mock()
+    provider.complete.side_effect = replies
+    return provider
+
+
+class ResearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(self.home))
+        self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
+        self.profile = load_profile(PROFILE)
+        self.session = self.enterContext(open_session(self.profile))
+        self.tavily = self.enterContext(patch("agent.web._tavily", return_value=[HIT]))
+
+    def test_force_search_then_read_and_cite(self) -> None:
+        self.tavily.side_effect = [
+            [HIT, HIT, {"url": "file:///test", "content": "bad"}],
+            [{"url": URL, "raw_content": "Long article"}],
+        ]
+        llm = model(READ, Answer("Факт [1]. Ещё один факт [1]."))
+        result = run_task("/search sample", self.session, llm)
+        self.assertEqual((result.status, result.tool_calls, result.steps), ("ok", 2, 2))
+        self.assertEqual(
+            result.answer, f"Факт [1]. Ещё один факт [1].\n\nИсточники\n[1] Guide\n    {URL}"
+        )
+        initial = llm.complete.call_args_list[0].args[0]
+        self.assertEqual(len(initial.observations), 1)
+        self.assertNotIn("memory_search", {t.name for t in initial.tools})
+        self.assertEqual(self.tavily.call_args.args[0], URL)
+        self.assertIn("Long article", llm.complete.call_args.args[0].observations[1].result)
+        self.assertIn(URL, self.session.local("/sources") or "")
+        self.assertNotIn(URL, self.session.request("next", ()).history[0].answer)
+        run_task("Привет", self.session, model(Answer("Привет")))
+        self.assertNotIn(URL, self.session.local("/sources") or "")
+
+    def test_repeated_research_ends_in_synthesis(self) -> None:
+        self.tavily.side_effect = [[HIT], [{**HIT, "url": URL + "-2", "content": "second fact"}]]
+        llm = model(
+            SEARCH, ToolCall("web_search", {"query": "refined"}, "second"), Answer("Факт [2]")
+        )
+        result = run_task("question", self.session, llm)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.tool_calls, 2)
+        self.assertIn(URL + "-2", result.answer or "")
+        last = payload(llm.complete.call_args.args[0])
+        self.assertNotIn("tools", last)
+        self.assertNotIn("tool_calls", last["messages"][-1])
+        self.assertIn("second fact", last["messages"][-1]["content"])
+
+    def test_identical_web_call_reuses_evidence_without_network(self) -> None:
+        llm = model(SEARCH, SEARCH, Answer("Ответ [1]."))
+        result = run_task("Вопрос", self.session, llm)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.tool_calls, 1)
+        self.tavily.assert_called_once()
+        self.assertTrue(llm.complete.call_args.args[0].final_only)
+
+    def test_explicit_site_is_enforced_on_refinement(self) -> None:
+        self.tavily.return_value = [HIT, {**HIT, "url": "https://docs.example.org.fake.org/test"}]
+        llm = model(Answer("Факт [1]."))
+        result = run_task("/search site:docs.example.org test", self.session, llm)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(self.tavily.call_args.kwargs["domain"], "docs.example.org")
+        self.assertNotIn("fake.org", self.session.local("/sources") or "")
+
+    def test_long_page_preserves_relevant_section(self) -> None:
+        page = "Intro " * 7000 + " read_text retrieves text here. " + "End " * 4000
+        part = excerpt(page, "Как работает Path.read_text?", 4000)
+        self.assertIn("read_text retrieves text", part)
+        self.assertLessEqual(len(part), 4000)
+
+    def test_repair_citations_once_without_new_search(self) -> None:
+        llm = model(SEARCH, Answer("Ответ [9]"), Answer("Ответ [1]"))
+        result = run_task("question", self.session, llm)
+        self.assertEqual(result.status, "ok")
+        self.assertNotIn("[9]", result.answer or "")
+        self.assertIn("Исправь ссылки", llm.complete.call_args.args[0].instructions)
+        self.tavily.assert_called_once()
+        failed = run_task(
+            "/search test",
+            self.session,
+            model(Answer("нет ссылок"), Answer("https://invented.invalid [1]")),
+        )
+        self.assertEqual(failed.status, "invalid_citations")
+        self.assertIsNone(failed.answer)
+        self.assertEqual(self.session.history_size, 1)
+
+    def test_no_evidence_no_invented_answer(self) -> None:
+        self.tavily.return_value = []
+        result = run_task("/search q", self.session, model(Answer("Выдумка [1]")))
+        self.assertIn("Не удалось найти", result.answer or "")
+        self.assertNotIn("Выдумка", self.session.request("x", ()).history[0].answer)
+
+    def test_only_user_or_search_urls(self) -> None:
+        for ref in ("1", "https://other.example.org", "http://127.0.0.1/", "file:///etc/hosts"):
+            result = run_task(
+                "question", self.session, model(ToolCall("web_extract", {"source": ref}))
+            )
+            self.assertEqual(result.status, "invalid_arguments")
+        self.tavily.assert_not_called()
+        self.tavily.return_value = [{"url": URL, "raw_content": "Extracted"}]
+        result = run_task(
+            f"Прочитай {URL}",
+            self.session,
+            model(ToolCall("web_extract", {"source": URL}), Answer("Ответ [1]")),
+        )
+        self.assertIn(URL, result.answer or "")
+        for url in [
+            "https://me:pass@example.org",
+            "http://10.0.0.2",
+            "http://host.local",
+            "https://example.org/?token=value",
+            "https://[",
+            "http://localhost",
+        ]:
+            self.assertEqual(public_url(url), "")
+
+    def test_no_crossing_between_web_and_notes(self) -> None:
+        note = ToolCall("memory_search", {"query": "проект"})
+        for calls in [(SEARCH, note), (note, SEARCH)]:
+            result = run_task("question", self.session, model(*calls))
+            self.assertEqual(result.status, "forbidden_tool")
+        proposal = ToolCall("memory_propose", {"target": "fact", "quote": "question"})
+        result = run_task("question", self.session, model(SEARCH, proposal))
+        self.assertEqual(result.status, "forbidden_tool")
+        self.assertIn("Нет предложения", self.session.local("/accept") or "")
+
+    def test_toolset_composition(self) -> None:
+        with open_session(replace(self.profile, toolsets=("web",))) as alternate:
+            self.assertEqual(
+                {t.name for t in alternate.tools}, {"web_search", "web_extract", "calculate"}
+            )
+            self.assertIsNone(alternate.memory)
+        with (
+            self.assertRaises(ValueError),
+            open_session(replace(self.profile, toolsets=("invalid",))),
+        ):
+            pass
+        with open_session(load_profile(PROFILE.with_name("default.toml"))) as demo:
+            self.assertIsNone(demo.web)
+            self.assertIsNone(demo.memory)
+            self.assertEqual(run_task("test", demo, model(SEARCH)).status, "unknown_tool")
+
+    def test_chat_explicit_write_and_confirm(self) -> None:
+        out = io.StringIO()
+        text = "Я предпочитаю краткие ответы."
+        proposal = ToolCall("memory_propose", {"target": "user", "quote": text})
+        llm = model(proposal, Answer("Понял."))
+        commands = f"{text}\n/accept\nзапомни: Проект Маяк\n/memory\n/new\n/context\n/exit\n"
+        with (
+            patch("agent.chat.api_key", return_value="placeholder"),
+            patch("agent.chat.NVIDIAProvider", return_value=llm),
+            patch("sys.stdin", io.StringIO(commands)),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(main(["chat", "--profile", str(PROFILE)]), 0)
+        self.assertIn("/accept или /reject", out.getvalue())
+        self.assertIn("M1  Проект Маяк", out.getvalue())
+        self.assertIn("U1  " + text, out.getvalue())
+        self.assertNotIn("Маяк", LOG_PATH.read_text())
+        self.assertNotIn(text, LOG_PATH.read_text())
+        with open_session(self.profile) as later:
+            instructions = later.request("test", ()).instructions
+            self.assertIn("Проект Маяк", instructions)
+            self.assertIn(text, instructions)
+            self.assertEqual(later.history_size, 0)
+
+    def test_confirmation_exact_quote_and_reset(self) -> None:
+        memory = Memory("test")
+        memory.question = "Мой проект — Альфа."
+        args = {"target": "fact", "quote": "подставной текст"}
+        memory.propose(args, 1)
+        self.assertIsNone(memory.pending)
+        args["quote"] = memory.question
+        memory.propose(args, 1)
+        self.assertNotIn("Альфа", Memory("test").context())
+        memory.command("/reject")
+        self.assertNotIn("Альфа", Memory("test").context())
+        self.session.begin(memory.question)
+        call = ToolCall("memory_propose", args)
+        run_task(memory.question, self.session, model(call, Answer("ок")))
+        self.session.reset()
+        self.assertIn("Нет предложения", self.session.local("/accept") or "")
+
+    def test_manual_notes_permissions_conflicts_and_isolation(self) -> None:
+        first = Memory("a")
+        second = Memory("a")
+        first.command("/remember Маркер")
+        first.command("/remember Маркер")
+        self.assertEqual(len(first.entries()), 1)
+        with self.assertRaises(MemoryErrorLocal):
+            second.command("/remember Конфликт")
+        self.assertNotIn("Маркер", Memory("b").context())
+        second.command("/memory")
+        second.command("/edit M1 Изменено")
+        self.assertIn("Изменено", Memory("a").context())
+        second.command("/forget M1")
+        self.assertNotIn("Изменено", Memory("a").context())
+        self.assertEqual(S_IMODE(first.path.stat().st_mode), 0o700)
+        for name in ("USER.md", "MEMORY.md", "SOUL.md"):
+            self.assertEqual(S_IMODE((first.path / name).stat().st_mode), 0o600)
+        (first.notes / "topic.md").write_text("Проект Маяк\nдругая строка")
+        self.assertNotIn("Маяк", first.context())
+        self.assertEqual(first.search({"query": "маяк"}, 1), "topic.md · Проект Маяк")
+        (first.path / "SOUL.md").write_text("# Стиль\nПиши лаконично")
+        self.assertIn("Пиши лаконично", Memory("a").context())
+
+    def test_secret_symlink_and_overflow(self) -> None:
+        memory = Memory("a")
+        for text in ("token=synthetic_marker", "a" * 501, "две\nстроки"):
+            with self.assertRaises(MemoryErrorLocal):
+                memory.command("/remember " + text)
+        target = self.home / "untouched"
+        target.write_text("untouched")
+        (memory.notes / "link.md").symlink_to(target)
+        with self.assertRaises(MemoryErrorLocal):
+            memory.search({"query": "test"}, 1)
+        self.assertEqual(target.read_text(), "untouched")
+        with self.assertRaises(MemoryErrorLocal):
+            Memory("../outside")
+
+    def test_external_profiles_with_same_name(self) -> None:
+        profiles = []
+        for subdir in ("a", "b"):
+            folder = self.home / subdir
+            folder.mkdir()
+            path = folder / "similar.toml"
+            path.write_text(PROFILE.read_text())
+            profiles.append(load_profile(path))
+        self.assertNotEqual(profiles[0].profile_id, profiles[1].profile_id)
+
+    def test_one_shot_memory_is_local(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output), patch("agent.nvidia.HTTPSConnection") as http:
+            code = main(["--profile", str(PROFILE), "--json", "/remember fact Локально"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["steps"], 0)
+        http.assert_not_called()
+
+
+class TavilyTests(unittest.TestCase):
+    @patch("agent.web.subprocess.run")
+    def test_arguments_limits_and_error_handling(self, run: Mock) -> None:
+        web = Web(200)
+        run.return_value.stdout = json.dumps({"results": [{**HIT, "content": "x" * 5000}]}).encode()
+        result = web.search({"query": "--env-file"}, 1.5)
+        self.assertLessEqual(len(result), 200)
+        self.assertEqual(run.call_args.args[0][-2:], ["--", "--env-file"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
+        with open_session(replace(load_profile(PROFILE), toolsets=("web",))) as session:
+            for exc, status in [
+                (FileNotFoundError(), "web_unavailable"),
+                (subprocess.TimeoutExpired("test", 1), "timeout"),
+            ]:
+                run.side_effect = exc
+                result_task = run_task("/search q", session, model())
+                self.assertEqual(result_task.status, status)
+            run.side_effect = None
+            run.return_value.stdout = b"malformed"
+            self.assertEqual(run_task("/search q", session, model()).status, "web_unavailable")

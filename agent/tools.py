@@ -55,3 +55,10 @@ class Registry:
         ):
             raise InvalidArguments
         return tool
+
+
+class ToolFailure(Exception):
+    """A public error code, without arguments or subprocess output."""
+
+    def __init__(self, status: str) -> None:
+        self.status = status

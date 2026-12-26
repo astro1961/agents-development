@@ -25,6 +25,7 @@ from .core import run_task
 from .demo import DemoProvider
 from .harness import Session
 from .marketplace.tools import HINT, REPORTS
+from .memory import MemoryErrorLocal
 from .nvidia import MODEL, NVIDIAProvider
 from .observability import LOG
 from .providers import Provider
@@ -36,9 +37,23 @@ COMMANDS = {
     "/clear": "очистить экран",
     "/stats": "статистика",
     "/tools": "инструменты",
+    "/profile": "текущий профиль и наборы инструментов",
+    "/context": "история, объём памяти и инструменты",
     "/model": "модель",
     "/help": "справка",
     "/exit": "выход",
+}
+WEB_COMMANDS = {
+    "/search": "принудительный поиск по запросу",
+    "/sources": "источники последнего запроса",
+}
+MEMORY_COMMANDS = {
+    "/memory": "показать записи и перечитать файлы",
+    "/remember": "сохранить факт или /remember user предпочтение",
+    "/edit": "заменить запись, например /edit M1 новый текст",
+    "/forget": "удалить запись по номеру",
+    "/accept": "подтвердить предложенную запись",
+    "/reject": "отклонить предложение",
 }
 DEMO_STEPS = (
     ("Сколько магазин заработал за неделю?", "прибыль за 7 дней"),
@@ -109,6 +124,10 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     with ExitStack() as stack:
         try:
             session = stack.enter_context(open_session(load_profile(args.profile)))
+        except MemoryErrorLocal:
+            LOG.error("memory_open_failed")
+            print(errors["memory_error"], file=sys.stderr)
+            return 1
         except (OSError, ValueError):
             LOG.error("profile_failed")
             print(errors["config_error"], file=sys.stderr)
@@ -120,6 +139,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
     profile = session.profile
     cloud = profile.provider == "nvidia"
     model = MODEL if cloud else "DemoProvider"
+    commands = COMMANDS.copy()
+    if session.memory:
+        commands.update(MEMORY_COMMANDS)
+    if session.web:
+        commands.update(WEB_COMMANDS)
     stats = Stats()
     writing = False
 
@@ -151,7 +175,9 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         if not key:
             print(errors["missing_key"], file=sys.stderr)
             return 1
-        provider = NVIDIAProvider(key, emit=emit, usage=lambda counts: stats.record(counts))
+        provider = NVIDIAProvider(
+            key, emit=None if session.web else emit, usage=lambda counts: stats.record(counts)
+        )
     tty = sys.stdin.isatty() and sys.stdout.isatty()
 
     def editor() -> PromptSession[str] | None:
@@ -160,7 +186,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         ui: PromptSession[str] = PromptSession(
             [("class:prompt", " › ")],
             style=STYLE,
-            completer=WordCompleter(list(COMMANDS), sentence=True),
+            completer=WordCompleter(list(commands), sentence=True),
             complete_while_typing=False,
             refresh_interval=1,
         )
@@ -193,6 +219,13 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print("  " + HINT)
             if cloud and {"get_loss_makers", "get_unit_economics"} <= profile.tools:
                 print("  Спросите «Какой товар убыточен на Ozon за неделю? Разбери расходы».")
+    if session.web:
+        heading("  Поиск · /search запрос   /sources   /context")
+        print("  Поисковые запросы и адреса страниц получает Tavily.")
+    if session.memory:
+        print("  Память · /memory   /remember   /forget   /accept   /reject")
+        if cloud:
+            print("  Профиль и загруженные заметки входят в запрос к NVIDIA.")
     if cloud:
         print("  Сообщения и результаты инструментов отправляются NVIDIA.")
     while True:
@@ -212,12 +245,24 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print(f"  › {line}")
         if not line:
             continue
+        try:
+            local = session.local(line)
+        except MemoryErrorLocal as exc:
+            print(str(exc))
+            continue
+        if local is not None:
+            print(safe(local))
+            continue
         if line == "/exit":
             break
         if line == "/new":
             if demo:
                 step = 0
-            session.reset()
+            try:
+                session.reset()
+            except (OSError, ValueError):
+                print(errors["memory_error"])
+                continue
             stats = Stats()
             prompt = editor()
             LOG.info("chat_reset")
@@ -234,7 +279,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print(stats.line())
             print(
                 f"  Запросов: {stats.requests}  ·  инструментов: {stats.tools}"
-                f"  ·  пары: {len(session.request('', ()).history)}/{profile.limits.history_turns}"
+                f"  ·  пары: {session.history_size}/{profile.limits.history_turns}"
             )
             if cloud:
                 print(
@@ -242,8 +287,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                     f"  ·  с данными о расходе: {stats.measured}/{stats.requests}"
                 )
                 print("  ctx — вход последнего запроса. * — неполные данные.")
-        elif line.startswith("/"):
-            for name, desc in COMMANDS.items():
+        elif line.startswith("/") and not (session.web and line.startswith("/search ")):
+            for name, desc in commands.items():
                 print(f"  {name:8}  {desc}")
             print("  Ctrl+C — отмена  ·  Ctrl+D — выход  ·  Tab — дополнение")
         else:
@@ -266,6 +311,11 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                 print(errors[result.status])
             elif not writing:
                 print(safe(result.answer))
+            if session.memory and session.memory.pending:
+                if result.status == "ok":
+                    print(safe(session.memory.suggestion()))
+                else:
+                    session.memory.pending = None
             if demo and not tty and result.status != "ok":
                 LOG.error("market_walkthrough_failed")
                 return 1
