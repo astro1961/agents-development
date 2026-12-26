@@ -5,6 +5,7 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal
 
+from .marketplace.tools import REPORTS, local_query
 from .providers import Answer, Provider, Request
 from .tools import InvalidArguments, Registry, Tool, ToolCall, ToolSpec
 
@@ -34,8 +35,9 @@ def search_demo_jobs(args: Mapping[str, str], timeout: float) -> str:
     return "Учебные вакансии (вымышленные)\n" + ("\n".join(matches) or "Совпадений нет.")
 
 
-def demo_registry() -> Registry:
+def demo_registry(*extra: Tool) -> Registry:
     return Registry(
+        *extra,
         Tool(ToolSpec("calculate", "Одно арифметическое действие", ("expression",)), calculate),
         Tool(
             ToolSpec("search_demo_jobs", "Поиск по учебным вакансиям", ("query",)), search_demo_jobs
@@ -53,4 +55,6 @@ class DemoProvider(Provider):
         search = re.fullmatch(r"вакансии\s+(.+)", text, re.IGNORECASE)
         if search:
             return ToolCall("search_demo_jobs", {"query": search[1]})
+        if any(tool.name in REPORTS for tool in request.tools):
+            return local_query(text)
         return Answer("Локальный деморежим. Примеры запросов — «12 * 7» и «вакансии Python».")

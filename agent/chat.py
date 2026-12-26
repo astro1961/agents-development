@@ -8,6 +8,7 @@ import shutil
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,11 +21,13 @@ from prompt_toolkit.styles import Style
 
 from .config import load_profile
 from .core import run_task
-from .demo import DemoProvider, demo_registry
+from .demo import DemoProvider
 from .harness import Session
+from .marketplace.tools import HINT, REPORTS
 from .nvidia import MODEL, NVIDIAProvider
 from .observability import LOG
 from .providers import Provider
+from .runtime import open_session
 from .tools import ToolCall
 
 COMMANDS = {
@@ -90,13 +93,18 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m agent chat")
     parser.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
     args = parser.parse_args(argv)
-    try:
-        profile = load_profile(args.profile)
-        registry = demo_registry()
-        session = Session(profile, registry)
-    except (OSError, ValueError):
-        print(errors["config_error"], file=sys.stderr)
-        return 1
+    with ExitStack() as stack:
+        try:
+            session = stack.enter_context(open_session(load_profile(args.profile)))
+        except (OSError, ValueError):
+            LOG.error("profile_failed")
+            print(errors["config_error"], file=sys.stderr)
+            return 1
+        return chat_loop(session, errors)
+
+
+def chat_loop(session: Session, errors: dict[str, str]) -> int:
+    profile = session.profile
     cloud = profile.provider == "nvidia"
     model = MODEL if cloud else "DemoProvider"
     stats = Stats()
@@ -154,6 +162,8 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     prompt = editor()
     LOG.info("chat_started")
     print(f"◆ Agent  ·  {model}  ·  /help")
+    if profile.tools.intersection(REPORTS):
+        print("  " + HINT)
     if cloud:
         print("  Сообщения и результаты инструментов отправляются NVIDIA.")
     while True:
@@ -168,7 +178,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
         if line == "/exit":
             break
         if line == "/new":
-            session = Session(profile, registry)
+            session.reset()
             stats = Stats()
             prompt = editor()
             LOG.info("chat_reset")
@@ -179,7 +189,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
         elif line == "/model":
             print(model)
         elif line == "/tools":
-            for spec in registry.allowed(profile.tools):
+            for spec in session.tools:
                 print(f"  {spec.name}({', '.join(spec.parameters)})  ·  {spec.description}")
         elif line == "/stats":
             print(stats.line())

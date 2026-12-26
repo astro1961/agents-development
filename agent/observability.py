@@ -58,6 +58,7 @@ class EventFormatter(logging.Formatter):
             "prompt_tokens",
             "completion_tokens",
             "total_tokens",
+            "rows",
         ):
             if key in record.__dict__:
                 event[key] = record.__dict__[key]

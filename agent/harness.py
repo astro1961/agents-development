@@ -2,7 +2,7 @@
 
 from .config import Profile
 from .providers import Observation, Request, Turn
-from .tools import Registry, Tool, ToolCall
+from .tools import Registry, Tool, ToolCall, ToolSpec
 
 
 class Session:
@@ -15,6 +15,13 @@ class Session:
     @property
     def profile(self) -> Profile:
         return self._profile
+
+    @property
+    def tools(self) -> tuple[ToolSpec, ...]:
+        return self._tools
+
+    def reset(self) -> None:
+        self._history = ()
 
     def request(self, question: str, observations: tuple[Observation, ...]) -> Request:
         return Request(

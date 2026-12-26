@@ -5,17 +5,20 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
 from .config import DEFAULT_PROFILE, load_profile
 from .core import Result, run_task
-from .demo import DemoProvider, demo_registry
+from .demo import DemoProvider
 from .harness import Session
+from .marketplace.tools import HINT, REPORTS
 from .nvidia import NVIDIAProvider
 from .observability import LOG, logging_session
 from .providers import Provider
+from .runtime import open_session
 
 _ERRORS = {
     "missing_key": "Задайте NVIDIA_API_KEY в окружении.",
@@ -60,11 +63,16 @@ def execute(argv: Sequence[str]) -> Result:
         args = parser.parse_args(argv)
     except ValueError:
         return Result("usage_error", None, 0, 0, 0)
-    try:
-        session = Session(load_profile(args.profile), demo_registry())
-    except (ValueError, OSError):
-        LOG.error("profile_failed")
-        return Result("config_error", None, 0, 0, 0)
+    with ExitStack() as stack:
+        try:
+            session = stack.enter_context(open_session(load_profile(args.profile)))
+        except (ValueError, OSError):
+            LOG.error("profile_failed")
+            return Result("config_error", None, 0, 0, 0)
+        return run_once(args, session)
+
+
+def run_once(args: argparse.Namespace, session: Session) -> Result:
     provider: Provider = DemoProvider()
     if session.profile.provider == "nvidia":
         key = os.environ.get("NVIDIA_API_KEY", "").strip()
@@ -75,7 +83,8 @@ def execute(argv: Sequence[str]) -> Result:
     LOG.info("profile_loaded", extra={"max_steps": session.profile.limits.max_steps})
     try:
         if args.task is None and sys.stdin.isatty() and not args.json:
-            print("Введите задачу, например «вакансии Python» или «12 * 7»", file=sys.stderr)
+            hint = "Введите задачу, например «вакансии Python» или «12 * 7»"
+            print(HINT if session.profile.tools.intersection(REPORTS) else hint, file=sys.stderr)
         task = args.task if args.task is not None else sys.stdin.readline().rstrip("\r\n")
     except (OSError, UnicodeError):
         LOG.error("input_failed")
