@@ -52,6 +52,10 @@ SESSION_COMMANDS = {
     "/resume": "продолжить последний диалог или /resume ID",
     "/private": "новый диалог без записи истории на диск",
 }
+SKILL_COMMANDS = {
+    "/skills": "перечитать SKILL.md и показать доступные навыки",
+    "/skill": "закрепить навык по имени или выбрать auto либо off",
+}
 MEMORY_COMMANDS = {
     "/memory": "показать записи и перечитать файлы",
     "/remember": "сохранить факт или /remember user предпочтение",
@@ -151,6 +155,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         commands.update(WEB_COMMANDS)
     if session.archive:
         commands.update(SESSION_COMMANDS)
+    if session.skills:
+        commands.update(SKILL_COMMANDS)
     if profile.limits.history_chars:
         commands["/compact"] = "сжать историю, оставив последнюю пару реплик"
     stats = Stats()
@@ -181,7 +187,10 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         if writing:
             print()
             writing = False
-        print(f"  ✓ {call.name}  {seconds * 1000:.1f} ms", flush=True)
+        name = call.name
+        if name == "skill_load" and session.skills and session.skills.selected:
+            name += " " + session.skills.selected.name
+        print(f"  ✓ {name}  {seconds * 1000:.1f} ms", flush=True)
 
     provider: Provider = DemoProvider()
     if cloud:
@@ -242,6 +251,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print("  Профиль и загруженные заметки входят в запрос к NVIDIA.")
     if session.archive:
         print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
+    if session.skills:
+        print("  Навыки · /skills   /skill имя   /skill off")
     if profile.limits.history_chars:
         print("  Контекст · /context   /compact")
     if cloud:

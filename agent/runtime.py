@@ -11,6 +11,7 @@ from .harness import Session
 from .marketplace.tools import REPORTS, sample_tools
 from .memory import Memory, MemoryErrorLocal
 from .observability import LOG
+from .skills import Skills
 from .tools import Registry, Tool
 from .web import Web
 
@@ -22,6 +23,7 @@ def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
         try:
             memory = Memory(profile.profile_id) if "memory" in profile.toolsets else None
             archive = Archive(profile.profile_id) if chat and profile.sessions else None
+            skills = Skills(profile.profile_id) if "skills" in profile.toolsets else None
         except (OSError, UnicodeError) as exc:
             raise MemoryErrorLocal("Ошибка загрузки памяти") from exc
         # Factories stay local to a session: an integration can own a context manager.
@@ -33,6 +35,8 @@ def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
             catalog["web"] = web.tools
         if memory:
             catalog["memory"] = memory.tools
+        if skills:
+            catalog["skills"] = skills.tools
         selected = set(profile.toolsets)
         if selected - catalog.keys():
             raise ValueError("Unknown toolset")
@@ -50,4 +54,6 @@ def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
                     allowed.update(tool.spec.name for tool in group)
         bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
-        yield Session(bound, Registry(*tools), web=web, memory=memory, archive=archive)
+        yield Session(
+            bound, Registry(*tools), web=web, memory=memory, archive=archive, skills=skills
+        )

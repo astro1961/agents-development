@@ -33,6 +33,9 @@ flowchart TD
     Runtime --> Groups["Наборы инструментов профиля"]
     Groups --> Web["web.Web"] --> Tavily["tavily-search"]
     Groups --> Memory["memory.Memory"] --> MD["Каталог профиля Markdown"]
+    Groups --> Skills["skills.Skills"] --> Registry
+    Skills --> Builtin["Встроенные и профильные SKILL.md"]
+    Session -->|Инструкции задачи| Skills
     Web --> Registry
     Memory --> Registry
     Session --> History["conversation.History · последние пары и выдержки"]
@@ -67,6 +70,7 @@ flowchart TD
 | `chat.py` | Цикл prompt_toolkit, сессия, команды, безопасный вывод текста и статистика в памяти |
 | `nvidia.py`, `nvidia.toml` | Облачный профиль, JSON Schema разрешённых инструментов, HTTPS и разбор ответа NVIDIA |
 | `harness.py` | Одна сессия на профиль, изолированная история завершённых задач и сборка запроса |
+| `skills.py`, `builtin_skills/` | Каталог SKILL.md и подключение инструкции к задаче по [ADR-0007](docs/adr/0007-skills.md) |
 | `conversation.py` | Архив диалога, восстановление и ограничение истории для модели |
 | `storage.py` | Приватный каталог профиля, чтение Markdown, блокировка и атомарная замена |
 | `core.py` | Цикл выполнения, общий срок, счётчики, проверка повторов и причина остановки |
