@@ -10,8 +10,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SECRET = re.compile(
-    r"(?i)\b(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)\b"
-    r"|(?:sk-|nvapi-|tvly-)[a-zA-Z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY"
+    r"(?i)(?:\b|_)(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
+    r"""['"]?[ \t]*[=:][ \t]*['"]?[^\s'"]"""
+    r"|\bbearer[ \t]+[a-z0-9._~+/-]+"
+    r"|(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8,}|-----BEGIN [^\n]*PRIVATE KEY"
 )
 
 

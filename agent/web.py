@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
+from .storage import SECRET
 from .tools import InvalidArguments, Tool, ToolFailure, ToolSpec
 
 
@@ -33,16 +34,45 @@ def public_url(value: str) -> str:
             parts.scheme not in {"https", "http"}
             or parts.username is not None
             or parts.port not in (None, 80, 443)
-            or "." not in host
+            or not host
+            or "%" in host
             or host.endswith((".localhost", ".internal", ".local"))
             or re.search(r"(?i)(token|password|signature|api[_-]?key|secret)=", parts.query)
         ):
             return ""
-        if re.fullmatch(r"[0-9.]+", host) and not ipaddress.ip_address(host).is_global:
-            return ""
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if (
+                "." not in host
+                or ":" in host
+                or re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*", host)
+            ):
+                return ""
+        else:
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+                address = address.ipv4_mapped
+            if not address.is_global or address.is_multicast:
+                return ""
         return urlunsplit(parts._replace(fragment=""))
     except ValueError:
         return ""
+
+
+def _same_page(original: str, returned: str) -> bool:
+    if not returned:
+        return False
+    if original == returned:
+        return True
+    left, right = urlsplit(original), urlsplit(returned)
+    return (
+        (left.scheme == right.scheme or (left.scheme, right.scheme) == ("http", "https"))
+        and all(p.port in (None, 443 if p.scheme == "https" else 80) for p in (left, right))
+        and (left.hostname or "").removeprefix("www.")
+        == (right.hostname or "").removeprefix("www.")
+        and left.path.removesuffix("/") == right.path.removesuffix("/")
+        and left.query == right.query
+    )
 
 
 def _clean(value: object, limit: int) -> str:
@@ -165,14 +195,7 @@ class Web:
 
     def search(self, args: Mapping[str, str], timeout: float) -> str:
         query = args["query"].strip()
-        if (
-            len(query) > 512
-            or not query.isprintable()
-            or re.search(
-                r"(?i)(?:password|token|api[_-]?key|secret)\s*[=:]|(?:sk-|tvly-|nvapi-)[a-z0-9_-]{8,}",
-                query,
-            )
-        ):
+        if len(query) > 512 or not query.isprintable() or SECRET.search(query):
             raise InvalidArguments
         self.searches += 1
         site = _SITE.search(self.question) or _SITE.search(query)
@@ -216,9 +239,11 @@ class Web:
         raw = _tavily(url, timeout, extract=True)
         for row in raw:
             content = excerpt(row.get("raw_content"), self.question, self.limit)
-            if not content or public_url(str(row.get("url", ""))) != url:
+            returned = public_url(str(row.get("url", "")))
+            if not content or not _same_page(url, returned):
                 continue
             key = self._register(url, _clean(row.get("title"), 140))
+            self.sources[key] = Source(self.sources[key].title, returned)
             return f"[{key}] {self.sources[key].title}\n{content}"[: self.limit]
         return "Текст страницы недоступен. Используй другие результаты или уточни запрос."
 
@@ -227,16 +252,18 @@ class Web:
         return "\n".join(f"[{k}] {self.sources[k].title}\n    {self.sources[k].url}" for k in keys)
 
     def answer(self, text: str) -> str | None:
-        """Require references to this task's evidence, never accept model-authored URLs."""
+        """Validate references in prose and render web links only from current evidence."""
         if self.used and not self.sources:
             return "Не удалось найти подходящие источники. Попробуйте уточнить запрос."
-        ids = list(dict.fromkeys(re.findall(r"\[([0-9]+)\]", text)))
-        if not self.used and not ids and not re.search(r"(?i)https?://|www\.", text):
-            return text
+        prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
+        ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
+        if not self.used:
+            return None if ids else text
         if (
             not ids
             or any(i not in self.sources for i in ids)
-            or re.search(r"(?i)https?://|www\.|\]\(|\[\d+\s*[,–-]", text)
+            or re.search(r"(?i)https?://|www\.|\]\(", text)
+            or re.search(r"(?<!\w)\[\d+\s*[,–-]", prose)
         ):
             return None
         return text.rstrip() + "\n\nИсточники\n" + self.links(ids)

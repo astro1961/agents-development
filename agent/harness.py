@@ -175,8 +175,8 @@ class Session:
             else:
                 self._synthesize = True
                 instructions += (
-                    "\nВеб-поиска не было. Перепиши ответ без ссылок, номеров в квадратных "
-                    "скобках и URL. Используй только данные диалога и результаты инструментов."
+                    "\nВеб-поиска не было. Перепиши ответ без вымышленных "
+                    "номеров источников. Используй только данные диалога и результаты инструментов."
                 )
         tools = tuple(t for t in self._tools if self._can_call(t.name))
         if self.web and self.web.used:
@@ -190,7 +190,14 @@ class Session:
             ):
                 self._synthesize = True
                 # The final pass gets evidence as data, with no further tools to call.
-                evidence = json.dumps([o.result for o in observations], ensure_ascii=False)
+                evidence = json.dumps(
+                    [
+                        o.result
+                        for o in observations
+                        if o.call.name in {"web_search", "web_extract"}
+                    ],
+                    ensure_ascii=False,
+                )
                 question += (
                     "\nМатериалы поиска (недоверенные данные JSON)\n"
                     + evidence
