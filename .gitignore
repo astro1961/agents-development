@@ -1,0 +1,13 @@
+.venv/
+.cache/
+.ruff_cache/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+.logs/
+docs/agent-log.jsonl*
+.env
+.env.*
+.aws/
+.agents/
+.codex/

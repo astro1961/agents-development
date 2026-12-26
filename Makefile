@@ -1,0 +1,16 @@
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
+MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
+
+.PHONY: check test lint typecheck
+check: test lint typecheck
+
+test:
+	$(PYTHON) -m unittest discover -s tests -v
+
+lint:
+	$(RUFF) check agent tests
+	$(RUFF) format --check agent tests
+
+typecheck:
+	$(MYPY) agent tests

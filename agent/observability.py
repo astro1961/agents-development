@@ -1,0 +1,98 @@
+"""Application logs are independent from the development hook's journal."""
+
+import json
+import logging
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from io import TextIOWrapper
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from uuid import uuid4
+
+LOG_PATH = Path(".logs/agent.jsonl")
+LOG = logging.getLogger("agent")
+LOG.propagate = False
+LOG.addHandler(logging.NullHandler())
+
+
+def _private_file(path: str, flags: int) -> int:
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+class PrivateLog(RotatingFileHandler):
+    def _open(self) -> TextIOWrapper:
+        return open(self.baseFilename, "a", encoding="utf-8", opener=_private_file)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # The logging default prints a traceback and the record to stderr.
+        raise OSError("log_error") from None
+
+
+class EventFormatter(logging.Formatter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.run_id = uuid4().hex
+
+    def format(self, record: logging.LogRecord) -> str:
+        event = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "run_id": self.run_id,
+            "level": record.levelname.lower(),
+            "event": record.msg,
+        }
+        for key in (
+            "status",
+            "steps",
+            "tool_calls",
+            "duration_ms",
+            "json_mode",
+            "max_steps",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        ):
+            if key in record.__dict__:
+                event[key] = record.__dict__[key]
+        return json.dumps(event, ensure_ascii=False)
+
+
+@contextmanager
+def logging_session(json_mode: bool, *, chat: bool = False) -> Iterator[None]:
+    level = os.environ.get("AGENT_LOG_LEVEL", "info").upper()
+    if level not in {"DEBUG", "INFO", "WARN", "ERROR"}:
+        raise ValueError("AGENT_LOG_LEVEL")
+    LOG_PATH.parent.mkdir(mode=0o700, exist_ok=True)
+    if LOG_PATH.parent.is_symlink():
+        raise OSError("log_error")
+    file = PrivateLog(LOG_PATH, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
+    handlers: list[logging.Handler] = [file]
+    if not json_mode:
+        stderr = logging.StreamHandler()
+        if chat:
+            stderr.setLevel(logging.ERROR)
+        handlers.append(stderr)
+    previous_level = LOG.level
+    LOG.setLevel(level)
+    formatter = EventFormatter()
+    try:
+        for handler in handlers:
+            handler.setFormatter(formatter)
+            LOG.addHandler(handler)
+        LOG.info("startup", extra={"json_mode": json_mode})
+        try:
+            yield
+        finally:
+            LOG.info("shutdown")
+    finally:
+        for handler in handlers:
+            LOG.removeHandler(handler)
+            handler.close()
+        LOG.setLevel(previous_level)

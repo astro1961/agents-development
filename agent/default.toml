@@ -1,0 +1,9 @@
+instructions = "Работай только с локальными учебными данными. Не выдавай примеры за реальные вакансии."
+tools = ["calculate", "search_demo_jobs"]
+
+[limits]
+max_steps = 4
+max_tool_calls = 2
+timeout_seconds = 15
+max_result_chars = 4000
+history_turns = 4

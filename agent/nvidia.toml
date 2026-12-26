@@ -1,0 +1,6 @@
+provider = "nvidia"
+instructions = "Отвечай по-русски. Для арифметики используй calculate с выражением из двух чисел и одной операции. Вызывай только один инструмент за шаг. Вакансии вымышленные, всегда отмечай это."
+tools = ["calculate", "search_demo_jobs"]
+
+[limits]
+timeout_seconds = 60

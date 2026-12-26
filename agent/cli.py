@@ -1,0 +1,113 @@
+"""One task per invocation. Machine-readable output stays on stdout."""
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import NoReturn
+
+from .config import DEFAULT_PROFILE, load_profile
+from .core import Result, run_task
+from .demo import DemoProvider, demo_registry
+from .harness import Session
+from .nvidia import NVIDIAProvider
+from .observability import LOG, logging_session
+from .providers import Provider
+
+_ERRORS = {
+    "missing_key": "Задайте NVIDIA_API_KEY в окружении.",
+    "auth_error": "NVIDIA отклонила ключ или доступ к модели.",
+    "rate_limit": "Достигнут лимит запросов NVIDIA.",
+    "usage_error": "Проверьте аргументы запуска через --help.",
+    "config_error": "Проверьте профиль TOML и AGENT_LOG_LEVEL.",
+    "log_error": "Не удалось открыть локальный журнал.",
+    "input_error": "Не удалось прочитать задачу.",
+    "empty_task": "Укажите задачу.",
+    "unknown_tool": "Инструмент не зарегистрирован.",
+    "forbidden_tool": "Профиль запрещает этот инструмент.",
+    "invalid_arguments": "Недопустимые аргументы инструмента.",
+    "step_limit": "Не осталось шага для обработки результата.",
+    "tool_limit": "Исчерпан лимит вызовов инструментов.",
+    "result_too_large": "Результат инструмента превышает лимит.",
+    "timeout": "Истекло время задачи.",
+    "cancelled": "Задача отменена.",
+    "no_progress": "Действие повторилось с тем же результатом.",
+    "tool_error": "Ошибка выполнения инструмента.",
+    "provider_error": "Ошибка обращения к модели.",
+    "invalid_response": "Некорректный ответ модели.",
+}
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # Never include arbitrary command-line arguments in diagnostics.
+        raise ValueError("usage")
+
+
+def execute(argv: Sequence[str]) -> Result:
+    parser = Parser(
+        prog="python3 -m agent",
+        description="Агент. Для диалога запустите python3 -m agent chat",
+        allow_abbrev=False,
+    )
+    parser.add_argument("task", nargs="?", help="задача в кавычках или ввод через stdin")
+    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="профиль TOML")
+    parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
+    try:
+        args = parser.parse_args(argv)
+    except ValueError:
+        return Result("usage_error", None, 0, 0, 0)
+    try:
+        session = Session(load_profile(args.profile), demo_registry())
+    except (ValueError, OSError):
+        LOG.error("profile_failed")
+        return Result("config_error", None, 0, 0, 0)
+    provider: Provider = DemoProvider()
+    if session.profile.provider == "nvidia":
+        key = os.environ.get("NVIDIA_API_KEY", "").strip()
+        if not key:
+            LOG.warning("missing_key")
+            return Result("missing_key", None, 0, 0, 0)
+        provider = NVIDIAProvider(key)
+    LOG.info("profile_loaded", extra={"max_steps": session.profile.limits.max_steps})
+    try:
+        if args.task is None and sys.stdin.isatty() and not args.json:
+            print("Введите задачу, например «вакансии Python» или «12 * 7»", file=sys.stderr)
+        task = args.task if args.task is not None else sys.stdin.readline().rstrip("\r\n")
+    except (OSError, UnicodeError):
+        LOG.error("input_failed")
+        return Result("input_error", None, 0, 0, 0)
+    return run_task(task, session, provider)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    json_mode = "--json" in options
+    try:
+        chat = bool(argv and argv[0] == "chat" and not json_mode)
+        with logging_session(json_mode, chat=chat):
+            if chat:
+                from .chat import chat_main
+
+                return chat_main(argv[1:], _ERRORS)
+            result = execute(argv)
+    except OSError:
+        result = Result("log_error", None, 0, 0, 0)
+    except ValueError:
+        result = Result("config_error", None, 0, 0, 0)
+    except KeyboardInterrupt:
+        result = Result("cancelled", None, 0, 0, 0)
+
+    if json_mode:
+        print(json.dumps(asdict(result), ensure_ascii=False))
+    elif result.answer is not None:
+        print(result.answer)
+    else:
+        print(_ERRORS[result.status], file=sys.stderr)
+    if result.status == "cancelled":
+        return 130
+    return 0 if result.status == "ok" else 1

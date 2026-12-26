@@ -1,0 +1,124 @@
+import io
+import json
+import logging
+import os
+import unittest
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from pathlib import Path
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from agent.cli import main
+from agent.config import load_profile
+from agent.observability import LOG_PATH, PrivateLog
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        self.enterContext(patch.dict(os.environ, {"AGENT_LOG_LEVEL": "debug"}))
+
+    def invoke(self, *args: str, stdin: str = "") -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(out), patch("sys.stdin", io.StringIO(stdin)):
+            code = main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_json_only_and_log_privacy(self) -> None:
+        code, out, err = self.invoke("--json", stdin="вакансии synthetic_marker\n")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["status"], "ok")
+        self.assertEqual(S_IMODE(LOG_PATH.stat().st_mode), 0o600)
+        logs = LOG_PATH.read_text()
+        self.assertNotIn("synthetic_marker", logs)
+        self.assertNotIn("Совпадений", logs)
+        records = [json.loads(line) for line in logs.splitlines()]
+        self.assertEqual(len({record["run_id"] for record in records}), 1)
+        events = [record["event"] for record in records]
+        self.assertEqual(events.count("startup"), 1)
+        self.assertEqual(events.count("provider_call"), 2)
+        self.assertEqual(events.count("tool_call"), 1)
+        self.assertEqual(events[-1], "shutdown")
+
+    def test_console_streams_and_level(self) -> None:
+        code, out, err = self.invoke("12*7")
+        self.assertEqual((code, out), (0, "84\n"))
+        self.assertIn("task_finished", err)
+        self.assertNotIn("12*7", err)
+        with patch.dict(os.environ, {"AGENT_LOG_LEVEL": "warn"}):
+            self.assertEqual(self.invoke("12*7"), (0, "84\n", ""))
+        with patch.dict(os.environ, {"AGENT_LOG_LEVEL": "invalid"}):
+            code, out, err = self.invoke("--json", "12*7")
+            self.assertEqual((code, json.loads(out)["status"], err), (1, "config_error", ""))
+
+    def test_invalid_config_and_cli_flags_never_echo_user_input(self) -> None:
+        path = Path("synthetic_marker.toml")
+        path.write_text("bad = synthetic_marker", encoding="utf-8")
+        for args, status in [
+            (["--profile", str(path), "task"], "config_error"),
+            (["--profile", "missing.toml", "task"], "config_error"),
+            (["--synthetic_marker"], "usage_error"),
+            ([" "], "empty_task"),
+            (["1/0"], "invalid_arguments"),
+        ]:
+            with self.subTest(args=args):
+                code, out, err = self.invoke("--json", *args)
+                self.assertEqual((code, json.loads(out)["status"], err), (1, status, ""))
+                self.assertNotIn("synthetic_marker", out + LOG_PATH.read_text())
+
+    def test_custom_profile_limits_and_permissions(self) -> None:
+        profile = Path("custom.toml")
+        profile.write_text('instructions = "test"\ntools = ["calculate"]\n[limits]\nmax_steps = 1')
+        for task, status in [("1+1", "step_limit"), ("вакансии Go", "step_limit")]:
+            code, out, _ = self.invoke("--profile", str(profile), "--json", task)
+            self.assertEqual((code, json.loads(out)["status"]), (1, status))
+        profile.write_text('instructions = "test"\ntools = []')
+        code, out, _ = self.invoke("--profile", str(profile), "--json", "12*7")
+        self.assertEqual((code, json.loads(out)["status"]), (1, "forbidden_tool"))
+
+    def test_invalid_profile_types_and_unknown_options(self) -> None:
+        path = Path("config.toml")
+        for fragment in [
+            'tools = "calculate"',
+            'tools = ["calculate", "calculate"]',
+            "tools = []\n[limits]\nmax_steps = true",
+            "tools = []\n[limits]\nmax_steps = 0",
+            "tools = []\n[limits]\nmax_step = 2",
+            "tools = []\nextra = 42",
+            "",
+        ]:
+            path.write_text('instructions = "test"\n' + fragment)
+            with self.assertRaises(ValueError):
+                load_profile(path)
+
+    def test_rotation_retains_private_modes(self) -> None:
+        path = Path("rotation.jsonl")
+        path.touch(mode=0o644)
+        handler = PrivateLog(path, maxBytes=50, backupCount=2, encoding="utf-8")
+        try:
+            for _ in range(5):
+                handler.emit(logging.LogRecord("test", logging.INFO, "", 0, "x" * 30, (), None))
+        finally:
+            handler.close()
+        paths = list(Path.cwd().glob("rotation.jsonl*"))
+        self.assertEqual(len(paths), 3)
+        for file in paths:
+            self.assertEqual(S_IMODE(file.stat().st_mode), 0o600)
+
+    def test_symlink_in_place_of_log_cannot_redirect_writes(self) -> None:
+        target = Path("unrelated").resolve()
+        target.write_text("untouched")
+        LOG_PATH.parent.mkdir()
+        LOG_PATH.symlink_to(target)
+        code, out, err = self.invoke("--json", "12*7")
+        self.assertEqual((code, json.loads(out)["status"], err), (1, "log_error", ""))
+        self.assertEqual(target.read_text(), "untouched")
+
+    def test_log_failure_keeps_json_stream_clean(self) -> None:
+        with patch.object(PrivateLog, "shouldRollover", side_effect=OSError("private")):
+            code, out, err = self.invoke("--json", "12*7")
+        self.assertEqual((code, json.loads(out)["status"], err), (1, "log_error", ""))
+        self.assertNotIn("private", out)
+        self.assertEqual(self.invoke("--json", "1+1")[0], 0)
