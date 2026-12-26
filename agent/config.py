@@ -61,6 +61,7 @@ class Profile:
     profile_id: str = "default"
     sessions: bool = False
     model: Model = Model()
+    confirm_tools: frozenset[str] = frozenset()
 
 
 def _profile_id(path: Path) -> str:
@@ -79,12 +80,25 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
     instructions = data.get("instructions")
     names = data.get("tools")
     groups = data.get("toolsets", [])
+    confirm = data.get("confirm_tools", [])
     sessions = data.get("sessions", False)
     limits = data.get("limits", {})
     model = data.get("model", {})
     if (
         data.keys()
-        - {"instructions", "tools", "limits", "provider", "toolsets", "sessions", "model"}
+        - {
+            "instructions",
+            "tools",
+            "limits",
+            "provider",
+            "toolsets",
+            "sessions",
+            "model",
+            "confirm_tools",
+        }
+        or not isinstance(confirm, list)
+        or any(not isinstance(t, str) or not t for t in confirm)
+        or len(set(confirm)) != len(confirm)
         or not isinstance(model, dict)
         or model.keys() - {field.name for field in fields(Model)}
         or type(sessions) is not bool
@@ -110,4 +124,5 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         _profile_id(path),
         sessions,
         Model(**model),
+        frozenset(confirm),
     )

@@ -2,9 +2,11 @@
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 from .harness import Session
+from .hooks import Approval, Cached, Deny
 from .observability import LOG
 from .providers import Answer, Decision, Observation, Provider, ProviderFailure, ToolBatch
 from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure
@@ -24,6 +26,7 @@ def run_task(
     session: Session,
     provider: Provider,
     *,
+    approve: Approval | None = None,
     on_tool: Callable[[ToolCall, float], None] | None = None,
 ) -> Result:
     limits = session.profile.limits
@@ -31,6 +34,7 @@ def run_task(
     deadline = started + limits.timeout_seconds
     steps = calls = repairs = 0
     observations: list[Observation] = []
+    phase = "hook"
 
     def remaining() -> float:
         seconds = deadline - time.monotonic()
@@ -40,38 +44,86 @@ def run_task(
 
     def finish(status: str, answer: str | None = None) -> Result:
         elapsed = int((time.monotonic() - started) * 1000)
-        log = LOG.info if status == "ok" else LOG.warning
-        log(
-            "task_finished",
-            extra={"status": status, "steps": steps, "tool_calls": calls, "duration_ms": elapsed},
-        )
-        return Result(status, answer, steps, calls, elapsed)
+        result = Result(status, answer, steps, calls, elapsed)
+        session.hooks.on_task_end(result)
+        return result
 
-    if not question.strip():
-        return finish("empty_task")
+    def invoke(call: ToolCall, group: int | None) -> None:
+        nonlocal phase, calls
+        phase = "tool"
+        try:
+            tool = session.resolve(call)
+        except LookupError:
+            raise ToolFailure("unknown_tool") from None
+        except PermissionError:
+            raise ToolFailure("forbidden_tool") from None
 
-    initial = session.begin(question.strip())
-    phase = "provider"
+        phase = "hook"
+        call = replace(call, arguments=MappingProxyType(dict(call.arguments)))
+        verdict = session.hooks.before_tool(call, tuple(observations), approve)
+        if isinstance(verdict, Deny):
+            raise ToolFailure("forbidden_tool")
+        if isinstance(verdict, Cached):
+            text = verdict.result
+            remaining()
+        else:
+            phase = "tool"
+            LOG.debug("tool_call", extra={"tool_calls": calls + 1})
+            timeout = remaining()
+            calls += 1
+            before = time.monotonic() if on_tool else 0
+            text = tool.execute(call.arguments, timeout)
+            remaining()
+            phase = "hook"
+            if on_tool:
+                on_tool(call, time.monotonic() - before)
+
+        if not isinstance(text, str):
+            raise ToolFailure("tool_error")
+        if len(text) > limits.max_result_chars:
+            raise ToolFailure("result_too_large")
+        observation = session.hooks.after_tool(Observation(call, text, group))
+        if len(observation.result) > limits.max_result_chars:
+            raise ToolFailure("result_too_large")
+        if observation in observations:
+            if isinstance(verdict, Cached):
+                return
+            raise ToolFailure("no_progress")
+        observations.append(observation)
+
     try:
+        initial = session.begin(question.strip())
+        if not question.strip():
+            return finish("empty_task")
         while steps < limits.max_steps:
-            phase = "provider"
+            phase = "hook"
             if initial is not None:
                 reply: Decision = initial
                 initial = None
+                remaining()
             else:
                 request = session.request(question, tuple(observations))
+                phase = "provider"
                 timeout = remaining()
                 steps += 1
                 LOG.debug("provider_call", extra={"steps": steps})
-                reply = provider.complete(request, timeout=timeout)
-            remaining()
+                raw = provider.complete(request, timeout=timeout)
+                if not isinstance(raw, (ToolCall, ToolBatch, Answer)) or (
+                    isinstance(raw, Answer)
+                    and (not isinstance(raw.text, str) or not raw.text.strip())
+                ):
+                    return finish("invalid_response")
+                phase = "hook"
+                decision = session.hooks.after_model(raw, last=steps == limits.max_steps)
+                remaining()
+                if decision is None:
+                    continue
+                reply = decision
             if isinstance(reply, Answer):
                 if not isinstance(reply.text, str) or not reply.text.strip():
                     return finish("invalid_response")
-                text = session.finalize(question, reply.text, last=steps == limits.max_steps)
-                if text is None:
-                    continue
-                return finish("ok", text)
+                session.remember(question, reply.text)
+                return finish("ok", reply.text)
             batch = reply.calls if isinstance(reply, ToolBatch) else (reply,)
             if not batch or any(
                 not isinstance(c, ToolCall) or not isinstance(c.name, str) for c in batch
@@ -83,25 +135,12 @@ def run_task(
                 return finish("tool_limit")
             group = steps if len(batch) > 1 else None
             for call in batch:
-                if session.reuse_observation(call, observations):
-                    break
-                phase = "tool"
                 try:
-                    try:
-                        tool = session.resolve(call)
-                    except LookupError:
-                        return finish("unknown_tool")
-                    except PermissionError:
-                        return finish("forbidden_tool")
-                    LOG.debug("tool_call", extra={"tool_calls": calls + 1})
-                    timeout = remaining()
-                    calls += 1
-                    before = time.monotonic() if on_tool else 0
-                    text = tool.execute(call.arguments, timeout)
-                    remaining()
+                    invoke(call, group)
                 except InvalidArguments as exc:
                     if (
-                        isinstance(exc, RejectedArguments)
+                        phase != "tool"
+                        or isinstance(exc, RejectedArguments)
                         or repairs >= limits.argument_retries
                         or steps + 1 >= limits.max_steps
                         or calls >= limits.max_tool_calls
@@ -113,17 +152,6 @@ def run_task(
                     observations.append(
                         Observation(call, hint[: limits.max_result_chars], group, error=True)
                     )
-                    continue
-                if on_tool:
-                    on_tool(call, time.monotonic() - before)
-                if not isinstance(text, str):
-                    return finish("tool_error")
-                if len(text) > limits.max_result_chars:
-                    return finish("result_too_large")
-                observation = Observation(call, text, group)
-                if observation in observations:
-                    return finish("no_progress")
-                observations.append(observation)
     except (ProviderFailure, ToolFailure) as exc:
         return finish(exc.status)
     except InvalidArguments:

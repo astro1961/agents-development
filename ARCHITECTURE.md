@@ -35,13 +35,18 @@ flowchart TD
     Groups --> Memory["memory.Memory"] --> MD["Каталог профиля Markdown"]
     Groups --> Skills["skills.Skills"] --> Registry
     Skills --> Builtin["Встроенные и профильные SKILL.md"]
-    Session -->|Инструкции задачи| Skills
+    Session --> Hooks["hooks.Hooks · цепочка обработчиков"]
+    Engine -->|События задачи, модели и инструментов| Hooks
+    Hooks --> Policies["policies · правила профиля"]
+    Policies -->|Инструкции задачи| Skills
+    Policies -->|Подтверждение| Chat
     Web --> Registry
     Memory --> Registry
     Session --> History["conversation.History · последние пары и выдержки"]
     Session -->|Чат с sessions| Archive["conversation.Archive"] --> MD
-    Session -->|Сверка ссылок| Web
-    Session -->|Контекст и локальные команды| Memory
+    Policies -->|Сверка ссылок| Web
+    Policies -->|Контекст| Memory
+    Session -->|Локальные команды| Memory
     Groups --> DemoDB["Два DemoShop → SQLite в памяти"]
     DemoDB --> Reports["Reports одной компании"]
     Reports -->|Разрешённые отчёты| Registry
@@ -73,6 +78,8 @@ flowchart TD
 | `skills.py`, `builtin_skills/` | Каталог SKILL.md и подключение инструкции к задаче по [ADR-0007](docs/adr/0007-skills.md) |
 | `conversation.py` | Архив диалога, восстановление и ограничение истории для модели |
 | `storage.py` | Приватный каталог профиля, чтение Markdown, проверка сигнатур секретов для хранения и поиска, блокировка и атомарная замена |
+| `hooks.py` | [Шесть событий задачи](docs/HOOKS.md), порядок обработчиков, запрос подтверждения и кеш |
+| `policies.py` | Телеметрия, дата, доступ к сети и заметкам, выбор навыка, проверка веб-ответа и подтверждение действий |
 | `core.py` | Цикл выполнения, общий срок, счётчики, проверка повторов и причина остановки |
 | `providers.py` | Протокол модели и структуры запросов, ответов, истории и результатов действий |
 | `tools.py` | Реестр доступных действий, проверка прав и формы аргументов |
@@ -92,26 +99,36 @@ sequenceDiagram
     participant C as CLI
     participant E as Движок
     participant H as Сессия и реестр
+    participant K as Хуки
     participant P as DemoProvider
     participant T as search_demo_jobs
     C->>E: Задача и сессия
+    E->>K: on_task_start
     E->>H: Собрать контекст
+    H->>K: before_model
     H-->>E: История, инструкции, разрешённые инструменты
     E->>P: Первый запрос
     P-->>E: Найти учебные вакансии по слову Python
+    E->>K: after_model
     E->>H: Проверить права и аргументы
     alt Вызов разрешён и есть бюджет
         H-->>E: Инструмент
+        E->>K: before_tool, разрешение
         E->>T: Строка поиска и остаток времени
         T-->>E: Два совпадения
+        E->>K: after_tool
         E->>H: Дополнить контекст результатом
+        H->>K: before_model
         H-->>E: Запрос с результатом поиска
         E->>P: Второй запрос
         P-->>E: Итоговый текст
+        E->>K: after_model
         E->>H: Запомнить вопрос и ответ
+        E->>K: on_task_end
         E-->>C: Ответ и счётчики
     else Отказ в доступе
         H-->>E: Инструмент запрещён
+        E->>K: on_task_end
         E-->>C: forbidden_tool
     end
 ```
@@ -122,7 +139,7 @@ sequenceDiagram
 
 После получения кабинетов планируется сверить данные WB и Ozon с отчётами продавца и подключить адаптеры чтения. Порядок перехода описан в [руководстве](docs/MARKETPLACE.md).
 
-Облачный режим реализован через `Provider` ([ADR-0002](docs/adr/0002-nvidia.md)). Устройство веб-профиля описано в [ADR-0005](docs/adr/0005-research.md). Архив сессий отделён от долговременной памяти по [ADR-0006](docs/adr/0006-sessions.md). Возобновление незавершённых задач и согласование внешних действий остаются в [дорожной карте](docs/ROADMAP.md).
+Облачный режим реализован через `Provider` ([ADR-0002](docs/adr/0002-nvidia.md)). Устройство веб-профиля описано в [ADR-0005](docs/adr/0005-research.md). Архив сессий отделён от долговременной памяти по [ADR-0006](docs/adr/0006-sessions.md). Подтверждения инструментов реализованы через [ADR-0009](docs/adr/0009-hooks.md). Возобновление незавершённых задач и защита от повторной отправки остаются в [дорожной карте](docs/ROADMAP.md).
 
 ## Проверка и сопровождение
 

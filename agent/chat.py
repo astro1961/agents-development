@@ -1,6 +1,7 @@
 """Interactive terminal session with optional profile-scoped archives."""
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -37,6 +38,7 @@ COMMANDS = {
     "/clear": "очистить экран",
     "/stats": "статистика",
     "/tools": "инструменты",
+    "/hooks": "активные хуки профиля",
     "/profile": "текущий профиль и наборы инструментов",
     "/context": "история, объём памяти и инструменты",
     "/model": "модель",
@@ -196,6 +198,16 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             name += " " + session.skills.selected.name
         print(f"  ✓ {name}  {seconds * 1000:.1f} ms", flush=True)
 
+    def approve(call: ToolCall) -> bool:
+        clear_wait()
+        arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
+        print(safe(f"  Подтверждение · {call.name} {arguments}"))
+        try:
+            answer = input("  Разрешить этот вызов? [да/Нет] ")
+        except EOFError:
+            return False
+        return answer.strip().casefold() in {"да", "yes"}
+
     provider: Provider = DemoProvider()
     if cloud:
         key = api_key()
@@ -339,7 +351,9 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             if tty and cloud:
                 waiting = True
                 print("  … NVIDIA", end="", flush=True)
-            result = run_task(line, session, provider, on_tool=show_tool)
+            result = run_task(
+                line, session, provider, on_tool=show_tool, approve=approve if tty else None
+            )
             clear_wait()
             stats.last = result.duration_ms
             stats.tools += result.tool_calls

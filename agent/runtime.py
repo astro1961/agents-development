@@ -1,6 +1,6 @@
 """Compose only selected toolsets and manage their per-session resources."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
@@ -8,6 +8,7 @@ from .config import Profile
 from .conversation import Archive
 from .demo import basic_tools
 from .harness import Session
+from .hooks import Hook
 from .marketplace.tools import REPORTS, sample_tools
 from .memory import Memory, MemoryErrorLocal
 from .observability import LOG
@@ -17,7 +18,9 @@ from .web import Web
 
 
 @contextmanager
-def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
+def open_session(
+    profile: Profile, *, chat: bool = False, hooks: Sequence[Hook] = ()
+) -> Iterator[Session]:
     with ExitStack() as stack:
         web = Web(profile.limits.max_result_chars) if "web" in profile.toolsets else None
         try:
@@ -55,5 +58,11 @@ def open_session(profile: Profile, *, chat: bool = False) -> Iterator[Session]:
         bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
         yield Session(
-            bound, Registry(*tools), web=web, memory=memory, archive=archive, skills=skills
+            bound,
+            Registry(*tools),
+            web=web,
+            memory=memory,
+            archive=archive,
+            skills=skills,
+            hooks=hooks,
         )

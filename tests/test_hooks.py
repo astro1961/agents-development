@@ -1,0 +1,190 @@
+import io
+import json
+import os
+import unittest
+from contextlib import chdir, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from agent.cli import main
+from agent.config import load_profile
+from agent.core import Result, run_task
+from agent.demo import DemoProvider
+from agent.harness import Session
+from agent.hooks import AskUser, Cached, Deny, Hook, Verdict
+from agent.providers import Answer, Decision, Observation, Request, ToolBatch
+from agent.runtime import open_session
+from agent.tools import Registry, Tool, ToolCall, ToolSpec
+
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+CALL = ToolCall("calculate", {"expression": "4*3"})
+
+
+class Trace(Hook):
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def on_task_start(self, question: str) -> None:
+        self.events.append("start")
+
+    def before_model(self, request: Request) -> Request:
+        self.events.append("request")
+        return replace(request, instructions=request.instructions + " marker")
+
+    def after_model(self, reply: Decision, *, last: bool) -> Decision:
+        self.events.append("reply")
+        return reply
+
+    def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
+        self.events.append("check")
+        return super().before_tool(call, observations)
+
+    def after_tool(self, observation: Observation) -> str:
+        self.events.append("read")
+        return observation.result.upper()
+
+    def on_task_end(self, result: Result) -> None:
+        self.events.append(result.status)
+
+
+class Rule(Hook):
+    def __init__(self, verdict: Verdict) -> None:
+        self.verdict = verdict
+
+    def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
+        return self.verdict
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.root)))
+        self.trace = Trace()
+        self.work = Mock(return_value="data")
+        self.tool = Tool(ToolSpec("calculate", "test", ("expression",)), self.work)
+        self.profile = replace(load_profile(), tools=frozenset({"calculate"}))
+        self.provider = Mock()
+        self.provider.complete.side_effect = [CALL, Answer("done")]
+
+    def session(self, *hooks: Hook) -> Session:
+        return Session(self.profile, Registry(self.tool), hooks=(*hooks, self.trace))
+
+    def test_lifecycle_and_transformations(self) -> None:
+        session = self.session()
+        result = run_task("q", session, self.provider)
+        self.assertEqual(result.answer, "done")
+        self.assertEqual(
+            self.trace.events,
+            ["start", "request", "reply", "check", "read", "request", "reply", "ok"],
+        )
+        last = self.provider.complete.call_args.args[0]
+        self.assertEqual(last.observations[0].result, "DATA")
+        self.assertTrue(last.instructions.endswith(" marker"))
+        self.work.assert_called_once()
+        session.reset()
+        self.assertEqual(self.trace.events.count("start"), 1)
+
+    def test_cache_chains_after_tool_and_still_requires_consent(self) -> None:
+        session = self.session(Rule(Cached("cached")), Rule(AskUser()), Rule(AskUser()))
+        approve = Mock(return_value=True)
+        result = run_task("q", session, self.provider, approve=approve)
+        self.assertEqual((result.status, result.tool_calls), ("ok", 0))
+        approve.assert_called_once_with(CALL)
+        self.work.assert_not_called()
+        req = self.provider.complete.call_args.args[0]
+        self.assertEqual(req.observations[0].result, "CACHED")
+
+    def test_denial_wins_over_cache_and_approval(self) -> None:
+        approve = Mock(return_value=True)
+        session = self.session(Rule(Cached("data")), Rule(AskUser()), Rule(Deny()))
+        result = run_task("q", session, self.provider, approve=approve)
+        self.assertEqual(result.status, "forbidden_tool")
+        approve.assert_not_called()
+        self.work.assert_not_called()
+        self.assertEqual(self.trace.events[-1], "forbidden_tool")
+
+    def test_cache_cannot_grant_access_or_overflow(self) -> None:
+        for profile, status in (
+            (replace(self.profile, tools=frozenset()), "forbidden_tool"),
+            (
+                replace(self.profile, limits=replace(self.profile.limits, max_result_chars=1)),
+                "result_too_large",
+            ),
+        ):
+            session = Session(profile, Registry(self.tool), hooks=[Rule(Cached("abc"))])
+            self.assertEqual(run_task("4*3", session, DemoProvider()).status, status)
+        self.work.assert_not_called()
+
+    def test_profile_confirmation_per_call_and_fail_closed(self) -> None:
+        path = self.root / "confirm.toml"
+        path.write_text('instructions="test"\ntools=["calculate"]\nconfirm_tools=["calculate"]\n')
+        with open_session(load_profile(path)) as session:
+            self.assertIn("ApprovalHook", session.local("/hooks") or "")
+            for consent in (False, True):
+                result = run_task(
+                    "4*3", session, DemoProvider(), approve=Mock(return_value=consent)
+                )
+                self.assertEqual(result.status, "ok" if consent else "forbidden_tool")
+            self.assertEqual(run_task("4*3", session, DemoProvider()).status, "forbidden_tool")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main(["--profile", str(path), "--json", "4*3"]), 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "forbidden_tool")
+        with (
+            self.assertRaises(ValueError),
+            open_session(replace(self.profile, confirm_tools=frozenset({"unknown"}))),
+        ):
+            pass
+
+    def test_failures_end_once_and_do_not_leak(self) -> None:
+        class Broken(Hook):
+            def before_model(self, request: Request) -> Request:
+                raise RuntimeError("synthetic private message")
+
+            def on_task_end(self, result: Result) -> None:
+                raise RuntimeError("synthetic private message")
+
+        with self.assertLogs("agent", level="INFO") as log:
+            result = run_task("test", self.session(Broken()), self.provider)
+        self.assertEqual(result.status, "hook_error")
+        self.assertEqual(self.trace.events, ["start", "hook_error"])
+        self.provider.complete.assert_not_called()
+        self.assertNotIn("synthetic private message", repr(log.output))
+
+    def test_task_end_on_cancellation_and_empty_input(self) -> None:
+        session = self.session()
+        self.provider.complete.side_effect = KeyboardInterrupt
+        self.assertEqual(run_task("test", session, self.provider).status, "cancelled")
+        self.assertEqual(run_task(" ", session, self.provider).status, "empty_task")
+        self.assertEqual(
+            self.trace.events, ["start", "request", "cancelled", "start", "empty_task"]
+        )
+
+    def test_initial_search_obeys_hooks_before_network(self) -> None:
+        with (
+            open_session(load_profile(PROFILE), hooks=[Rule(Deny()), self.trace]) as session,
+            patch("agent.web._tavily") as search,
+        ):
+            result = run_task("/search q", session, self.provider)
+            self.assertEqual(result.status, "forbidden_tool")
+            search.assert_not_called()
+            self.provider.complete.assert_not_called()
+
+    def test_each_batch_member_obeys_isolation_even_on_cache_hits(self) -> None:
+        web = ToolCall("web_search", {"query": "test"})
+        note = ToolCall("memory_search", {"query": "test"})
+        skill = ToolCall("skill_load", {"name": "check-sources"})
+        with open_session(load_profile(PROFILE), hooks=[Rule(Cached("data"))]) as session:
+            for batch in ((note, web), (web, note), (web, skill)):
+                self.provider.complete.side_effect = [ToolBatch(batch)]
+                result = run_task("test", session, self.provider)
+                self.assertEqual(result.status, "forbidden_tool")
+                self.assertEqual(result.tool_calls, 0)
+            self.provider.complete.side_effect = [Answer("fresh")]
+            self.assertEqual(run_task("next", session, self.provider).answer, "fresh")
+            self.assertIn(
+                "web_search", {t.name for t in self.provider.complete.call_args.args[0].tools}
+            )
