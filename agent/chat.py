@@ -22,7 +22,7 @@ from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
 from .config import load_profile
-from .core import run_task
+from .core import Result, run_task
 from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
@@ -30,7 +30,7 @@ from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider
 from .observability import LOG
-from .providers import Observation, Provider
+from .providers import Observation, Provider, Request
 from .runtime import open_session
 from .tools import ToolCall
 
@@ -107,7 +107,6 @@ class Stats:
     reasoning_tokens: int = 0
 
     def record(self, counts: dict[str, int]) -> None:
-        self.reasoning_chars += counts.get("reasoning_chars", 0)
         self.reasoning_tokens += counts.get("reasoning_tokens", 0)
         self.context = counts.get("prompt_tokens")
         if self.context is not None and "completion_tokens" in counts:
@@ -184,11 +183,25 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
 
     def emit(text: str) -> None:
         nonlocal writing
+        if tty and waiting:
+            print("\r\033[2K  … отвечает", flush=True)
         clear_wait()
         print(safe(text), end="", flush=True)
         writing = True
 
     class Display(Hook):
+        def before_model(self, ctx: TaskContext, request: Request) -> Request:
+            nonlocal waiting
+            if tty and cloud:
+                waiting = True
+                print("\r\033[2K  … думает", end="", flush=True)
+            return request
+
+        def on_task_end(self, ctx: TaskContext, result: Result) -> None:
+            for response in ctx.responses:
+                stats.record(response.usage)
+            stats.reasoning_chars += result.reasoning_chars
+
         def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
             if not ctx.cached:
                 show_tool(observation.call, ctx.tool_ms)
@@ -230,9 +243,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print(errors["missing_key"], file=sys.stderr)
             return 1
         transforms = any(type(h).after_model is not Hook.after_model for h in session.hooks.entries)
-        provider = NVIDIAProvider(
-            key, emit=None if transforms else emit, usage=lambda counts: stats.record(counts)
-        )
+        provider = NVIDIAProvider(key, emit=None if transforms else emit)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
 
     def editor() -> PromptSession[str] | None:
@@ -364,9 +375,6 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         else:
             writing = False
             measured = stats.measured
-            if tty and cloud:
-                waiting = True
-                print("  … NVIDIA", end="", flush=True)
             result = run_task(line, session, provider, approve=approve if tty else None)
             clear_wait()
             stats.last = result.duration_ms
@@ -380,6 +388,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             if result.answer is None:
                 print(errors[result.status])
             elif not writing:
+                if tty and cloud:
+                    print("  … отвечает")
                 print(safe(result.answer))
             show_warning()
             if session.memory and session.memory.pending:

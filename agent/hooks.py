@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from .observability import LOG
-from .providers import Decision, Observation, Request
+from .providers import Decision, ModelResponse, Observation, Request
 from .tools import ToolCall
 
 if TYPE_CHECKING:
@@ -18,6 +18,7 @@ class TaskContext:
     question: str
     started: float = field(default_factory=time.monotonic)
     deadline: float = float("inf")
+    responses: list[ModelResponse] = field(default_factory=list)
     step: int = 0
     tool_calls: int = 0
     observations: tuple[Observation, ...] = ()

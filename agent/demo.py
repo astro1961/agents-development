@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 
 from .marketplace.tools import REPORTS, local_query
-from .providers import Answer, Provider, Request
+from .providers import Answer, ModelResponse, Provider, Request
 from .tools import InvalidArguments, Registry, Tool, ToolCall, ToolSpec
 
 _EXPRESSION = re.compile(r"(-?[0-9]{1,9})\s*([+*/×-])\s*(-?[0-9]{1,9})")
@@ -49,7 +49,13 @@ def demo_registry(*extra: Tool) -> Registry:
 
 
 class DemoProvider(Provider):
-    def complete(self, request: Request, *, timeout: float) -> Answer | ToolCall:
+    def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+        decision = self._decide(request)
+        return ModelResponse(
+            decision, finish_reason="stop" if isinstance(decision, Answer) else "tool_calls"
+        )
+
+    def _decide(self, request: Request) -> Answer | ToolCall:
         if request.observations:
             return Answer(request.observations[-1].result)
         text = request.question.strip()

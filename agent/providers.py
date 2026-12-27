@@ -46,9 +46,11 @@ Decision = Answer | ToolCall | ToolBatch
 
 
 @dataclass(frozen=True)
-class ResponseInfo:
-    finish_reason: str
-    usage: dict[str, int]
+class ModelResponse:
+    decision: Decision | None
+    usage: dict[str, int] = field(default_factory=dict)
+    finish_reason: str = "stop"
+    reasoning_chars: int = 0
 
 
 class ProviderFailure(Exception):
@@ -57,6 +59,6 @@ class ProviderFailure(Exception):
 
 
 class Provider(Protocol):
-    def complete(self, request: Request, *, timeout: float) -> Decision:
+    def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         """Return the next decision within the remaining task budget in seconds."""
         ...

@@ -8,7 +8,7 @@ from typing import Any
 
 from .config import DEFAULT_MODEL
 from .observability import LOG
-from .providers import Answer, Decision, ProviderFailure, Request, ResponseInfo, ToolBatch
+from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
 
 MODEL = DEFAULT_MODEL
@@ -97,13 +97,7 @@ def _reasoning_size(message: dict[str, Any]) -> int:
     return len(value) if isinstance(value, str) else 0
 
 
-def decode(
-    raw: bytes,
-    record: Callable[[dict[str, int]], None] | None = None,
-    *,
-    report: Callable[[ResponseInfo], None] | None = None,
-    reasoning_chars: int = 0,
-) -> Decision:
+def decode(raw: bytes, *, reasoning_chars: int = 0) -> ModelResponse:
     try:
         data = json.loads(raw)
         usage = data.get("usage") or {}
@@ -120,27 +114,23 @@ def decode(
         message = choice.get("message") or {}
         reason = choice["finish_reason"]
         reasoning_chars += _reasoning_size(message)
-        if reasoning_chars:
-            counts["reasoning_chars"] = reasoning_chars
-        if record:
-            record(counts)
         if counts:
             LOG.info("nvidia_usage", extra=counts)
-        if report and reason in ("stop", "tool_calls", "length"):
-            report(ResponseInfo(reason, counts))
         if reason == "length":
-            raise ProviderFailure("output_limit")
+            return ModelResponse(None, counts, reason, reasoning_chars)
         calls = message.get("tool_calls")
         if not calls and reason == "stop":
             answer = message["content"]
             if isinstance(answer, str) and answer.strip():
-                return Answer(answer)
+                return ModelResponse(Answer(answer), counts, reason, reasoning_chars)
         if reason == "tool_calls" and isinstance(calls, list) and calls:
             batch = tuple(_call(call) for call in calls)
             ids = [call.call_id for call in batch if call.call_id]
             if len(set(ids)) != len(ids):
                 raise ProviderFailure("invalid_response")
-            return batch[0] if len(batch) == 1 else ToolBatch(batch)
+            return ModelResponse(
+                batch[0] if len(batch) == 1 else ToolBatch(batch), counts, reason, reasoning_chars
+            )
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         pass
     raise ProviderFailure("invalid_response")
@@ -149,11 +139,8 @@ def decode(
 def read_stream(
     response: HTTPResponse,
     emit: Callable[[str], None],
-    usage: Callable[[dict[str, int]], None],
     deadline: float,
-    *,
-    report: Callable[[ResponseInfo], None] | None = None,
-) -> Decision:
+) -> ModelResponse:
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
     reasoning_chars = 0
@@ -212,9 +199,7 @@ def read_stream(
                     fragment["id"] = None
             message["tool_calls"] = calls
         result = {"choices": [{"message": message, "finish_reason": finish}], "usage": counts}
-        return decode(
-            json.dumps(result).encode(), usage, report=report, reasoning_chars=reasoning_chars
-        )
+        return decode(json.dumps(result).encode(), reasoning_chars=reasoning_chars)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise ProviderFailure("invalid_response") from None
 
@@ -225,18 +210,11 @@ class NVIDIAProvider:
         key: str,
         *,
         emit: Callable[[str], None] | None = None,
-        usage: Callable[[dict[str, int]], None] = lambda _: None,
     ) -> None:
         self._key = key
         self.emit = emit
-        self.usage = usage
-        self.last_response: ResponseInfo | None = None
 
-    def _record(self, info: ResponseInfo) -> None:
-        self.last_response = info
-
-    def complete(self, request: Request, *, timeout: float) -> Decision:
-        self.last_response = None
+    def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         start = time.monotonic()
         conn = HTTPSConnection("integrate.api.nvidia.com", timeout=timeout)
         status = 0
@@ -262,13 +240,11 @@ class NVIDIAProvider:
             if status != 200:
                 raise ProviderFailure("provider_error")
             if self.emit:
-                return read_stream(
-                    response, self.emit, self.usage, start + timeout, report=self._record
-                )
+                return read_stream(response, self.emit, start + timeout)
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ProviderFailure("invalid_response")
-            return decode(raw, self.usage, report=self._record)
+            return decode(raw)
         finally:
             conn.close()
             LOG.info(

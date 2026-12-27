@@ -33,8 +33,9 @@ class ChatTests(unittest.TestCase):
                 {"choices": [{"delta": {"content": "вет"}, "finish_reason": "stop"}]},
                 {"choices": [], "usage": {"prompt_tokens": i, "completion_tokens": 4}},
             )
-            result = read_stream(response, parts.append, stats.record, float("inf"))
-            self.assertEqual(result, Answer("Привет"))
+            result = read_stream(response, parts.append, float("inf"))
+            stats.record(result.usage)
+            self.assertEqual(result.decision, Answer("Привет"))
         self.assertEqual(parts, ["При", "вет"] * 2)
         self.assertEqual((stats.context, stats.incoming, stats.outgoing), (25, 35, 8))
 
@@ -49,7 +50,7 @@ class ChatTests(unittest.TestCase):
             {"choices": [{"delta": {"tool_calls": [first]}}]},
             {"choices": [{"delta": {"tool_calls": [second]}, "finish_reason": "tool_calls"}]},
         )
-        result = read_stream(response, Mock(), Mock(), float("inf"))
+        result = read_stream(response, Mock(), float("inf")).decision
         self.assertIsInstance(result, ToolCall)
         assert isinstance(result, ToolCall)
         self.assertEqual(result.call_id, "one")
@@ -59,9 +60,9 @@ class ChatTests(unittest.TestCase):
         response = Mock()
         response.readline.return_value = b""
         with self.assertRaises(ProviderFailure):
-            read_stream(response, Mock(), Mock(), float("inf"))
+            read_stream(response, Mock(), float("inf"))
         with self.assertRaises(TimeoutError):
-            read_stream(response, Mock(), Mock(), 0)
+            read_stream(response, Mock(), 0)
         self.assertEqual(safe("a\x1b[2J\rb"), "a[2Jb")
 
     def test_commands(self) -> None:

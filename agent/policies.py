@@ -34,6 +34,17 @@ class Telemetry(Hook):
                 "steps": result.steps,
                 "tool_calls": result.tool_calls,
                 "duration_ms": result.duration_ms,
+                "reasoning_chars": result.reasoning_chars,
+                **{
+                    k: result.usage[k]
+                    for k in (
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "total_tokens",
+                        "reasoning_tokens",
+                    )
+                    if k in result.usage
+                },
             },
         )
 

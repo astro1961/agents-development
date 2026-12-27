@@ -1,13 +1,21 @@
 """Bounded synchronous task loop. One step is one provider invocation."""
 
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from .harness import Session
 from .hooks import Approval, Cached, Deny, FinishTools, TaskContext
 from .observability import LOG
-from .providers import Answer, Decision, Observation, Provider, ProviderFailure, ToolBatch
+from .providers import (
+    Answer,
+    Decision,
+    ModelResponse,
+    Observation,
+    Provider,
+    ProviderFailure,
+    ToolBatch,
+)
 from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure
 
 
@@ -18,6 +26,9 @@ class Result:
     steps: int
     tool_calls: int
     duration_ms: int
+    usage: dict[str, int] = field(default_factory=dict)
+    finish_reason: str | None = None
+    reasoning_chars: int = 0
 
 
 def run_task(
@@ -41,7 +52,20 @@ def run_task(
 
     def finish(status: str, answer: str | None = None) -> Result:
         elapsed = ctx.duration_ms
-        result = Result(status, answer, ctx.step, ctx.tool_calls, elapsed)
+        usage: dict[str, int] = {}
+        for response in ctx.responses:
+            for name, count in response.usage.items():
+                usage[name] = usage.get(name, 0) + count
+        result = Result(
+            status,
+            answer,
+            ctx.step,
+            ctx.tool_calls,
+            elapsed,
+            usage,
+            ctx.responses[-1].finish_reason if ctx.responses else None,
+            sum(r.reasoning_chars for r in ctx.responses),
+        )
         session.hooks.on_task_end(ctx, result)
         return result
 
@@ -128,7 +152,19 @@ def run_task(
                 timeout = remaining()
                 ctx.step += 1
                 LOG.debug("provider_call", extra={"steps": ctx.step})
-                raw = provider.complete(request, timeout=timeout)
+                response = provider.complete(request, timeout=timeout)
+                if not isinstance(response, ModelResponse):
+                    # Existing local providers may still return just the decision.
+                    if not isinstance(response, (Answer, ToolCall, ToolBatch)):
+                        return finish("invalid_response")
+                    response = ModelResponse(
+                        response,
+                        finish_reason="stop" if isinstance(response, Answer) else "tool_calls",
+                    )
+                ctx.responses.append(response)
+                if response.finish_reason == "length":
+                    return finish("output_limit")
+                raw = response.decision
                 if not isinstance(raw, (ToolCall, ToolBatch, Answer)) or (
                     isinstance(raw, Answer)
                     and (not isinstance(raw.text, str) or not raw.text.strip())

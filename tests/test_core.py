@@ -5,7 +5,7 @@ from agent.config import Limits, Profile, load_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider, demo_registry
 from agent.harness import Session
-from agent.providers import Answer, Request, Turn
+from agent.providers import Answer, ModelResponse, Request, Turn
 from agent.tools import Registry, Tool, ToolCall, ToolSpec
 
 CALL = ToolCall("lookup", {"query": "example"})
@@ -17,10 +17,10 @@ class Script:
         self.requests: list[Request] = []
         self.timeouts: list[float] = []
 
-    def complete(self, request: Request, *, timeout: float) -> Answer | ToolCall:
+    def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         self.requests.append(request)
         self.timeouts.append(timeout)
-        return next(self.replies)
+        return ModelResponse(next(self.replies))
 
 
 class EngineTests(unittest.TestCase):
@@ -132,7 +132,7 @@ class EngineTests(unittest.TestCase):
         model = Script(CALL, Answer("ok"))
         with patch("agent.core.time.monotonic", side_effect=[0, 1, 2, 3, 4, 5, 6, 7]):
             result = run_task("x", self.new_session(timeout_seconds=10), model)
-        self.assertEqual(result, Result("ok", "ok", 2, 1, 7000))
+        self.assertEqual(result, Result("ok", "ok", 2, 1, 7000, finish_reason="stop"))
         self.assertEqual(model.timeouts, [9, 5])
         self.execute.assert_called_once_with(CALL.arguments, 7)
 

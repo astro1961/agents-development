@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from agent.config import load_profile
 from agent.core import run_task
 from agent.nvidia import NVIDIAProvider, decode, payload, read_stream
-from agent.providers import Answer, Observation, ProviderFailure, Request
+from agent.providers import Answer, ModelResponse, Observation, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall
 
@@ -116,14 +116,15 @@ class ModelTests(unittest.TestCase):
         )
         stream = Mock()
         stream.readline = io.BytesIO(raw.encode()).readline
-        counts = Mock()
         emit = Mock()
-        batch = read_stream(stream, emit, counts, float("inf"))
+        batch = read_stream(stream, emit, float("inf"))
         self.assertEqual(
-            batch,
-            decode(response("tool_calls", tool_calls=[function(0, "2+3"), function(1, "1+2")])),
+            batch.decision,
+            decode(
+                response("tool_calls", tool_calls=[function(0, "2+3"), function(1, "1+2")])
+            ).decision,
         )
-        self.assertEqual(counts.call_args.args[0]["reasoning_chars"], 6)
+        self.assertEqual(batch.reasoning_chars, 6)
         emit.assert_not_called()
         self.assertNotIn("hidden", repr(batch))
 
@@ -137,8 +138,8 @@ class ModelTests(unittest.TestCase):
             result = run_task("q", self.session, provider)
         self.assertEqual(result.status, "output_limit")
         self.assertEqual(self.session.history_size, 0)
-        meta = provider.last_response
-        assert meta is not None
+        meta = result
+        self.assertEqual(result.reasoning_chars, 6)
         self.assertEqual(meta.finish_reason, "length")
         self.assertEqual(meta.usage["reasoning_tokens"], 3)
         self.assertNotIn("hidden", repr(meta) + repr(log.output))
@@ -167,3 +168,18 @@ class ModelTests(unittest.TestCase):
         self.assertEqual((result.status, result.steps), ("invalid_arguments", 2))
         model.complete.side_effect = [ToolCall("calculate", {}), Answer("corrected")]
         self.assertEqual(run_task("q", self.session, model).answer, "corrected")
+
+    def test_usage_totals_across_decisions(self) -> None:
+        llm = Mock()
+        llm.complete.side_effect = [
+            ModelResponse(
+                ToolCall("calculate", {"expression": "2*4"}),
+                {"prompt_tokens": 4, "completion_tokens": 6},
+                "tool_calls",
+                24,
+            ),
+            ModelResponse(Answer("8"), {"prompt_tokens": 10, "completion_tokens": 1}, "stop", 2),
+        ]
+        result = run_task("q", self.session, llm)
+        self.assertEqual(result.usage, {"prompt_tokens": 14, "completion_tokens": 7})
+        self.assertEqual((result.finish_reason, result.reasoning_chars), ("stop", 26))

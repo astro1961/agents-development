@@ -51,7 +51,8 @@ flowchart TD
     DemoDB --> Reports["Reports одной компании"]
     Reports -->|Разрешённые отчёты| Registry
     Chat --> Engine
-    Nvidia -->|SSE, usage| Chat
+    Nvidia -->|SSE| Chat
+    Context -->|Метрики решений| Chat
     Engine --> Context["TaskContext · бюджет и наблюдения"]
     Context --> Hooks
     Hooks -->|after_tool| Chat
@@ -59,7 +60,7 @@ flowchart TD
     Engine -->|Контекст и права| Session
     Session --> Registry["tools.Registry"]
     Engine -->|Request| Provider["providers.Provider"]
-    Provider -->|Answer, ToolCall или ToolBatch| Engine
+    Provider -->|ModelResponse| Engine
     Provider -.-> Demo["demo.DemoProvider"]
     Provider -.-> Nvidia["nvidia.NVIDIAProvider"] --> NIM["NVIDIA NIM Chat Completions"]
     Engine -->|Проверенный вызов| Tool["tools.Tool"]
