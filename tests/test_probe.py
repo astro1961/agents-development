@@ -117,3 +117,17 @@ class ProbeTests(unittest.TestCase):
         data = json.loads(output.getvalue())
         self.assertEqual(len(data["runs"]), 2)
         self.assertIsNone(data["runs"][0]["metrics"]["tokens"])
+        self.assertIsNone(data["runs"][0]["metrics"]["coverage"])
+
+    def test_numeric_boundary_rejects_1984_for_19_and_84(self) -> None:
+        exp = Probe(
+            self.bundle,
+            "q",
+            Budget(4, 0),
+            require=("19", "84"),
+            executor=lambda _: Mock(complete=Mock(return_value=ModelResponse(Answer("1984")))),
+            workers=1,
+        )
+        run = exp.run("concat", self.bundle)
+        self.assertEqual(run.metrics["coverage"], 0)
+        self.assertEqual(run.matched, frozenset())

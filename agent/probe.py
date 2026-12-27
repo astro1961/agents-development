@@ -2,9 +2,10 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -22,6 +23,12 @@ from .trace import TraceHook
 Executor = Callable[[Profile], Provider]
 
 
+def contains_term(text: str, needle: str) -> bool:
+    left = r"(?<!\w)" if needle[:1].isalnum() else ""
+    right = r"(?!\w)" if needle[-1:].isalnum() else ""
+    return re.search(left + re.escape(needle) + right, text) is not None
+
+
 @dataclass(frozen=True)
 class Run:
     name: str
@@ -30,6 +37,7 @@ class Run:
     metrics: dict[str, int | None]
     evidence: frozenset[str]
     matched: frozenset[int]
+    tool_counts: tuple[tuple[str, int], ...] = field(default=())
 
 
 def diff_runs(base: Run, other: Run) -> dict[str, int | None]:
@@ -100,10 +108,11 @@ class Probe:
                     body = answer.removesuffix(appendix)
                     citations = len(session.web.cited)
             folded = body.casefold()
-            matched = frozenset(i for i, s in enumerate(self.require) if s in folded)
-            evidence = frozenset(
-                e["tool"] for e in events if e["event"] == "tool" and e["status"] == "ok"
+            matched = frozenset(i for i, s in enumerate(self.require) if contains_term(folded, s))
+            counts = Counter(
+                str(e["tool"]) for e in events if e["event"] == "tool" and e["status"] == "ok"
             )
+            evidence = frozenset(counts)
             usage = result.usage
             tokens = usage.get("total_tokens")
             if tokens is None and {"prompt_tokens", "completion_tokens"} <= usage.keys():
@@ -118,12 +127,18 @@ class Probe:
                 "tokens": tokens,
                 "duration_ms": result.duration_ms,
                 "citations": citations,
-                "coverage": 100 * len(matched) // len(self.require)
-                if self.require
-                else 100 * bool(answer),
+                "coverage": 100 * len(matched) // len(self.require) if self.require else None,
             }
             write_md(target / "trajectory.json", json.dumps(data, indent=2) + "\n")
-            return Run(name, result, data["id"], metrics, evidence, matched)
+            return Run(
+                name,
+                result,
+                data["id"],
+                metrics,
+                evidence,
+                matched,
+                tuple(sorted(counts.items())),
+            )
 
     def compare(self, variants: dict[str, Path]) -> list[Run]:
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
@@ -207,9 +222,10 @@ def probe_main(argv: Sequence[str]) -> int:
         print("Профиль  Статус                 Шаги  Вызовы  Повторы  Ошибки  Полнота  Токены")
         for run in runs:
             m = run.metrics
+            cov = f"{m['coverage']}%" if m["coverage"] is not None else "—"
             print(
                 f"{run.name:<8} {run.result.status:<22} {m['steps']!s:>4} {m['calls']!s:>7}"
-                f" {m['retries']!s:>8} {m['errors']!s:>7} {m['coverage']!s:>7}%"
+                f" {m['retries']!s:>8} {m['errors']!s:>7} {cov:>8}"
                 f" {m['tokens'] if m['tokens'] is not None else '—'!s:>7}"
             )
         print("Выбран", selection)

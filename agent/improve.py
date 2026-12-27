@@ -109,9 +109,11 @@ def improved(base: Run, other: Run) -> bool:
 
 
 def preserves(base: Run, other: Run) -> bool:
+    other_counts = dict(other.tool_counts)
     return (
         base.matched <= other.matched
         and base.evidence <= other.evidence
+        and all(other_counts.get(name, 0) >= count for name, count in base.tool_counts)
         and all(
             (other.metrics[k] or 0) >= (base.metrics[k] or 0) for k in ("coverage", "citations")
         )

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .config import Profile
 from .observability import LOG
+from .probe import contains_term
 from .storage import SECRET, read_md
 
 if TYPE_CHECKING:
@@ -75,7 +76,8 @@ class Router:
             return Outcome("ok", self._answers[key], [], 0)
 
         def verified(text: str) -> bool:
-            return all(item.casefold() in text.casefold() for item in self.require)
+            folded = text.casefold()
+            return all(contains_term(folded, item.casefold()) for item in self.require)
 
         result = self.study.run(question, strategy, verify=verified if self.require else None)
         if (

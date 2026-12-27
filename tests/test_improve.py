@@ -65,6 +65,13 @@ class ImproveTests(unittest.TestCase):
         base = self.exp.run("base", DEMO_BUNDLE)
         other = replace(base, matched=frozenset({1}), metrics={**base.metrics, "retries": 0})
         self.assertFalse(improved(base, other))
+        fewer_calls = replace(
+            base,
+            tool_counts=(("calculate", 1),),
+            metrics={**base.metrics, "retries": 0},
+        )
+        two_calls = replace(base, tool_counts=(("calculate", 2),))
+        self.assertFalse(improved(two_calls, fewer_calls))
 
     def test_combination_must_retain_each_selected_gain(self) -> None:
         original = self.exp.run
