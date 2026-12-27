@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent.config import DEFAULT_PROFILE, load_profile
+from agent.config import demo_profile, load_profile
 from agent.memory import Memory
 from agent.runtime import open_session
 from agent.tools import InvalidArguments
@@ -48,7 +48,7 @@ class SearchTests(unittest.TestCase):
             self.memory.search({"query": "маяк"}, 0)
 
     def test_local_recall_does_not_resume_or_send_history(self) -> None:
-        profile = load_profile(DEFAULT_PROFILE.with_name("research.toml"))
+        profile = load_profile()
         with open_session(profile, chat=True) as session:
             session.remember("Договор по Маяку", "Отправили в пятницу")
             session.reset()
@@ -62,7 +62,7 @@ class SearchTests(unittest.TestCase):
         with open_session(profile) as session:
             self.assertIn("пятницу", session.local("/recall договор") or "")
             self.assertIsNone(session.archive)
-        with open_session(load_profile()) as session:
+        with open_session(demo_profile()) as session:
             self.assertIn("отключён", session.local("/recall договор") or "")
 
     def test_or_fallback_no_starvation_diacritics_and_corrupt_file_resilience(self) -> None:

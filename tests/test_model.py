@@ -5,12 +5,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agent.config import load_profile
+from agent.config import Limits, Profile, load_profile
 from agent.core import run_task
-from agent.nvidia import NVIDIAProvider, decode, payload, read_stream
+from agent.demo import calculate
+from agent.llm import NVIDIAProvider, decode, payload, read_stream
 from agent.providers import Answer, ModelResponse, Observation, ProviderFailure, Request
 from agent.runtime import open_session
-from agent.tools import ToolCall
+from agent.tools import InvalidArguments, ToolCall
 
 
 def function(index: int, expression: str) -> dict[str, object]:
@@ -37,7 +38,12 @@ def response(reason: str, **message: object) -> bytes:
 
 class ModelTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.profile = load_profile(Path(__file__).resolve().parents[1] / "agent" / "nvidia.toml")
+        self.profile = Profile(
+            instructions="test",
+            tools=frozenset({"calculate", "search_demo_jobs"}),
+            limits=Limits(argument_retries=1, timeout_seconds=60),
+            provider="nvidia",
+        )
         self.session = self.enterContext(open_session(self.profile))
 
     def test_model_settings_and_validation(self) -> None:
@@ -128,7 +134,7 @@ class ModelTests(unittest.TestCase):
         emit.assert_not_called()
         self.assertNotIn("hidden", repr(batch))
 
-    @patch("agent.nvidia.HTTPSConnection")
+    @patch("agent.llm.HTTPSConnection")
     def test_truncated_output_counted_and_not_archived(self, http: Mock) -> None:
         reply = http.return_value.getresponse.return_value
         reply.status = 200
@@ -151,23 +157,44 @@ class ModelTests(unittest.TestCase):
                 decode(response("tool_calls", tool_calls=group))
 
     def test_retry_bad_calculation_and_no_automatic_repeat(self) -> None:
-        bad = ToolCall("calculate", {"expression": "(1+2)*3"})
+        bad = ToolCall("calculate", {"expression": "1/0"})
         model = Mock()
         model.complete.side_effect = [
             bad,
-            ToolCall("calculate", {"expression": "3*3"}),
+            ToolCall("calculate", {"expression": "(1+2)*3"}),
             Answer("9"),
         ]
         result = run_task("q", self.session, model)
         self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 1))
         sent = model.complete.call_args_list[1].args[0].observations[0]
         self.assertIn("invalid_arguments", sent.result)
-        self.assertNotIn("(1+2)*3", sent.result)
+        self.assertNotIn("1/0", sent.result)
         model.complete.side_effect = [bad, bad, Answer("ignored")]
         result = run_task("q", self.session, model)
         self.assertEqual((result.status, result.steps), ("invalid_arguments", 2))
         model.complete.side_effect = [ToolCall("calculate", {}), Answer("corrected")]
         self.assertEqual(run_task("q", self.session, model).answer, "corrected")
+
+    def test_safe_decimal_ast_calculator(self) -> None:
+        cases = {
+            "(1 + 2) * 3": "9",
+            "0.1 + 0.2": "0.3",
+            "15,5 * 2": "31",
+            "1000 - 15%": "850",
+            "1000 + 20%": "1200",
+            "200 * 15%": "30",
+            "50% + 25%": "0.75",
+            "2 ** 10": "1024",
+            "2 ^ 8": "256",
+            "-15 - -8": "-7",
+            "-(10 + 5) * 2": "-30",
+        }
+        for expr, expected in cases.items():
+            with self.subTest(expr=expr):
+                self.assertEqual(calculate({"expression": expr}, 1), expected)
+        for bad in ("1/0", "9 ** 101", "__import__('os')", "1 + ()", "100%%", "a + b"):
+            with self.subTest(bad=bad), self.assertRaises(InvalidArguments):
+                calculate({"expression": bad}, 1)
 
     def test_usage_totals_across_decisions(self) -> None:
         llm = Mock()

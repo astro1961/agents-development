@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from agent.budget import Budget
-from agent.config import Limits, load_profile
+from agent.config import Limits, demo_profile
 from agent.core import run_task
 from agent.hooks import Hook, TaskContext
 from agent.providers import Answer, Observation, ProviderFailure, Request, Turn
@@ -14,7 +14,7 @@ from agent.tools import ToolCall, ToolSpec
 class ContextTests(unittest.TestCase):
     def test_trim_oldest_complete_pairs_without_mutating_history(self) -> None:
         profile = replace(
-            load_profile(), tools=frozenset(), instructions="role", limits=Limits(context_chars=12)
+            demo_profile(), tools=frozenset(), instructions="role", limits=Limits(context_chars=12)
         )
         with open_session(profile) as session:
             session.remember("old", "old")
@@ -52,7 +52,7 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Limits(context_chars=0)
         provider = Mock()
-        profile = replace(load_profile(), tools=frozenset(), limits=Limits(context_chars=500))
+        profile = replace(demo_profile(), tools=frozenset(), limits=Limits(context_chars=500))
         with open_session(profile, hooks=(Large(),)) as session:
             result = run_task("q", session, provider)
         self.assertEqual((result.status, result.steps), ("context_limit", 0))
@@ -71,7 +71,7 @@ class ContextTests(unittest.TestCase):
         self.assertLess(replace(request, observations=()).fit_context(size)[1], size)
 
     def test_tool_result_can_stop_following_step(self) -> None:
-        base = load_profile()
+        base = demo_profile()
         with open_session(base) as session:
             _, minimum = session.request("2+2").fit_context(10000)
         profile = replace(base, limits=Limits(context_chars=minimum))

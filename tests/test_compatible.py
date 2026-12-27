@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 
 from agent.chat import chat_loop
 from agent.cli import execute
-from agent.config import DEFAULT_PROFILE, Model, load_profile
-from agent.nvidia import OpenAICompatibleProvider, payload
+from agent.config import Model, load_profile, model_preset
+from agent.llm import OpenAICompatibleProvider, payload
 from agent.providers import Answer, Observation, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall
@@ -63,8 +63,19 @@ class CompatibleTests(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 1)
         self.addCleanup(server.shutdown)
-        template = DEFAULT_PROFILE.with_name("local.toml").read_text()
-        self.path.write_text(template.replace("11434/v1", f"{server.server_port}/api/v1/"))
+        self.path.write_text(
+            f"""provider = "openai_compatible"
+instructions = "Отвечай кратко."
+tools = ["calculate"]
+[model]
+name = "qwen3:4b"
+base_url = "http://127.0.0.1:{server.server_port}/api/v1/"
+temperature = 0
+[limits]
+argument_retries = 1
+timeout_seconds = 60
+"""
+        )
         result = execute(["--profile", str(self.path), "Умножь 3 на 4"])
         self.assertEqual((result.answer, result.steps, result.tool_calls), ("12", 2, 1))
         output = io.StringIO()
@@ -98,7 +109,7 @@ class CompatibleTests(unittest.TestCase):
             self.assertEqual(len(call["tool_calls"]), 1)
             self.assertEqual(call["tool_calls"][0]["id"], result["tool_call_id"])
 
-    @patch("agent.nvidia.HTTPSConnection")
+    @patch("agent.llm.HTTPSConnection")
     def test_workers_stream_keeps_numeric_chunks_including_zero(self, connection: Mock) -> None:
         reply = connection.return_value.getresponse.return_value
         reply.status = 200
@@ -130,7 +141,7 @@ base_url="https://api.example.org/v1"
 api_key_env="TEST_PROVIDER_API_KEY"
 """)
         args = ["--profile", str(self.path), "Question"]
-        with patch("agent.nvidia.HTTPSConnection") as connection:
+        with patch("agent.llm.HTTPSConnection") as connection:
             with patch.dict(os.environ, TEST_PROVIDER_API_KEY=""):
                 self.assertEqual(execute(args).status, "missing_key")
             connection.assert_not_called()
@@ -153,9 +164,9 @@ api_key_env="TEST_PROVIDER_API_KEY"
                 Model(base_url=url)
         with self.assertRaises(ValueError):
             Model(thinking="max")
-        profile = load_profile(DEFAULT_PROFILE.with_name("local.toml"))
+        preset = model_preset("local")
         for level in ("low", "medium", "high"):
-            model = replace(profile.model, thinking=level, final_thinking="off")
+            model = replace(preset.model, thinking=level, final_thinking="off")
             req = Request("", (), "q", (), (), model=model)
             self.assertEqual(payload(req)["reasoning_effort"], level)
             self.assertEqual(payload(replace(req, final_only=True))["reasoning_effort"], "none")
@@ -163,7 +174,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
             self.assertTrue(native["chat_template_kwargs"]["enable_thinking"])
 
     def test_workers_duplicate_ids_and_stop_tool_call_and_error_usage(self) -> None:
-        from agent.nvidia import decode
+        from agent.llm import decode
         from agent.providers import ToolBatch
 
         distinct_dup = json.dumps(
@@ -248,7 +259,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
     def test_stream_null_error_sparse_indices_usage_on_error_and_wall_clock_timeout(self) -> None:
         import time
 
-        from agent.nvidia import read_stream
+        from agent.llm import read_stream
         from agent.providers import ToolBatch
 
         # 1. "error": null is tolerated, sparse 1-based tool indices work cleanly.

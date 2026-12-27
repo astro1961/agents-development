@@ -1,6 +1,5 @@
 """Bind profile permissions, memory and current task evidence to one session."""
 
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
@@ -9,11 +8,10 @@ from .config import Model, Profile
 from .conversation import Archive, History
 from .hooks import Hook, Hooks, TaskContext
 from .observability import LOG
-from .policies import ApprovalHook, DateHook, Telemetry
+from .policies import ApprovalHook, DateHook, LanguageHook, Telemetry
 from .providers import Observation, Request, Turn
 from .storage import MemoryErrorLocal
 from .tools import Registry, Tool, ToolCall, ToolSpec
-from .trace import TraceHook
 
 
 class Session:
@@ -40,10 +38,8 @@ class Session:
         if profile.confirm_tools - profile.tools:
             raise ValueError("Unknown tool for approval")
         features: list[Hook] = []
-        if os.environ.get("AGENT_TRACE") == "1":
-            features.append(TraceHook(profile.profile_id, self.tools))
         if profile.provider != "demo":
-            features.append(DateHook())
+            features.extend((DateHook(), LanguageHook()))
         for capability in self.capabilities.values():
             features.extend(capability.hooks())
         if profile.confirm_tools:
@@ -54,10 +50,10 @@ class Session:
     def profile(self) -> Profile:
         return self._profile
 
-    def set_model(self, provider: str, model: Model) -> None:
+    def set_model(self, provider: str, model: Model, model_key: str = "") -> None:
         if provider not in {"nvidia", "openai_compatible"}:
             raise ValueError("Unsupported provider")
-        self._profile = replace(self._profile, provider=provider, model=model)
+        self._profile = replace(self._profile, provider=provider, model=model, model_key=model_key)
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:

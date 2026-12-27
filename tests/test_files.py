@@ -19,7 +19,7 @@ from agent.runtime import open_session
 from agent.tables import Tables, parse_decimal, sanitize_csv_cell
 from agent.tools import RejectedArguments, ToolCall
 
-WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "workspace.toml"
+WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
 
 def _build_xlsx(

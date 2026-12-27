@@ -1,16 +1,18 @@
-"""Load and validate one profile. A missing permission never grants access."""
+"""Load and validate models registry and agent profile. Missing permissions never grant access."""
 
 import hashlib
 import re
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
 from .storage import read_md
 
-DEFAULT_PROFILE = Path(__file__).with_name("default.toml")
+DEFAULT_PROFILE = Path(__file__).with_name("agent.toml")
+MODELS_FILE = Path(__file__).with_name("models.toml")
 DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+_PROVIDERS = ("demo", "nvidia", "openai_compatible")
 
 
 def endpoint(base_url: str) -> SplitResult:
@@ -68,6 +70,15 @@ class Model:
             raise ValueError("api_key_env")
 
 
+@dataclass(frozen=True)
+class ModelPreset:
+    key: str
+    provider: str
+    model: Model
+
+
+_MODEL_FIELDS = frozenset(field.name for field in fields(Model))
+
 _LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
     "max_steps": (1, 100),
     "max_tool_calls": (0, 100),
@@ -77,7 +88,6 @@ _LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
     "history_chars": (0, 500_000),
     "argument_retries": (0, 10),
     "context_chars": (1, 2_000_000),
-    "learning_steps": (1, 100),
     "max_total_tokens": (0, 10_000_000),
 }
 
@@ -92,7 +102,6 @@ class Limits:
     history_chars: int = 0
     argument_retries: int = 0
     context_chars: int = 64000
-    learning_steps: int = 3
     max_total_tokens: int = 0
 
     def __post_init__(self) -> None:
@@ -112,20 +121,79 @@ class Profile:
     limits: Limits
     provider: str = "demo"
     toolsets: tuple[str, ...] = ()
-    profile_id: str = "default"
+    profile_id: str = "agent"
     sessions: bool = False
     model: Model = Model()
     confirm_tools: frozenset[str] = frozenset()
-    bundle: Path | None = None
     workspace: Path | None = None
+    model_key: str = ""
 
-    def folder(self, name: str) -> Path | None:
-        if not self.bundle:
-            return None
-        folder = self.bundle / name
-        if self.bundle.is_symlink() or folder.is_symlink():
-            raise ValueError("Invalid bundle folder")
-        return folder if folder.is_dir() else None
+
+def _validate_provider_model(provider: str, model_data: dict[str, object]) -> Model:
+    if (
+        provider not in _PROVIDERS
+        or model_data.keys() - _MODEL_FIELDS
+        or (provider == "openai_compatible" and not {"base_url", "name"} <= model_data.keys())
+        or (provider != "openai_compatible" and {"base_url", "api_key_env"} & model_data.keys())
+    ):
+        raise ValueError("Invalid model config")
+    return Model(**model_data)  # type: ignore[arg-type]
+
+
+def load_models(path: Path = MODELS_FILE) -> dict[str, ModelPreset]:
+    raw = read_md(path, 32000)
+    if not raw:
+        raise ValueError("Invalid models registry")
+    data = tomllib.loads(raw)
+    models_table = data.get("models")
+    if data.keys() != {"models"} or not isinstance(models_table, dict) or not models_table:
+        raise ValueError("Invalid models registry")
+    presets: dict[str, ModelPreset] = {}
+    for key, entry in models_table.items():
+        if not re.fullmatch(r"[a-z0-9_-]{1,32}", key) or not isinstance(entry, dict):
+            raise ValueError("Invalid model preset")
+        provider = entry.get("provider")
+        if not isinstance(provider, str):
+            raise ValueError("Invalid model preset")
+        model_fields = {k: v for k, v in entry.items() if k != "provider"}
+        presets[key] = ModelPreset(key, provider, _validate_provider_model(provider, model_fields))
+    return presets
+
+
+def model_preset(name: str, *, path: Path = MODELS_FILE) -> ModelPreset:
+    presets = load_models(path)
+    preset = presets.get(name)
+    if preset is None:
+        raise ValueError("Unknown model preset")
+    return preset
+
+
+def apply_model(profile: Profile, name: str, *, models_path: Path = MODELS_FILE) -> Profile:
+    preset = model_preset(name, path=models_path)
+    merged = replace(
+        preset.model,
+        max_tokens=max(profile.model.max_tokens, preset.model.max_tokens),
+        final_thinking=(
+            preset.model.final_thinking
+            if preset.model.final_thinking is not None
+            else profile.model.final_thinking
+        ),
+    )
+    return replace(profile, provider=preset.provider, model=merged, model_key=preset.key)
+
+
+def demo_profile() -> Profile:
+    return Profile(
+        instructions="Отвечай кратко. Используй только разрешённые инструменты.",
+        tools=frozenset({"calculate", "search_demo_jobs"}),
+        limits=Limits(),
+        provider="demo",
+        toolsets=(),
+        profile_id="demo",
+        sessions=False,
+        model=Model(name="demo"),
+        model_key="demo",
+    )
 
 
 def _profile_id(path: Path) -> str:
@@ -137,31 +205,25 @@ def _profile_id(path: Path) -> str:
     return f"{slug}-{digest}"
 
 
-def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
-    bundle = path if path.is_dir() else None
-    if bundle:
-        if bundle.is_symlink():
-            raise ValueError("Invalid bundle")
-        bundle = bundle.resolve()
-        data = tomllib.loads(read_md(bundle / "harness.toml", 32000))
-        system = read_md(bundle / "system.md", 16000).strip()
-        if not system or "instructions" in data:
-            raise ValueError("Expected system.md as the single instruction source")
-        rules = read_md(bundle / "guardrails.md", 8000).strip()
-        data["instructions"] = (system + "\n\n" + rules).strip()
-    else:
-        raw = read_md(path, 32000)
-        if not raw:
-            raise ValueError("Invalid profile")
-        data = tomllib.loads(raw)
-    provider = data.get("provider", "demo")
+def load_profile(
+    path: Path = DEFAULT_PROFILE,
+    *,
+    model: str | None = None,
+    models_path: Path = MODELS_FILE,
+) -> Profile:
+    raw = read_md(path, 32000)
+    if not raw:
+        raise ValueError("Invalid profile")
+    data = tomllib.loads(raw)
     instructions = data.get("instructions")
     names = data.get("tools")
     groups = data.get("toolsets", [])
     confirm = data.get("confirm_tools", [])
     sessions = data.get("sessions", False)
     limits = data.get("limits", {})
-    model = data.get("model", {})
+    raw_model = data.get("model")
+    raw_provider = data.get("provider")
+
     if (
         data.keys()
         - {
@@ -177,15 +239,10 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         or not isinstance(confirm, list)
         or any(not isinstance(t, str) or not t for t in confirm)
         or len(set(confirm)) != len(confirm)
-        or not isinstance(model, dict)
-        or model.keys() - {field.name for field in fields(Model)}
         or type(sessions) is not bool
         or not isinstance(groups, list)
         or any(not isinstance(g, str) or not g for g in groups)
         or len(set(groups)) != len(groups)
-        or provider not in ("demo", "nvidia", "openai_compatible")
-        or (provider == "openai_compatible" and not {"base_url", "name"} <= model.keys())
-        or (provider != "openai_compatible" and {"base_url", "api_key_env"} & model.keys())
         or not isinstance(instructions, str)
         or not instructions.strip()
         or not isinstance(names, list)
@@ -195,15 +252,30 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         or limits.keys() - {field.name for field in fields(Limits)}
     ):
         raise ValueError("Invalid profile")
-    return Profile(
-        instructions,
-        frozenset(names),
-        Limits(**limits),
-        provider,
-        tuple(groups),
-        _profile_id(path),
-        sessions,
-        Model(**model),
-        frozenset(confirm),
-        bundle,
+
+    if isinstance(raw_model, str):
+        if raw_provider is not None:
+            raise ValueError("Invalid profile")
+        preset = model_preset(raw_model, path=models_path)
+        provider, model_obj, model_key = preset.provider, preset.model, preset.key
+    else:
+        provider = raw_provider if raw_provider is not None else "demo"
+        model_dict = raw_model if raw_model is not None else {}
+        if not isinstance(provider, str) or not isinstance(model_dict, dict):
+            raise ValueError("Invalid profile")
+        model_obj = _validate_provider_model(provider, model_dict)
+        model_key = provider if provider in ("demo", "nvidia") else ""
+
+    profile = Profile(
+        instructions=instructions,
+        tools=frozenset(names),
+        limits=Limits(**limits),
+        provider=provider,
+        toolsets=tuple(groups),
+        profile_id=_profile_id(path),
+        sessions=sessions,
+        model=model_obj,
+        confirm_tools=frozenset(confirm),
+        model_key=model_key,
     )
+    return apply_model(profile, model, models_path=models_path) if model else profile

@@ -4,9 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent.cli import execute
-from agent.nvidia import MODEL
+from agent.llm import MODEL
 
-ARGS = ["--profile", "agent/nvidia.toml", "Умножь 12 на 7"]
+ARGS = ["--model", "nvidia", "Умножь 12 на 7"]
 
 
 def action(identifier: str) -> bytes:
@@ -21,7 +21,7 @@ def action(identifier: str) -> bytes:
 
 
 @patch.dict(os.environ, NVIDIA_API_KEY="test-placeholder")
-@patch("agent.nvidia.HTTPSConnection")
+@patch("agent.llm.HTTPSConnection")
 class NvidiaTests(unittest.TestCase):
     def test_roundtrip(self, connection: Mock) -> None:
         client = connection.return_value
@@ -43,7 +43,8 @@ class NvidiaTests(unittest.TestCase):
         self.assertNotIn("test-placeholder", str(logs.output))
         body = json.loads(client.request.call_args.args[2])
         self.assertEqual(body["model"], MODEL)
-        self.assertEqual(body["tools"][0]["function"]["parameters"]["required"], ["expression"])
+        calc_tool = next(t for t in body["tools"] if t["function"]["name"] == "calculate")
+        self.assertEqual(calc_tool["function"]["parameters"]["required"], ["expression"])
         self.assertEqual(body["messages"][-2]["tool_calls"][0]["id"], "first")
         self.assertEqual(
             body["messages"][-1], {"role": "tool", "tool_call_id": "first", "content": "84"}

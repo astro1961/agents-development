@@ -89,7 +89,7 @@ class MemoryCapability(Capability):
     hints: tuple[str, ...] = ("Память · /memory   /remember   /forget   /accept   /reject",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        self.memory = Memory(profile.profile_id, profile.folder("memory"))
+        self.memory = Memory(profile.profile_id)
         if "web" in profile.toolsets:
             self.commands = {**self.commands, "/cite": "сохранить факт со ссылкой · /cite 1 текст"}
         if profile.provider != "demo":
@@ -136,7 +136,7 @@ class SkillCapability(Capability):
     hints = ("Навыки · /skills   /skill имя   /skill off",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        self.skills = Skills(profile.profile_id, profile.folder("skills"))
+        self.skills = Skills(profile.profile_id)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.skills.tools()
@@ -223,21 +223,7 @@ class Basic(Capability):
         return basic_tools()
 
 
-def _subagents(profile: Profile, stack: ExitStack) -> Capability:
-    from .subagents import Subagents
-
-    return Subagents(profile)
-
-
-def _learning(profile: Profile, stack: ExitStack) -> Capability:
-    from .learning import Learning
-
-    return Learning(profile)
-
-
 BUILTINS: dict[str, Factory] = {
-    "learning": _learning,
-    "subagents": _subagents,
     "basic": lambda profile, stack: Basic(),
     "web": WebCapability,
     "memory": MemoryCapability,

@@ -40,7 +40,7 @@ class Recovery(Hook):
         profile.update(
             tools=sorted(self.profile.tools),
             confirm_tools=sorted(self.profile.confirm_tools),
-            bundle=str(self.profile.bundle),
+            workspace=str(self.profile.workspace),
         )
         return sha256((json.dumps(profile) + self.archive.revision).encode()).hexdigest()
 

@@ -1,6 +1,6 @@
 import unittest
 
-from agent.nvidia import payload
+from agent.llm import payload
 from agent.providers import Request
 from agent.tools import (
     Arguments,
@@ -84,4 +84,4 @@ class ParameterTests(unittest.TestCase):
         calc = next(t.spec for t in basic_tools() if t.spec.name == "calculate")
         schema = calc.schema()["properties"]
         assert isinstance(schema, dict)
-        self.assertIn("два целых числа", schema["expression"]["description"])
+        self.assertIn("Арифметическое выражение", schema["expression"]["description"])

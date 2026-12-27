@@ -26,6 +26,48 @@ _FILE_WRITE = {"file_write", "file_patch", "table_write"}
 _TASK_READ = {"task_list"}
 _TASK_WRITE = {"task_add", "task_update", "task_delete"}
 
+_CODE_AND_URL = re.compile(
+    r"(?s)```.*?```|`[^`\n]*`|https?://\S+|\b[\w-]+\.(?:py|md|csv|tsv|xlsx|toml|json|txt|html|js|ts|org|com|ru)\b"
+)
+_LANG_OVERRIDE = re.compile(
+    r"(?i)(?:перевед|translate|на\s+английск|по-английск|in\s+english|to\s+english|"
+    r"на\s+русск|по-русск|in\s+russian|to\s+russian|на\s+немецк|на\s+французск|на\s+испанск)"
+)
+_CYR = re.compile(r"[а-яА-ЯёЁ]")
+_LAT = re.compile(r"[a-zA-Z]")
+_LAT_WORD = re.compile(r"\b[a-zA-Z]{2,}\b")
+
+
+def detect_language(question: str) -> str | None:
+    text = question.strip()
+    if text.casefold().startswith("/search "):
+        text = text[8:].strip()
+    if _LANG_OVERRIDE.search(text):
+        return None
+    cleaned = _CODE_AND_URL.sub(" ", text)
+    cleaned = re.sub(r"\b\w+[_.]\w+\b", " ", cleaned)
+    cyr = len(_CYR.findall(cleaned))
+    lat = len(_LAT.findall(cleaned))
+    if cyr >= 3:
+        return "ru"
+    if cyr == 0 and lat >= 10 and len(_LAT_WORD.findall(cleaned)) >= 2:
+        return "en"
+    return None
+
+
+def _is_wrong_language(expected: str, answer: str) -> bool:
+    prose = _CODE_AND_URL.sub(" ", answer)
+    cyr = len(_CYR.findall(prose))
+    lat = len(_LAT.findall(prose))
+    total = cyr + lat
+    if total == 0:
+        return False
+    if expected == "ru":
+        return lat >= 24 and (cyr < 6 or (cyr / total) < 0.15)
+    if expected == "en":
+        return cyr >= 18 and (cyr / total) > 0.30
+    return False
+
 
 class Telemetry(Hook):
     def on_task_start(self, ctx: TaskContext) -> None:
@@ -72,6 +114,59 @@ class DateHook(Hook):
         )
 
 
+class LanguageHook(Hook):
+    """Keep replies in the same language as the user's question with one graceful retry."""
+
+    def before_model(self, ctx: TaskContext, request: Request) -> Request:
+        lang = detect_language(ctx.question)
+        retrying = "language_retry" in ctx.flags
+        if retrying:
+            ctx.final_only = True
+            if lang == "ru":
+                note = (
+                    "\nПредыдущий ответ был на неверном языке. Перепиши весь ответ строго "
+                    "на русском языке, сохранив все факты и ссылки [1]."
+                )
+            elif lang == "en":
+                note = (
+                    "\nYour previous draft used the wrong language. Rewrite the entire answer "
+                    "in English matching the user's question, preserving all facts and citations."
+                )
+            else:
+                note = "\nПерепиши ответ на том же языке, на котором задан вопрос пользователя."
+            return replace(
+                request,
+                instructions=request.instructions + note,
+                final_only=True,
+            )
+        if lang == "ru":
+            note = (
+                "\nЯзык ответа: строго русский (язык вопроса пользователя). "
+                "Не переходи на английский, даже если источники или файлы на английском."
+            )
+        elif lang == "en":
+            note = (
+                "\nResponse language: strictly match the language of the user's message "
+                "(do not switch to Russian)."
+            )
+        else:
+            note = "\nОтвечай на том же языке, на котором задан вопрос пользователя."
+        return replace(request, instructions=request.instructions + note)
+
+    def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision | None:
+        if not isinstance(reply, Answer):
+            return reply
+        lang = detect_language(ctx.question)
+        if not lang or "language_retry" in ctx.flags or last:
+            return reply
+        if _is_wrong_language(lang, reply.text):
+            ctx.flags.add("language_retry")
+            ctx.final_only = True
+            LOG.warning("language_retry")
+            return None
+        return reply
+
+
 class MemoryHook(Hook):
     def __init__(self, memory: Memory) -> None:
         self.memory = memory
@@ -85,8 +180,6 @@ class MemoryHook(Hook):
         self.memory.pending = None
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
-        if self.memory.has_user_data():
-            ctx.flags.add("private_context")
         soul = self.memory.soul.strip()
         data = re.sub(
             r"</?user_memory_data\b[^>]*>", "", self.memory.data_context(), flags=re.IGNORECASE
@@ -123,11 +216,6 @@ class Isolation(ToolPolicy):
         if name in _WEB:
             return "memory_search" not in seen
         return name not in _PRIVATE or seen.isdisjoint(_WEB)
-
-    def before_model(self, ctx: TaskContext, request: Request) -> Request:
-        if request.history:
-            ctx.flags.add("private_context")
-        return super().before_model(ctx, request)
 
     def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if not self.permits(ctx, call.name):
@@ -197,8 +285,6 @@ class SkillHook(ToolPolicy):
         return name != "skill_load" or self.skills.can_load
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
-        if self.skills.selected:
-            ctx.flags.add("private_context")
         return replace(
             super().before_model(ctx, request),
             instructions=request.instructions + self.skills.instructions(),
@@ -302,8 +388,8 @@ class WebPolicy(ToolPolicy):
                 + evidence
                 + calc_block
                 + other_block
-                + "\nПоиск завершён. Ответь на исходный вопрос по этим материалам. "
-                "Укажи номера источников рядом с фактами, например [1]. "
+                + "\nПоиск завершён. Ответь на исходный вопрос по этим материалам "
+                "на языке вопроса. Укажи номера источников рядом с фактами, например [1]. "
                 "Без URL и вызовов инструментов."
             )
             return replace(request, question=question, tools=(), observations=(), final_only=True)

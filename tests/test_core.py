@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from agent.config import Limits, Profile, load_profile
+from agent.config import Limits, Profile, demo_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider, demo_registry
 from agent.harness import Session
@@ -236,7 +236,7 @@ class EngineTests(unittest.TestCase):
                 Limits(**limits)
 
     def test_real_demo_registry_without_network(self) -> None:
-        session = Session(load_profile(), demo_registry())
+        session = Session(demo_profile(), demo_registry())
         for question, expected in [("12 × 7", "84"), ("-5+2", "-3"), ("3/4", "0.75")]:
             self.assertEqual(run_task(question, session, DemoProvider()).answer, expected)
         from agent.demo import calculate

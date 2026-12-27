@@ -145,25 +145,41 @@ class CliTests(unittest.TestCase):
                         (code, json.loads(out)["status"], err), (1, "command_error", "")
                     )
             provider.assert_not_called()
-        from agent.config import DEFAULT_PROFILE
-
+        no_mem = Path.cwd() / "nomem.toml"
+        no_mem.write_text('instructions = "test"\ntools = ["calculate"]\n')
         chat_out = io.StringIO()
         with (
             patch("sys.stdin", io.StringIO("запомни личное\n/remember личное\n/exit\n")),
             patch("agent.chat.run_task") as run_chat,
             redirect_stdout(chat_out),
         ):
-            self.assertEqual(main(["chat", "--profile", str(DEFAULT_PROFILE)]), 0)
+            self.assertEqual(main(["chat", "--profile", str(no_mem)]), 0)
         run_chat.assert_not_called()
         self.assertIn("Память отключена", chat_out.getvalue())
         self.assertIn("Команда недоступна", chat_out.getvalue())
 
     def test_allowed_task_commands_pass_through_to_provider(self) -> None:
-        bundle = Path(__file__).resolve().parent.parent / "harnesses/assistant"
-        with patch.dict(os.environ, {"AGENT_HOME": str(Path.cwd() / "home")}):
-            code, out, _ = self.invoke("--json", "--profile", str(bundle), "/delegate analyst 12*7")
+        from agent.providers import Answer
+
+        web_profile = Path.cwd() / "web.toml"
+        web_profile.write_text('instructions = "test"\ntoolsets = ["web"]\ntools = []\n')
+        fake_llm = patch(
+            "agent.cli.provider_for",
+            return_value=type(
+                "P", (), {"complete": lambda self, req, timeout: Answer("Факт [1].")}
+            )(),
+        )
+        hit = [{"title": "Doc", "url": "https://docs.example.org/a", "content": "Fact"}]
+        with (
+            patch.dict(os.environ, {"AGENT_HOME": str(Path.cwd() / "home")}),
+            patch("agent.web._tavily", return_value=hit),
+            fake_llm,
+        ):
+            code, out, _ = self.invoke(
+                "--json", "--profile", str(web_profile), "/search python docs"
+            )
         self.assertEqual((code, json.loads(out)["status"]), (0, "ok"))
-        self.assertEqual(json.loads(out)["answer"], "84")
+        self.assertIn("docs.example.org", json.loads(out)["answer"])
 
     def test_terminal_output_strips_control_chars_while_json_preserves(self) -> None:
         dirty = "ok\r\x1b[31mred"
@@ -175,18 +191,6 @@ class CliTests(unittest.TestCase):
             self.assertEqual((code, out), (0, "ok[31mred\n"))
             code_j, out_j, _ = self.invoke("--json", "1+1")
             self.assertEqual((code_j, json.loads(out_j)["answer"]), (0, dirty))
-        study_out = io.StringIO()
-        with (
-            patch("agent.study.Study.run") as study_run,
-            redirect_stdout(study_out),
-        ):
-            from agent.study import Outcome
-
-            study_run.return_value = Outcome("ok", dirty, [], 1)
-            self.assertEqual(main(["study", "1+1"]), 0)
-        self.assertIn("ok[31mred", study_out.getvalue())
-        self.assertNotIn("\r", study_out.getvalue())
-        self.assertNotIn("\x1b", study_out.getvalue())
         from agent.observability import safe
 
         self.assertEqual(safe("100\u00a0000"), "100 000")

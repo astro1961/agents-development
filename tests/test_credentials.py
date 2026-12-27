@@ -6,9 +6,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent.chat import api_key
-from agent.config import DEFAULT_PROFILE, load_profile
+from agent.config import load_models, load_profile
 from agent.credentials import ALIBABA, CLOUDFLARE, NVIDIA, credential
-from agent.nvidia import compatible_provider
+from agent.llm import compatible_provider
 from agent.providers import ProviderFailure
 from agent.runtime import provider_for
 
@@ -27,10 +27,8 @@ class CredentialTests(unittest.TestCase):
         self.service_file.write_text(
             "CLOUDFLARE_API_TOKEN=example-cf\nCLOUDFLARE_ACCOUNT_ID=" + "a" * 32
         )
-        self.profiles = [
-            load_profile(DEFAULT_PROFILE.with_name(name + ".toml"))
-            for name in ("nvidia", "alibaba", "cloudflare")
-        ]
+        self.assertIn("local", load_models())
+        self.profiles = [load_profile(model=name) for name in ("nvidia", "alibaba", "cloudflare")]
 
     def test_opt_in_and_no_process_export(self) -> None:
         for profile in self.profiles:

@@ -12,7 +12,7 @@ from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
 from agent.tools import ToolCall
 
-PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 BRIEF = ToolCall("skill_load", {"name": "director-brief"}, "select")
 DOC = "---\nname: {name}\ndescription: Расчёт остатков\n---\nПроверить резервы."
 
@@ -23,7 +23,7 @@ class SkillTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
         self.profile = load_profile(PROFILE)
         self.session = self.enterContext(open_session(self.profile, chat=True))
-        self.folder = self.home / "profiles" / "research" / "skills"
+        self.folder = self.home / "profiles" / "agent" / "skills"
 
     def write(self, slug: str, text: str) -> None:
         path = self.folder / slug / "SKILL.md"
@@ -104,7 +104,9 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(run_task("тест", self.session, llm).status, "unknown_tool")
         with open_session(replace(self.profile, profile_id="different")) as other:
             self.assertNotIn("stock", other.local("/skills") or "")
-        with open_session(replace(self.profile, toolsets=("web",))) as web:
+        with open_session(
+            replace(self.profile, toolsets=("web",), confirm_tools=frozenset())
+        ) as web:
             self.assertIsNone(web.skills)
             self.assertIsNone(web.local("/skills"))
             self.assertNotIn("director-brief", web.request("q", ()).instructions)

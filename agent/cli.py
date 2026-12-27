@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import NoReturn
 
-from .config import DEFAULT_PROFILE, load_profile
+from .config import DEFAULT_PROFILE, apply_model, demo_profile, load_models, load_profile
 from .core import Result, run_task
 from .harness import Session
 from .memory import MemoryErrorLocal
@@ -27,7 +27,7 @@ _ERRORS = {
     "rate_limit": "Достигнут лимит запросов к модели.",
     "usage_error": "Проверьте аргументы запуска через --help.",
     "command_error": "Команда недоступна в этом профиле и не передана модели.",
-    "config_error": "Проверьте профиль TOML и AGENT_LOG_LEVEL.",
+    "config_error": "Проверьте конфиг TOML и AGENT_LOG_LEVEL.",
     "log_error": "Не удалось открыть локальный журнал.",
     "input_error": "Не удалось прочитать задачу.",
     "empty_task": "Укажите задачу.",
@@ -64,7 +64,13 @@ def execute(argv: Sequence[str]) -> Result:
     )
     parser.add_argument("task", nargs="?", help="задача в кавычках или ввод через stdin")
     parser.add_argument(
-        "--profile", type=Path, default=DEFAULT_PROFILE, help="файл TOML или каталог харнесса"
+        "--profile", type=Path, default=None, help="файл конфигурации TOML (по умолчанию деморежим)"
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="модель из models.toml (" + ", ".join(load_models()) + ")",
     )
     parser.add_argument(
         "--workspace", type=Path, default=None, help="рабочая папка для files/tables"
@@ -76,7 +82,14 @@ def execute(argv: Sequence[str]) -> Result:
         return Result("usage_error", None, 0, 0, 0)
     with ExitStack() as stack:
         try:
-            loaded = load_profile(args.profile)
+            if args.profile is not None:
+                loaded = load_profile(args.profile)
+            elif args.model is not None:
+                loaded = load_profile(DEFAULT_PROFILE)
+            else:
+                loaded = demo_profile()
+            if args.model is not None:
+                loaded = apply_model(loaded, args.model)
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
             session = stack.enter_context(open_session(loaded))
@@ -135,7 +148,7 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
         if skip_next:
             skip_next = False
             continue
-        if token in ("--profile", "--workspace"):
+        if token in ("--profile", "--model", "--workspace"):
             skip_next = True
             continue
         if token == "--json":
@@ -145,18 +158,10 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    subcmd = argv[0] if argv and argv[0] in ("chat", "probe", "study") else ""
-    json_mode = _has_json_flag(argv[1:] if subcmd else argv) if subcmd != "chat" else False
+    subcmd = argv[0] if argv and argv[0] == "chat" else ""
+    json_mode = _has_json_flag(argv) if not subcmd else False
     try:
         with logging_session(json_mode, chat=bool(subcmd)):
-            if subcmd == "study":
-                from .study import study_main
-
-                return study_main(argv[1:])
-            if subcmd == "probe":
-                from .probe import probe_main
-
-                return probe_main(argv[1:])
             if subcmd == "chat":
                 from .chat import chat_main
 

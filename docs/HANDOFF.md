@@ -1,40 +1,19 @@
 # Handoff — agents-development (2026-12-28)
 
-## Текущее состояние репозитория
-- **Путь / ветка:** `/home/astro/astro1961-repo/projects/agents-development`, ветка `master`.
-- **Универсальный чат (профиль по умолчанию `agent/workspace.toml`):**
-  - Работа с локальными файлами и Markdown в песочнице (`agent/files.py`: `file_list`, `file_read` с диапазонами строк и `section` по заголовкам, `file_search`, `file_write`, `file_patch`, локальная команда `/files`).
-  - Таблицы на stdlib (`agent/tables.py`: `.csv`, `.tsv`, `.md`, read-only `.xlsx` с защитой от zip-bomb и XXE; `table_read`, `table_aggregate` с точной арифметикой `Decimal`, `table_write` с нейтрализацией CSV-формул).
-  - Личный чек-лист задач профиля (`agent/tasks.py`: `tasks.md` с правами `0600`, `locked()`, `<tasks_data>`, локальные команды `/tasks` и `/task add|done|reopen|del`, инструменты `task_list`, `task_add`, `task_update`, `task_delete`).
-  - Рендер Markdown в терминале (`agent/markdown.py` поверх `safe()`): заголовки, списки/чекбоксы, код, Unicode-таблицы, переносы, выделение `[1]` и блока `Источники`.
-  - Интернет (`tavily-search`), память (`MEMORY.md`/`USER.md`/`SOUL.md` + FTS5), навыки (`SKILL.md`), архив диалогов (`/sessions`, `/resume`, `/recall`), переключение бесплатных моделей (`/model nvidia|alibaba|cloudflare`).
-  - Защита границ: `confirm_tools` для записи файлов/таблиц, `Isolation` (`AskUser` перед вебом после чтения файлов/таблиц/задач), защита от непрямой инъекции в `FilesHook` и `TasksHook`.
-  - Профиль `agent/research.toml` сохранён без изменений для чистого веб-исследования (`make research`).
+## Текущее состояние
+Репозиторий приведён к компактной релизной архитектуре личного агента:
+- **Разделены модели и конфиг агента:** [agent/models.toml](agent/models.toml) (только реестр моделей `nvidia`, `alibaba`, `cloudflare`, `local`, `demo`) и единый [agent/agent.toml](agent/agent.toml) (один источник правды и единая папка состояния для памяти, задач и истории диалогов).
+- **Убран лишний экспериментальный/SaaS-код:** удалены неиспользуемые модули `probe`, `improve`, `learning`, `study`, `routing`, `subagents`, `external`, `sdk`, `api`, `trace`, `harnesses/` и 7 дублирующих `.toml`-файлов; `agent/nvidia.py` переименован в `agent/llm.py`.
+- **Ключевые возможности чата:**
+  - Автоматический ответ на языке вопроса (`LanguageHook`: динамическая директива + 1 мягкий повтор при срыве на чужой алфавит).
+  - Без навязчивых подтверждений перед обычным веб-поиском (подтверждение `[да/Нет]` запрашивается только при записи файлов/таблиц, переходе локальные файлы/задачи → веб в том же ходу и непрямой модификации задач).
+  - Безопасный калькулятор `Decimal` (дроби, скобки, несколько операций, степени, проценты `1000 - 15%`).
+  - Файлы и Markdown в песочнице (`file_*`, `/files`), таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, read-only `.xlsx` (`table_*`), задачи (`task_*`, `/tasks`, `/task`), веб (`tavily-search`), память, навыки, архив диалогов, `--recover`, рендер Markdown в TTY и `PromptSession` для подтверждений.
 
 ## Быстрый запуск
 ```bash
-# Универсальный чат (workspace.toml + текущая папка)
-make chat
-
-# С выбором модели и рабочей папки
-make chat MODEL=alibaba WORKSPACE=/path/to/dir
-make chat MODEL=cloudflare WORKSPACE=/path/to/dir
-
-# Чистый исследовательский профиль
-make research
-
-# Автономные проверки
-make check && make eval && make retrieval-benchmark && make benchmark
+make chat                                  # универсальный чат (NVIDIA по умолчанию)
+make chat MODEL=alibaba WORKSPACE=/path    # выбор модели и рабочей папки
+make demo                                  # офлайн-показ без сети и ключей
+make check && make eval && make retrieval-benchmark
 ```
-
-## Опорные документы
-- Архитектура и карта модулей: `ARCHITECTURE.md`
-- Проектные решения, безопасность, логирование: `DESIGN.md`
-- Открытые задачи: `docs/TODO.md`
-- Провайдеры и ключи: `docs/PROVIDERS.md`
-- Сервис v1 / HTTP API: `docs/SERVICE.md`
-
-## Ограничения
-- **Зависимости:** только stdlib + `prompt-toolkit` (без новых зависимостей без согласования). MCP и сторонние API-сервисы (включая Hirify) пока намеренно не подключались.
-- **Бюджет `$0`:** только бесплатные профили (`nvidia`, `alibaba`, `cloudflare`) и `tavily-search`.
-- **Приватность:** `.logs/agent.jsonl` (`0600`) без секретов, путей, содержимого файлов и переписки; для автопрогонов использовать временный `AGENT_HOME`.

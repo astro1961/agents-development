@@ -1,6 +1,5 @@
 """Compose only selected capabilities and manage their per-session resources."""
 
-import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -10,13 +9,12 @@ from .config import Profile
 from .conversation import Archive
 from .credentials import NVIDIA, credential
 from .demo import DemoProvider
-from .external import external_hooks
 from .harness import Session
 from .hooks import Hook
-from .nvidia import NVIDIAProvider, compatible_provider
+from .llm import NVIDIAProvider, compatible_provider
 from .observability import LOG
 from .providers import Provider, ProviderFailure
-from .storage import MemoryErrorLocal, read_md
+from .storage import MemoryErrorLocal
 from .tools import Registry, Tool
 
 
@@ -66,24 +64,12 @@ def open_session(
             tools.extend(group)
             if name in selected:
                 allowed.update(tool.spec.name for tool in group)
-        try:
-            if guidance := profile.folder("tool_guidance"):
-                for index, tool in enumerate(tools):
-                    spec = tool.spec
-                    if spec.name not in allowed or not re.fullmatch(r"[a-zA-Z0-9_-]+", spec.name):
-                        continue
-                    if note := read_md(guidance / (spec.name + ".md"), 2000).strip():
-                        described = replace(spec, description=spec.description + "\n" + note)
-                        tools[index] = replace(tool, spec=described)
-            bound = replace(profile, tools=frozenset(allowed))
-            ext = external_hooks(bound)
-        except (OSError, UnicodeError) as exc:
-            raise MemoryErrorLocal("Ошибка загрузки профиля") from exc
+        bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
         yield Session(
             bound,
             Registry(*tools),
             archive=archive,
             capabilities=active,
-            hooks=(*ext, *hooks),
+            hooks=hooks,
         )

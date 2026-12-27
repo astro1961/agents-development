@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 
 from agent.chat import Stats, api_key, safe
 from agent.cli import main
+from agent.llm import read_stream
 from agent.markdown import render_markdown
-from agent.nvidia import read_stream
 from agent.observability import LOG_PATH
 from agent.providers import Answer, ProviderFailure
 from agent.tools import ToolCall
@@ -73,7 +73,7 @@ class ChatTests(unittest.TestCase):
             chdir(folder),
             redirect_stdout(io.StringIO()) as out,
             patch("agent.chat.api_key") as key,
-            patch("agent.nvidia.HTTPSConnection") as http,
+            patch("agent.llm.HTTPSConnection") as http,
         ):
             self.assertEqual(main(["chat", "--demo"]), 0)
             logs = LOG_PATH.read_text()
@@ -92,8 +92,15 @@ class ChatTests(unittest.TestCase):
     def test_commands(self) -> None:
         output = io.StringIO()
         commands = "12 * 7\n/tools\n/stats\n/new\n/stats\n/exit\n"
-        with patch("sys.stdin", io.StringIO(commands)), redirect_stdout(output):
-            self.assertEqual(main(["chat", "--profile", "agent/default.toml"]), 0)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            chdir(folder),
+            patch("sys.stdin", io.StringIO(commands)),
+            redirect_stdout(output),
+        ):
+            cfg = Path(folder) / "demo.toml"
+            cfg.write_text('instructions = "test"\ntools = ["calculate", "search_demo_jobs"]\n')
+            self.assertEqual(main(["chat", "--profile", str(cfg)]), 0)
         self.assertIn("84", output.getvalue())
         self.assertIn("search_demo_jobs", output.getvalue())
         self.assertIn("пары: 1/4", output.getvalue())
@@ -127,8 +134,8 @@ class ChatTests(unittest.TestCase):
         self.assertEqual("".join(thoughts), "Думаю над ответом.")
         self.assertEqual(parsed.reasoning_chars, len("Думаю над ответом."))
 
-    def test_default_research_chat_model_switching_and_provider_close(self) -> None:
-        from agent.nvidia import OpenAICompatibleProvider
+    def test_default_agent_chat_model_switching_and_provider_close(self) -> None:
+        from agent.llm import OpenAICompatibleProvider
         from agent.providers import ModelResponse
 
         closed: list[str] = []
@@ -188,7 +195,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("qwen-flash", closed)
         self.assertIn("nvidia/nemotron-3.5-lightning-30b-a3b", closed)
         self.assertIn('"event": "model_switched"', logs)
-        self.assertIn('"profile": "workspace"', logs)
+        self.assertIn('"profile": "agent"', logs)
         self.assertNotIn("шаг 1", logs)
         self.assertNotIn("Тестовая задача", logs)
 

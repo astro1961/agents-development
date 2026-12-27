@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.cli import main
-from agent.config import Limits, load_profile
+from agent.config import Limits, demo_profile, load_profile
 from agent.conversation import History
 from agent.core import run_task
 from agent.harness import Session
@@ -18,7 +18,7 @@ from agent.providers import Answer, Turn
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
 
-PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
 
 class ConversationTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class ConversationTests(unittest.TestCase):
         self.enterContext(chdir(self.home))
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
         self.profile = load_profile(PROFILE)
-        self.path = self.home / "profiles" / "research" / "sessions"
+        self.path = self.home / "profiles" / "agent" / "sessions"
 
     def chat(self) -> Session:
         return self.enterContext(open_session(self.profile, chat=True))
@@ -62,16 +62,16 @@ class ConversationTests(unittest.TestCase):
             self.assertNotIn("скрытый", other.local("/sessions") or "")
             with self.assertRaises(MemoryErrorLocal):
                 other.local("/resume")
-        with open_session(load_profile(PROFILE.with_name("default.toml")), chat=True) as demo:
+        with open_session(demo_profile(), chat=True) as demo:
             self.assertIsNone(demo.archive)
             self.assertIsNone(demo.local("/compact"))
 
     def test_compaction_and_reset(self) -> None:
         session = self.chat()
-        for i in range(7):
+        for i in range(9):
             session.remember(f"маркер {i}", "вводная. " * 60 + "Решили выбрать пятницу.")
         request = session.request("далее", ())
-        self.assertEqual(session.history_size, 4)
+        self.assertEqual(session.history_size, 6)
         self.assertIn("маркер 0", request.history[0].answer)
         self.assertIn("Решили выбрать пятницу.", request.history[0].answer)
         self.assertNotIn("маркер", request.instructions)

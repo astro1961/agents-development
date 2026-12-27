@@ -1,4 +1,4 @@
-"""Interactive terminal session with optional profile-scoped archives."""
+"""Interactive terminal session backed by agent.toml and models.toml."""
 
 import json
 import os
@@ -21,15 +21,22 @@ from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HS
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
-from .config import DEFAULT_PROFILE, Profile, load_profile
+from .config import (
+    DEFAULT_PROFILE,
+    Profile,
+    apply_model,
+    demo_profile,
+    load_models,
+    load_profile,
+)
 from .core import Result, run_task
 from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
+from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
 from .memory import MemoryErrorLocal
-from .nvidia import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .observability import LOG, LOG_PATH
 from .observability import safe as safe
 from .providers import Observation, Provider, Request
@@ -38,7 +45,6 @@ from .runtime import open_session
 from .tools import ToolCall
 from .web import _tavily_binary
 
-MODEL_PRESETS = ("nvidia", "alibaba", "cloudflare")
 COMMANDS = {
     "/new": "новая сессия",
     "/clear": "очистить экран",
@@ -47,7 +53,7 @@ COMMANDS = {
     "/hooks": "активные хуки профиля",
     "/profile": "текущий профиль и наборы инструментов",
     "/context": "история, объём памяти и инструменты",
-    "/model": "модель или /model nvidia|alibaba|cloudflare",
+    "/model": "показать или переключить модель (/model имя)",
     "/help": "справка",
     "/exit": "выход",
 }
@@ -66,36 +72,15 @@ STYLE = Style.from_dict(
 )
 
 
-def _load_preset(name: str) -> Profile:
-    if name not in MODEL_PRESETS:
-        raise ValueError("Unknown model preset")
-    return load_profile(Path(__file__).with_name(f"{name}.toml"))
-
-
-def _apply_preset(base: Profile, name: str) -> Profile:
-    preset = _load_preset(name)
-    model = replace(
-        preset.model,
-        max_tokens=max(base.model.max_tokens, preset.model.max_tokens),
-        final_thinking=(
-            preset.model.final_thinking
-            if preset.model.final_thinking is not None
-            else base.model.final_thinking
-        ),
-    )
-    return replace(base, provider=preset.provider, model=model)
+def _cloud_presets() -> tuple[str, ...]:
+    return tuple(k for k, preset in load_models().items() if preset.provider != "demo")
 
 
 def _model_badge(profile: Profile) -> str:
-    if profile.provider == "demo":
-        return "demo"
-    if profile.provider == "nvidia":
-        return "nvidia"
-    url = profile.model.base_url or ""
-    if "dashscope" in url:
-        return "alibaba"
-    if "cloudflare" in url:
-        return "cloudflare"
+    if profile.model_key:
+        return profile.model_key
+    if profile.provider in ("demo", "nvidia"):
+        return profile.provider
     name = profile.model.name
     return name if len(name) <= 24 else name[:23] + "…"
 
@@ -103,6 +88,13 @@ def _model_badge(profile: Profile) -> str:
 def _close_provider(provider: object) -> None:
     if isinstance(provider, OpenAICompatibleProvider):
         provider.close()
+
+
+def api_key() -> str:
+    key = credential(NVIDIA, "NVIDIA_API_KEY")
+    if key or os.environ.get("AGENT_ENV_DIR"):
+        return key
+    return file_value(Path.home() / ".hermes" / ".env", "NVIDIA_API_KEY")
 
 
 def _build_provider(
@@ -119,8 +111,13 @@ def _build_provider(
 
 
 def _preset_ready(name: str) -> bool:
-    preset = _load_preset(name)
-    prov = _build_provider(preset, None, None)
+    preset = load_models().get(name)
+    if preset is None:
+        return False
+    probe_profile = Profile(
+        "ok", frozenset(), demo_profile().limits, preset.provider, model=preset.model
+    )
+    prov = _build_provider(probe_profile, None, None)
     if prov is None:
         return False
     _close_provider(prov)
@@ -133,13 +130,6 @@ def _web_status() -> str:
     except OSError:
         return "Веб: tavily-search не найден (проверьте PATH или AGENT_TAVILY_BIN)"
     return "Веб: tavily-search готов"
-
-
-def api_key() -> str:
-    key = credential(NVIDIA, "NVIDIA_API_KEY")
-    if key or os.environ.get("AGENT_ENV_DIR"):
-        return key
-    return file_value(Path.home() / ".hermes" / ".env", "NVIDIA_API_KEY")
 
 
 @dataclass
@@ -174,18 +164,542 @@ class Stats:
         return base + detail if len(base + detail) < shutil.get_terminal_size().columns else base
 
 
+class _ChatView:
+    """Handles terminal output, live reasoning, tool badges, Markdown, and confirmations."""
+
+    def __init__(self, session: Session, *, tty: bool, cloud: bool) -> None:
+        self.session = session
+        self.tty = tty
+        self.cloud = cloud
+        self.writing = False
+        self.waiting = False
+        self.thinking = False
+        self.had_intermediate = False
+        self.confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
+
+    def reset_turn(self) -> None:
+        self.writing = False
+        self.thinking = False
+        self.had_intermediate = False
+
+    def clear_wait(self) -> None:
+        if self.waiting:
+            print("\r\033[2K", end="", flush=True)
+            self.waiting = False
+
+    def end_thinking(self) -> None:
+        if self.thinking:
+            print(flush=True)
+            self.thinking = False
+
+    def heading(self, title: str) -> None:
+        if self.tty:
+            print_formatted_text(FormattedText([("bold #58cfc0", title)]))
+        else:
+            print(title)
+
+    def emit_reasoning(self, text: str) -> None:
+        cleaned = safe(text)
+        if not cleaned:
+            return
+        self.clear_wait()
+        if self.writing:
+            print()
+            self.writing = False
+        if not self.thinking:
+            prefix = "  · мысли: "
+            print(f"\033[2;3m{prefix}\033[0m" if self.tty else prefix, end="", flush=True)
+            self.thinking = True
+            self.had_intermediate = True
+        formatted = cleaned.replace("\n", "\n    ")
+        print(f"\033[2;3m{formatted}\033[0m" if self.tty else formatted, end="", flush=True)
+
+    def emit(self, text: str) -> None:
+        cleaned = safe(text)
+        if not cleaned:
+            return
+        self.clear_wait()
+        self.end_thinking()
+        if not self.writing and self.had_intermediate:
+            print(flush=True)
+            self.had_intermediate = False
+        print(cleaned, end="", flush=True)
+        self.writing = True
+
+    def show_tool(self, call: ToolCall, millis: float) -> None:
+        self.clear_wait()
+        self.end_thinking()
+        if self.writing:
+            print()
+            self.writing = False
+        self.had_intermediate = True
+        name = call.name
+        detail = ""
+        if name == "skill_load":
+            name += " " + safe(str(call.arguments["name"]))
+        elif name in {"web_search", "web_extract"} and self.session.web:
+            detail = f" · источников: {len(self.session.web.sources)}"
+        elif name.startswith(("file_", "table_")) and "path" in call.arguments:
+            detail = " " + safe(str(call.arguments["path"]))[:60]
+        elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:
+            detail = " " + safe(str(call.arguments["task_id"]))
+        line_text = f"  ✓ {name}{detail}  {millis:.1f} ms"
+        print(f"\033[2m{line_text}\033[0m" if self.tty else line_text, flush=True)
+
+    def approve(self, call: ToolCall) -> bool | Deny:
+        self.clear_wait()
+        self.end_thinking()
+        if self.writing:
+            print()
+            self.writing = False
+        arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
+        if len(arguments) > 400:
+            arguments = arguments[:400] + "…"
+        print(safe(f"  Подтверждение · {call.name} {arguments}"))
+        try:
+            if self.confirm_prompt is not None:
+                answer = self.confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
+            else:
+                answer = input("  Разрешить этот вызов? [да/Нет] ")
+        except EOFError:
+            return False
+        except UnicodeError:
+            return Deny("Некорректный ввод при подтверждении. Повторите запрос.", terminal=False)
+        except KeyboardInterrupt:
+            print()
+            raise
+        if answer.strip().casefold() in {"да", "д", "yes", "y"}:
+            return True
+        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+
+    def render_answer(self, answer: str) -> None:
+        if self.had_intermediate:
+            print(flush=True)
+        if self.tty:
+            width = shutil.get_terminal_size().columns
+            print_formatted_text(render_markdown(answer, width=width))
+        else:
+            print(safe(answer))
+
+    def display_hook(self, get_stats: Callable[[], Stats]) -> Hook:
+        view = self
+
+        class Display(Hook):
+            def before_model(self, ctx: TaskContext, request: Request) -> Request:
+                view.end_thinking()
+                if view.writing:
+                    print()
+                    view.writing = False
+                if view.tty and view.cloud:
+                    view.waiting = True
+                    print("\r\033[2K  … думает", end="", flush=True)
+                return request
+
+            def on_task_end(self, ctx: TaskContext, result: Result) -> None:
+                cur = get_stats()
+                for response in (*ctx.child_responses, *ctx.responses):
+                    cur.record(response.usage)
+                cur.reasoning_chars += result.reasoning_chars
+
+            def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
+                if not ctx.cached:
+                    view.show_tool(observation.call, ctx.tool_ms)
+                return observation.result
+
+        return Display()
+
+
+def _make_prompt(
+    commands: dict[str, str],
+    *,
+    cloud: bool,
+    presets: tuple[str, ...],
+    status_line: Callable[[], str],
+) -> PromptSession[str]:
+    input_history = InMemoryHistory()
+    kb = KeyBindings()
+
+    @kb.add("escape", "enter")
+    def _newline(event: KeyPressEvent) -> None:
+        event.current_buffer.insert_text("\n")
+
+    completions = list(commands)
+    if cloud:
+        completions.extend(f"/model {name}" for name in presets)
+    if "/task" in commands:
+        completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
+    if "/tasks" in commands:
+        completions.extend(("/tasks all", "/tasks done"))
+
+    ui: PromptSession[str] = PromptSession(
+        [("class:prompt", " › ")],
+        style=STYLE,
+        history=input_history,
+        key_bindings=kb,
+        completer=WordCompleter(completions, sentence=True),
+        complete_while_typing=False,
+        refresh_interval=1,
+    )
+
+    def rule() -> str:
+        return "─" * max(20, shutil.get_terminal_size().columns)
+
+    top = Window(FormattedTextControl(rule), height=1, style="class:rule")
+    bottom = Window(FormattedTextControl(rule), height=1, style="class:rule")
+    bar = Window(FormattedTextControl(status_line), height=1, style="class:bottom-toolbar")
+    ui.layout.container = HSplit(
+        [
+            ConditionalContainer(top, ~is_done),
+            ui.layout.container,
+            ConditionalContainer(bottom, ~is_done),
+            ConditionalContainer(bar, ~is_done),
+        ]
+    )
+    return ui
+
+
+class _ChatApp:
+    def __init__(
+        self,
+        session: Session,
+        errors: dict[str, str],
+        *,
+        demo: bool,
+        recovery: Recovery | None,
+    ) -> None:
+        self.session = session
+        self.errors = errors
+        self.demo = demo
+        self.recovery = recovery
+        self.tty = sys.stdin.isatty() and sys.stdout.isatty()
+        self.cloud = session.profile.provider != "demo"
+        self.presets = _cloud_presets() if self.cloud else ()
+        self.stats = Stats()
+        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud)
+        self.commands = self._collect_commands()
+        self.transforms = any(
+            type(h).after_model is not Hook.after_model for h in session.hooks.entries
+        )
+        self.stream: Callable[[str], None] | None = None if self.transforms else self.view.emit
+        self.provider: Provider = DemoProvider()
+        walkthrough = next((c for c in session.capabilities.values() if c.walkthrough), None)
+        self.walkthrough = walkthrough
+        self.steps = walkthrough.walkthrough if demo and walkthrough else ()
+        self.step = 0
+
+    def _collect_commands(self) -> dict[str, str]:
+        cmds = COMMANDS.copy()
+        for cap in self.session.capabilities.values():
+            cmds.update(cap.commands)
+        if self.recovery:
+            cmds.update(
+                {
+                    "/pending": "прерванные задачи",
+                    "/continue": "продолжить задачу по ID",
+                    "/discard": "удалить снимок по ID",
+                }
+            )
+            print("Восстановление включено · /pending   /continue ID   /discard ID")
+        if self.session.archive:
+            cmds.update(SESSION_COMMANDS)
+        if self.session.profile.limits.history_chars:
+            cmds["/compact"] = "сжать историю, оставив последнюю пару реплик"
+        return cmds
+
+    @property
+    def model_name(self) -> str:
+        return self.session.profile.model.name if self.cloud else "DemoProvider"
+
+    @property
+    def model_badge(self) -> str:
+        return _model_badge(self.session.profile)
+
+    def _show_warning(self) -> None:
+        if self.session.archive and self.session.archive.warning:
+            print(self.session.archive.warning)
+            self.session.archive.warning = ""
+
+    def _print_banner(self) -> None:
+        profile = self.session.profile
+        if self.demo:
+            LOG.info("walkthrough_started")
+            self.view.heading(self.walkthrough.title if self.walkthrough else "Демо")
+            print("  Локальный показ без сети и LLM")
+        else:
+            print(f"◆ Agent  ·  {self.model_badge} ({self.model_name})  ·  /help")
+            for cap in self.session.capabilities.values():
+                for hint in cap.hints:
+                    print("  " + safe(hint))
+            if self.session.web:
+                print("  " + _web_status())
+            if self.cloud:
+                names = "|".join(self.presets)
+                print(f"  Модели · /model {names}   ·   Alt+Enter — перенос строки")
+        if self.session.archive:
+            print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
+        if profile.limits.history_chars:
+            print("  Контекст · /context   /compact")
+        if self.cloud:
+            target = profile.model.base_url or "NVIDIA"
+            print(f"  Сообщения и результаты инструментов отправляются {target}.")
+
+    def _handle_model(self, arg: str) -> None:
+        if not arg:
+            print(f"{self.model_badge} · {self.model_name}")
+            if self.cloud:
+                presets = load_models()
+                for name in self.presets:
+                    mark = "*" if name == self.model_badge else " "
+                    ready = "✓" if _preset_ready(name) else "✗"
+                    print(f"  {mark} {name:<10} {ready}  {presets[name].model.name}")
+            return
+        if not self.cloud:
+            print("Переключение модели доступно только в облачных профилях.")
+            return
+        target = arg.casefold()
+        if target not in self.presets:
+            print("Доступные модели: " + ", ".join(self.presets))
+            return
+        updated = apply_model(self.session.profile, target)
+        candidate = _build_provider(updated, self.stream, self.view.emit_reasoning)
+        if candidate is None:
+            LOG.warning("missing_key")
+            print(self.errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
+            return
+        _close_provider(self.provider)
+        self.provider = candidate
+        self.session.set_model(updated.provider, updated.model, updated.model_key)
+        if self.recovery:
+            self.recovery.profile = self.session.profile
+        LOG.info(
+            "model_switched",
+            extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
+        )
+        print(f"Модель переключена: {self.model_badge} · {self.model_name}")
+
+    def _handle_stats(self) -> None:
+        profile = self.session.profile
+        print(self.stats.line(self.model_badge))
+        print(
+            f"  Запросов: {self.stats.requests}  ·  инструментов: {self.stats.tools}"
+            f"  ·  пары: {self.session.history_size}/{profile.limits.history_turns}"
+        )
+        print(f"  Журнал: {LOG_PATH}")
+        if self.cloud:
+            print(
+                f"  Вход: {self.stats.incoming}  ·  выход: {self.stats.outgoing}"
+                f"  ·  с данными о расходе: {self.stats.measured}/{self.stats.requests}"
+            )
+            print("  ctx — вход последнего запроса. * — неполные данные.")
+            if self.stats.reasoning_chars or self.stats.reasoning_tokens:
+                chars = self.stats.reasoning_chars or "—"
+                tokens = self.stats.reasoning_tokens or "—"
+                print(f"  Рассуждения по данным API · символов: {chars} · токенов: {tokens}")
+
+    def _handle_builtin(self, line: str, command: str, arg: str) -> str | None:
+        cmd = line.casefold()
+        if cmd == "/exit":
+            return "exit"
+        if cmd == "/new":
+            if self.demo:
+                self.step = 0
+            try:
+                self.session.reset()
+            except (OSError, ValueError):
+                print(self.errors.get("memory_error", "Ошибка памяти."))
+                return "handled"
+            self.stats = Stats()
+            LOG.info("chat_reset")
+            print("Новая сессия")
+            return "handled"
+        if cmd == "/clear":
+            if self.tty:
+                clear()
+            return "handled"
+        if command.casefold() == "/model":
+            self._handle_model(arg)
+            return "handled"
+        if cmd == "/tools":
+            for spec in self.session.tools:
+                names = [k if p.required else k + "?" for k, p in spec.parameters.items()]
+                print(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
+            return "handled"
+        if cmd == "/stats":
+            self._handle_stats()
+            return "handled"
+        if not (self.recovery and command.casefold() == "/continue") and (
+            denied := self.session.rejected_command(line)
+        ):
+            if line.startswith("/"):
+                if command.casefold() != "/help":
+                    print(denied)
+                pad = max((len(name) for name in self.commands), default=8)
+                for name, desc in self.commands.items():
+                    print(f"  {name:<{pad}}  {desc}")
+                print(
+                    "  Alt+Enter — новая строка  ·  Ctrl+C — отмена"
+                    "  ·  Ctrl+D — выход  ·  Tab — дополнение"
+                )
+            else:
+                print(denied)
+            return "handled"
+        return None
+
+    def _run_turn(self, line: str, command: str, arg: str, display: Hook) -> int | None:
+        self.view.reset_turn()
+        measured = self.stats.measured
+        entries = self.session.hooks.entries
+        if self.recovery and command.casefold() == "/continue":
+            try:
+                line = self.recovery.restore(arg)
+            except MemoryErrorLocal as exc:
+                print(str(exc))
+                return None
+        self.session.hooks.entries = (
+            (*entries, display, self.recovery) if self.recovery else (*entries, display)
+        )
+        try:
+            result = run_task(
+                line,
+                self.session,
+                self.provider,
+                approve=self.view.approve if self.tty else None,
+            )
+        finally:
+            self.session.hooks.entries = entries
+            if self.recovery and self.recovery.path:
+                self.recovery._release(discard=False)
+            self.view.clear_wait()
+            self.view.end_thinking()
+
+        self.stats.last = result.duration_ms
+        self.stats.tools += result.tool_calls
+        if self.cloud:
+            self.stats.requests += result.steps
+            if self.stats.measured == measured and result.steps:
+                self.stats.context = None
+        if self.view.writing:
+            print()
+        if result.answer is None:
+            print(self.errors.get(result.status, self.errors.get("error", result.status)))
+        elif not self.view.writing:
+            self.view.render_answer(result.answer)
+        self._show_warning()
+        if result.status == "ok":
+            for cap in self.session.capabilities.values():
+                if notice := cap.notice():
+                    print(safe(notice))
+        if self.demo and not self.tty and result.status != "ok":
+            LOG.error("walkthrough_failed")
+            return 1
+        if self.demo and self.step < len(self.steps) and self.tty:
+            print(f"\n  Enter → {self.steps[self.step][0]}   ·   /exit")
+        if self.demo and self.step == len(self.steps):
+            LOG.info("walkthrough_finished")
+            if self.tty:
+                self.view.heading("\nПоказ завершён. Локальный чат открыт.")
+                if self.walkthrough and self.walkthrough.hints:
+                    print("  " + self.walkthrough.hints[0] + " Выход — /exit.")
+            self.demo = False
+            if not self.tty:
+                return 0
+        if not self.tty and not self.demo:
+            print(self.stats.line(self.model_badge), flush=True)
+        return None
+
+    def run(self) -> int:
+        if self.cloud:
+            remote = _build_provider(self.session.profile, self.stream, self.view.emit_reasoning)
+            if remote is None:
+                LOG.warning("missing_key")
+                print(self.errors["missing_key"], file=sys.stderr)
+                return 1
+            self.provider = remote
+
+        prompt = (
+            _make_prompt(
+                self.commands,
+                cloud=self.cloud,
+                presets=self.presets,
+                status_line=lambda: self.stats.line(self.model_badge),
+            )
+            if self.tty
+            else None
+        )
+        display = self.view.display_hook(lambda: self.stats)
+        LOG.info(
+            "chat_started",
+            extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
+        )
+        self._print_banner()
+        try:
+            while True:
+                try:
+                    if self.demo and (not self.tty or self.step == 0):
+                        line = ""
+                    else:
+                        line = (prompt.prompt() if prompt else input()).strip()
+                except EOFError:
+                    break
+                except KeyboardInterrupt:
+                    continue
+                if not line and self.step < len(self.steps):
+                    question, line = self.steps[self.step]
+                    self.step += 1
+                    self.view.heading(f"\n{self.step:02} / {len(self.steps):02}   {question}")
+                    print(f"  › {line}")
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                command = parts[0] if parts else ""
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                try:
+                    if self.recovery and command.casefold() == "/pending":
+                        print(self.recovery.listing())
+                        continue
+                    if self.recovery and command.casefold() == "/discard":
+                        print(self.recovery.restore(arg, discard=True))
+                        continue
+                    local = self.session.local(line)
+                except OSError:
+                    print(self.errors["memory_error"])
+                    continue
+                except MemoryErrorLocal as exc:
+                    print(str(exc))
+                    continue
+                if local is not None:
+                    if command.casefold() in {"/resume", "/private"}:
+                        self.stats = Stats()
+                    print(safe(local))
+                    self._show_warning()
+                    continue
+                action = self._handle_builtin(line, command, arg)
+                if action == "exit":
+                    break
+                if action == "handled":
+                    continue
+                done = self._run_turn(line, command, arg, display)
+                if done is not None:
+                    return done
+        finally:
+            _close_provider(self.provider)
+        LOG.info("chat_finished")
+        return 0
+
+
 def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     from .cli import Parser
 
+    presets = _cloud_presets()
     parser = Parser(prog="python3 -m agent chat", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("workspace.toml"))
-    mode.add_argument("--demo", action="store_true", help="локальный показ")
+    mode.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    mode.add_argument("--demo", action="store_true", help="локальный показ без сети и LLM")
     parser.add_argument(
         "--model",
-        choices=MODEL_PRESETS,
+        choices=presets,
         default=None,
-        help="пресет облачной модели (nvidia, alibaba, cloudflare)",
+        help="модель из models.toml (" + ", ".join(presets) + ")",
     )
     parser.add_argument(
         "--workspace",
@@ -202,17 +716,15 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     if args.demo and args.model:
         print(errors.get("usage_error", "Проверьте аргументы запуска."), file=sys.stderr)
         return 1
-    if args.demo:
-        args.profile = DEFAULT_PROFILE
     with ExitStack() as stack:
         try:
-            loaded = load_profile(args.profile)
+            loaded = demo_profile() if args.demo else load_profile(args.profile)
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
             if args.model:
                 if loaded.provider == "demo":
                     raise ValueError("demo_model")
-                loaded = _apply_preset(loaded, args.model)
+                loaded = apply_model(loaded, args.model)
             session = stack.enter_context(open_session(loaded, chat=True))
             if args.recover and not session.archive:
                 print("Для --recover нужен профиль с sessions = true.", file=sys.stderr)
@@ -240,446 +752,4 @@ def chat_loop(
     demo: bool = False,
     recovery: Recovery | None = None,
 ) -> int:
-    profile = session.profile
-    cloud = profile.provider != "demo"
-    model = profile.model.name if cloud else "DemoProvider"
-    model_badge = _model_badge(profile)
-    commands = COMMANDS.copy()
-    for capability in session.capabilities.values():
-        commands.update(capability.commands)
-    if recovery:
-        commands.update(
-            {
-                "/pending": "прерванные задачи",
-                "/continue": "продолжить задачу по ID",
-                "/discard": "удалить снимок по ID",
-            }
-        )
-        print("Восстановление включено · /pending   /continue ID   /discard ID")
-    if session.archive:
-        commands.update(SESSION_COMMANDS)
-    if profile.limits.history_chars:
-        commands["/compact"] = "сжать историю, оставив последнюю пару реплик"
-    stats = Stats()
-    writing = False
-    waiting = False
-    thinking = False
-    had_intermediate = False
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
-
-    def clear_wait() -> None:
-        nonlocal waiting
-        if waiting:
-            print("\r\033[2K", end="", flush=True)
-            waiting = False
-
-    def end_thinking() -> None:
-        nonlocal thinking
-        if thinking:
-            print(flush=True)
-            thinking = False
-
-    def show_warning() -> None:
-        if session.archive and session.archive.warning:
-            print(session.archive.warning)
-            session.archive.warning = ""
-
-    def emit_reasoning(text: str) -> None:
-        nonlocal thinking, writing, had_intermediate
-        cleaned = safe(text)
-        if not cleaned:
-            return
-        clear_wait()
-        if writing:
-            print()
-            writing = False
-        if not thinking:
-            prefix = "  · мысли: "
-            if tty:
-                print(f"\033[2;3m{prefix}\033[0m", end="", flush=True)
-            else:
-                print(prefix, end="", flush=True)
-            thinking = True
-            had_intermediate = True
-        formatted = cleaned.replace("\n", "\n    ")
-        if tty:
-            print(f"\033[2;3m{formatted}\033[0m", end="", flush=True)
-        else:
-            print(formatted, end="", flush=True)
-
-    def emit(text: str) -> None:
-        nonlocal writing, had_intermediate
-        cleaned = safe(text)
-        if not cleaned:
-            return
-        clear_wait()
-        end_thinking()
-        if not writing and had_intermediate:
-            print(flush=True)
-            had_intermediate = False
-        print(cleaned, end="", flush=True)
-        writing = True
-
-    class Display(Hook):
-        def before_model(self, ctx: TaskContext, request: Request) -> Request:
-            nonlocal waiting, writing
-            end_thinking()
-            if writing:
-                print()
-                writing = False
-            if tty and cloud:
-                waiting = True
-                print("\r\033[2K  … думает", end="", flush=True)
-            return request
-
-        def on_task_end(self, ctx: TaskContext, result: Result) -> None:
-            for response in (*ctx.child_responses, *ctx.responses):
-                stats.record(response.usage)
-            stats.reasoning_chars += result.reasoning_chars
-
-        def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
-            if not ctx.cached:
-                show_tool(observation.call, ctx.tool_ms)
-            return observation.result
-
-    display = Display()
-
-    def show_tool(call: ToolCall, millis: float) -> None:
-        nonlocal writing, had_intermediate
-        clear_wait()
-        end_thinking()
-        if writing:
-            print()
-            writing = False
-        had_intermediate = True
-        name = call.name
-        detail = ""
-        if name == "skill_load":
-            name += " " + safe(str(call.arguments["name"]))
-        elif name in {"web_search", "web_extract"} and session.web:
-            detail = f" · источников: {len(session.web.sources)}"
-        elif name.startswith(("file_", "table_")) and "path" in call.arguments:
-            detail = " " + safe(str(call.arguments["path"]))[:60]
-        elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:
-            detail = " " + safe(str(call.arguments["task_id"]))
-        line_text = f"  ✓ {name}{detail}  {millis:.1f} ms"
-        if tty:
-            print(f"\033[2m{line_text}\033[0m", flush=True)
-        else:
-            print(line_text, flush=True)
-
-    confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
-
-    def approve(call: ToolCall) -> bool | Deny:
-        nonlocal writing
-        clear_wait()
-        end_thinking()
-        if writing:
-            print()
-            writing = False
-        arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
-        if len(arguments) > 400:
-            arguments = arguments[:400] + "…"
-        print(safe(f"  Подтверждение · {call.name} {arguments}"))
-        try:
-            if confirm_prompt is not None:
-                answer = confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
-            else:
-                answer = input("  Разрешить этот вызов? [да/Нет] ")
-        except EOFError:
-            return False
-        except UnicodeError:
-            return Deny("Некорректный ввод при подтверждении. Повторите запрос.", terminal=False)
-        except KeyboardInterrupt:
-            print()
-            raise
-        if answer.strip().casefold() in {"да", "д", "yes", "y"}:
-            return True
-        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
-
-    transforms = any(type(h).after_model is not Hook.after_model for h in session.hooks.entries)
-    stream = None if transforms else emit
-    provider: Provider = DemoProvider()
-    if cloud:
-        remote = _build_provider(profile, stream, emit_reasoning)
-        if remote is None:
-            LOG.warning("missing_key")
-            print(errors["missing_key"], file=sys.stderr)
-            return 1
-        provider = remote
-
-    input_history = InMemoryHistory()
-    kb = KeyBindings()
-
-    @kb.add("escape", "enter")
-    def _newline(event: KeyPressEvent) -> None:
-        event.current_buffer.insert_text("\n")
-
-    def editor() -> PromptSession[str] | None:
-        if not tty:
-            return None
-        completions = list(commands)
-        if cloud:
-            completions.extend(f"/model {name}" for name in MODEL_PRESETS)
-        if "/task" in commands:
-            completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
-        if "/tasks" in commands:
-            completions.extend(("/tasks all", "/tasks done"))
-        ui: PromptSession[str] = PromptSession(
-            [("class:prompt", " › ")],
-            style=STYLE,
-            history=input_history,
-            key_bindings=kb,
-            completer=WordCompleter(completions, sentence=True),
-            complete_while_typing=False,
-            refresh_interval=1,
-        )
-
-        def rule() -> str:
-            return "─" * max(20, shutil.get_terminal_size().columns)
-
-        top = Window(FormattedTextControl(rule), height=1, style="class:rule")
-        bottom = Window(FormattedTextControl(rule), height=1, style="class:rule")
-        # The built-in toolbar is hidden on terminals without cursor position reports.
-        bar = Window(
-            FormattedTextControl(lambda: stats.line(model_badge)),
-            height=1,
-            style="class:bottom-toolbar",
-        )
-        ui.layout.container = HSplit(
-            [
-                ConditionalContainer(top, ~is_done),
-                ui.layout.container,
-                ConditionalContainer(bottom, ~is_done),
-                ConditionalContainer(bar, ~is_done),
-            ]
-        )
-        return ui
-
-    prompt = editor()
-    LOG.info("chat_started", extra={"profile": profile.profile_id, "model": model_badge})
-    walkthrough = next((c for c in session.capabilities.values() if c.walkthrough), None)
-    steps = walkthrough.walkthrough if demo and walkthrough else ()
-    step = 0
-
-    def heading(title: str) -> None:
-        if tty:
-            print_formatted_text(FormattedText([("bold #58cfc0", title)]))
-        else:
-            print(title)
-
-    if demo:
-        LOG.info("walkthrough_started")
-        heading(walkthrough.title if walkthrough else "Демо")
-        print("  Локальный показ без сети и LLM")
-    else:
-        print(f"◆ Agent  ·  {model_badge} ({model})  ·  /help")
-        for capability in session.capabilities.values():
-            for hint in capability.hints:
-                print("  " + safe(hint))
-        if session.web:
-            print("  " + _web_status())
-        if cloud:
-            print("  Модели · /model nvidia|alibaba|cloudflare   ·   Alt+Enter — перенос строки")
-    if session.archive:
-        print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
-    if profile.limits.history_chars:
-        print("  Контекст · /context   /compact")
-    if cloud:
-        target = profile.model.base_url or "NVIDIA"
-        print(f"  Сообщения и результаты инструментов отправляются {target}.")
-    try:
-        while True:
-            try:
-                if demo and (not tty or step == 0):
-                    line = ""
-                else:
-                    line = (prompt.prompt() if prompt else input()).strip()
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                continue
-            if not line and step < len(steps):
-                question, line = steps[step]
-                step += 1
-                heading(f"\n{step:02} / {len(steps):02}   {question}")
-                print(f"  › {line}")
-            if not line:
-                continue
-            try:
-                parts = line.split(None, 1)
-                command = parts[0] if parts else ""
-                arg = parts[1].strip() if len(parts) > 1 else ""
-                if recovery and command.casefold() == "/pending":
-                    print(recovery.listing())
-                    continue
-                if recovery and command.casefold() == "/discard":
-                    print(recovery.restore(arg, discard=True))
-                    continue
-                local = session.local(line)
-            except OSError:
-                print(errors["memory_error"])
-                continue
-            except MemoryErrorLocal as exc:
-                print(str(exc))
-                continue
-            if local is not None:
-                if command.casefold() in {"/resume", "/private"}:
-                    stats = Stats()
-                print(safe(local))
-                show_warning()
-                continue
-            cmd_lower = line.casefold()
-            if cmd_lower == "/exit":
-                break
-            if cmd_lower == "/new":
-                if demo:
-                    step = 0
-                try:
-                    session.reset()
-                except (OSError, ValueError):
-                    print(errors.get("memory_error", "Ошибка памяти."))
-                    continue
-                stats = Stats()
-                LOG.info("chat_reset")
-                print("Новая сессия")
-            elif cmd_lower == "/clear":
-                if tty:
-                    clear()
-            elif command.casefold() == "/model":
-                if not arg:
-                    print(f"{model_badge} · {model}")
-                    if cloud:
-                        for name in MODEL_PRESETS:
-                            preset = _load_preset(name)
-                            mark = "*" if name == model_badge else " "
-                            ready = "✓" if _preset_ready(name) else "✗"
-                            print(f"  {mark} {name:<10} {ready}  {preset.model.name}")
-                elif not cloud:
-                    print("Переключение модели доступно только в облачных профилях.")
-                elif (target_preset := arg.casefold()) not in MODEL_PRESETS:
-                    print("Доступные пресеты: " + ", ".join(MODEL_PRESETS))
-                else:
-                    updated = _apply_preset(session.profile, target_preset)
-                    candidate = _build_provider(updated, stream, emit_reasoning)
-                    if candidate is None:
-                        LOG.warning("missing_key")
-                        print(errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
-                    else:
-                        _close_provider(provider)
-                        provider = candidate
-                        session.set_model(updated.provider, updated.model)
-                        if recovery:
-                            recovery.profile = session.profile
-                        profile = session.profile
-                        model = profile.model.name
-                        model_badge = _model_badge(profile)
-                        LOG.info(
-                            "model_switched",
-                            extra={"profile": profile.profile_id, "model": model_badge},
-                        )
-                        print(f"Модель переключена: {model_badge} · {model}")
-            elif cmd_lower == "/tools":
-                for spec in session.tools:
-                    names = [k if p.required else k + "?" for k, p in spec.parameters.items()]
-                    print(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
-            elif cmd_lower == "/stats":
-                print(stats.line(model_badge))
-                print(
-                    f"  Запросов: {stats.requests}  ·  инструментов: {stats.tools}"
-                    f"  ·  пары: {session.history_size}/{profile.limits.history_turns}"
-                )
-                print(f"  Журнал: {LOG_PATH}")
-                if cloud:
-                    print(
-                        f"  Вход: {stats.incoming}  ·  выход: {stats.outgoing}"
-                        f"  ·  с данными о расходе: {stats.measured}/{stats.requests}"
-                    )
-                    print("  ctx — вход последнего запроса. * — неполные данные.")
-                    if stats.reasoning_chars or stats.reasoning_tokens:
-                        chars = stats.reasoning_chars or "—"
-                        tokens = stats.reasoning_tokens or "—"
-                        print(
-                            f"  Рассуждения по данным API · символов: {chars} · токенов: {tokens}"
-                        )
-            elif not (recovery and command.casefold() == "/continue") and (
-                denied := session.rejected_command(line)
-            ):
-                if line.startswith("/"):
-                    if command.casefold() != "/help":
-                        print(denied)
-                    pad = max((len(name) for name in commands), default=8)
-                    for name, desc in commands.items():
-                        print(f"  {name:<{pad}}  {desc}")
-                    print(
-                        "  Alt+Enter — новая строка  ·  Ctrl+C — отмена"
-                        "  ·  Ctrl+D — выход  ·  Tab — дополнение"
-                    )
-                else:
-                    print(denied)
-            else:
-                writing = False
-                thinking = False
-                had_intermediate = False
-                measured = stats.measured
-                entries = session.hooks.entries
-                if recovery and command.casefold() == "/continue":
-                    try:
-                        line = recovery.restore(arg)
-                    except MemoryErrorLocal as exc:
-                        print(str(exc))
-                        continue
-                session.hooks.entries = (
-                    (*entries, display, recovery) if recovery else (*entries, display)
-                )
-                try:
-                    result = run_task(line, session, provider, approve=approve if tty else None)
-                finally:
-                    session.hooks.entries = entries
-                    if recovery and recovery.path:
-                        recovery._release(discard=False)
-                    clear_wait()
-                    end_thinking()
-                stats.last = result.duration_ms
-                stats.tools += result.tool_calls
-                if cloud:
-                    stats.requests += result.steps
-                    if stats.measured == measured and result.steps:
-                        stats.context = None
-                if writing:
-                    print()
-                if result.answer is None:
-                    print(errors.get(result.status, errors.get("error", result.status)))
-                elif not writing:
-                    if had_intermediate:
-                        print(flush=True)
-                    if tty:
-                        width = shutil.get_terminal_size().columns
-                        print_formatted_text(render_markdown(result.answer, width=width))
-                    else:
-                        print(safe(result.answer))
-                show_warning()
-                if result.status == "ok":
-                    for capability in session.capabilities.values():
-                        if notice := capability.notice():
-                            print(safe(notice))
-                if demo and not tty and result.status != "ok":
-                    LOG.error("walkthrough_failed")
-                    return 1
-                if demo and step < len(steps) and tty:
-                    print(f"\n  Enter → {steps[step][0]}   ·   /exit")
-                if demo and step == len(steps):
-                    LOG.info("walkthrough_finished")
-                    if tty:
-                        heading("\nПоказ завершён. Локальный чат открыт.")
-                        if walkthrough and walkthrough.hints:
-                            print("  " + walkthrough.hints[0] + " Выход — /exit.")
-                    demo = False
-                    if not tty:
-                        break
-                if not tty and not demo:
-                    print(stats.line(model_badge), flush=True)
-    finally:
-        _close_provider(provider)
-    LOG.info("chat_finished")
-    return 0
+    return _ChatApp(session, errors, demo=demo, recovery=recovery).run()

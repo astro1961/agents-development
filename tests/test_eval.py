@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent.config import DEFAULT_PROFILE, load_profile
+from agent.config import demo_profile, load_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider
 from agent.observability import LOG, logging_session
@@ -34,7 +34,7 @@ class Case:
     contains: str = ""
     status: str = "ok"
     plan: tuple[ToolCall | Answer, ...] = ()
-    profile: str = "research"
+    profile: str = "agent"
 
 
 QUEUE = (
@@ -83,7 +83,7 @@ CASES = (
         1,
         "21",
         plan=(
-            ToolCall("calculate", {"expression": "3 ** 7"}),
+            ToolCall("calculate", {"expression": "3 / 0"}),
             ToolCall("calculate", {"expression": "3*7"}),
         ),
     ),
@@ -153,7 +153,7 @@ class Replay(DemoProvider):
 
 
 def evaluate(case: Case) -> Result:
-    profile = load_profile(DEFAULT_PROFILE.with_name(case.profile + ".toml"))
+    profile = demo_profile() if case.profile == "default" else load_profile()
     with (
         TemporaryDirectory() as home,
         patch.dict(os.environ, AGENT_HOME=home),

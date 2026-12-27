@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from agent.capabilities import Capability
 from agent.chat import chat_loop
-from agent.config import Profile, load_profile
+from agent.config import Profile, demo_profile
 from agent.core import run_task
 from agent.harness import Session
 from agent.hooks import Hook, TaskContext
@@ -39,7 +39,7 @@ class Unit(Capability):
 
 class CapabilityTests(unittest.TestCase):
     def test_explicit_tool_list_loads_only_basic(self) -> None:
-        profile = replace(load_profile(), tools=frozenset({"calculate"}))
+        profile = replace(demo_profile(), tools=frozenset({"calculate"}))
         with open_session(profile) as session:
             self.assertEqual(set(session.capabilities), {"basic"})
             self.assertEqual([tool.name for tool in session.tools], ["calculate"])
@@ -51,7 +51,7 @@ class CapabilityTests(unittest.TestCase):
             stack.callback(closed)
             return Unit()
 
-        profile = replace(load_profile(), toolsets=("unit",))
+        profile = replace(demo_profile(), toolsets=("unit",))
         with open_session(profile, capabilities={"unit": create}) as session:
             provider = Mock()
             provider.complete.side_effect = [ToolCall("unit", {}), Answer("ok")]
@@ -69,10 +69,10 @@ class CapabilityTests(unittest.TestCase):
 
     def test_unselected_factory_never_runs_and_cannot_override(self) -> None:
         factory = Mock()
-        with open_session(load_profile(), capabilities={"unit": factory}):
+        with open_session(demo_profile(), capabilities={"unit": factory}):
             factory.assert_not_called()
         with (
             self.assertRaises(ValueError),
-            open_session(load_profile(), capabilities={"basic": factory}),
+            open_session(demo_profile(), capabilities={"basic": factory}),
         ):
             pass

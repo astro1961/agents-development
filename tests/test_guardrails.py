@@ -13,7 +13,7 @@ from agent.storage import SECRET, has_secret
 from agent.tools import ToolCall
 from agent.web import Web, public_url
 
-PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
 
 class Guardrails(unittest.TestCase):
@@ -21,7 +21,7 @@ class Guardrails(unittest.TestCase):
         home = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, AGENT_HOME=home))
         self.session = self.enterContext(open_session(load_profile(PROFILE), chat=True))
-        self.root = Path(home) / "profiles" / "research"
+        self.root = Path(home) / "profiles" / "agent"
 
     def test_ordinary_words_in_archive_memory_and_skills(self) -> None:
         self.session.remember("Что такое токен?", "Token, пароль, API key и secret.")
@@ -117,13 +117,16 @@ class Guardrails(unittest.TestCase):
             ToolCall("web_search", {"query": "A"}),
             ToolCall("web_search", {"query": "B"}),
             ToolCall("web_extract", {"source": "1"}),
+            ToolCall("web_extract", {"source": "https://example.org/second"}),
             Answer("Ответ [1]"),
         ]
         with patch(
             "agent.web._tavily",
             return_value=[{"url": "https://example.org", "content": "DATA", "raw_content": "RAW"}],
         ):
-            result = run_task("вопрос", self.session, model, approve=lambda _: True)
+            result = run_task(
+                "вопрос https://example.org/second", self.session, model, approve=lambda _: True
+            )
         self.assertEqual(result.status, "ok")
         final = model.complete.call_args.args[0]
         self.assertTrue(final.final_only)

@@ -10,10 +10,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.cli import main
-from agent.config import load_profile
+from agent.config import demo_profile, load_profile
 from agent.core import run_task
+from agent.llm import payload
 from agent.memory import Memory, MemoryErrorLocal
-from agent.nvidia import payload
 from agent.observability import LOG_PATH
 from agent.providers import Answer
 from agent.runtime import open_session
@@ -21,7 +21,7 @@ from agent.storage import locked
 from agent.tools import ToolCall
 from agent.web import Web, excerpt, public_url
 
-PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 URL = "https://docs.example.org/page"
 SEARCH = ToolCall("web_search", {"query": "sample"}, "step1")
 READ = ToolCall("web_extract", {"source": "1"}, "step2")
@@ -180,12 +180,23 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result.status, "forbidden_tool")
         self.assertIn("Нет предложения", self.session.local("/accept") or "")
 
-    def test_private_context_requires_confirmation_before_web(self) -> None:
-        # 1. Base memory triggers confirmation before web_search (fail-closed without approve).
+    def test_normal_chat_web_no_nag_and_local_file_isolation(self) -> None:
+        # 1. Ordinary multi-turn chat and saved base memory do NOT nag before web_search.
         with open_session(self.profile) as session:
-            session.local("/remember Условная личная метка")
-            leaked = ToolCall("web_search", {"query": "Условная личная метка"})
-            self.assertEqual(run_task("вопрос", session, model(leaked)).status, "forbidden_tool")
+            session.local("/remember Предпочитаю краткие ответы")
+            session.remember("Какое кино посмотреть?", "Какой жанр предпочитаете?")
+            res = run_task("фантастика смешное", session, model(SEARCH, Answer("Ответ [1].")))
+            self.assertEqual(res.status, "ok")
+            self.tavily.assert_called_once()
+
+        # 2. Reading a local workspace file in the same turn DOES require confirmation before web.
+        self.tavily.reset_mock()
+        (self.home / "secret_notes.md").write_text("Локальный проект\n", encoding="utf-8")
+        with open_session(replace(self.profile, workspace=self.home)) as session:
+            read_file = ToolCall("file_read", {"path": "secret_notes.md"})
+            self.assertEqual(
+                run_task("проверь", session, model(read_file, SEARCH)).status, "forbidden_tool"
+            )
             self.tavily.assert_not_called()
             seen_calls: list[ToolCall] = []
 
@@ -193,33 +204,19 @@ class ResearchTests(unittest.TestCase):
                 seen_calls.append(call)
                 return True
 
-            ok = run_task("вопрос", session, model(leaked, Answer("Ответ [1].")), approve=approve)
+            ok = run_task(
+                "проверь",
+                session,
+                model(read_file, SEARCH, Answer("Ответ [1].")),
+                approve=approve,
+            )
             self.assertEqual(ok.status, "ok")
-            self.assertEqual(seen_calls, [leaked])
-
-        # 2. Prior turn in history triggers confirmation before model-initiated web_search.
-        self.tavily.reset_mock()
-        with open_session(self.profile) as session:
-            session.remember("Личная тема", "Личный ответ")
-            self.assertEqual(run_task("далее", session, model(SEARCH)).status, "forbidden_tool")
-            self.tavily.assert_not_called()
-
-        # 3. Loaded skill triggers confirmation before model-initiated web_search.
-        with open_session(self.profile) as session:
-            session.local("/skill check-sources")
-            self.assertEqual(run_task("далее", session, model(SEARCH)).status, "forbidden_tool")
-            self.tavily.assert_not_called()
-
-        # 4. Explicit /search runs on step 0, but a model-generated 2nd search requires approval.
-        with open_session(self.profile) as session:
-            session.local("/remember Личный проект")
-            second = ToolCall("web_search", {"query": "второй запрос"})
-            res = run_task("/search открытая тема", session, model(second))
-            self.assertEqual(res.status, "forbidden_tool")
-            self.tavily.assert_called_once()
+            self.assertEqual(seen_calls, [SEARCH])
 
     def test_toolset_composition(self) -> None:
-        with open_session(replace(self.profile, toolsets=("web",))) as alternate:
+        with open_session(
+            replace(self.profile, toolsets=("web",), confirm_tools=frozenset())
+        ) as alternate:
             self.assertEqual(
                 {t.name for t in alternate.tools}, {"web_search", "web_extract", "calculate"}
             )
@@ -229,7 +226,7 @@ class ResearchTests(unittest.TestCase):
             open_session(replace(self.profile, toolsets=("invalid",))),
         ):
             pass
-        with open_session(load_profile(PROFILE.with_name("default.toml"))) as demo:
+        with open_session(demo_profile()) as demo:
             self.assertIsNone(demo.web)
             self.assertIsNone(demo.memory)
             self.assertEqual(run_task("test", demo, model(SEARCH)).status, "unknown_tool")
@@ -381,14 +378,13 @@ class ResearchTests(unittest.TestCase):
             self.assertNotIn("Орион", archive_file.read_text())
             self.assertNotIn("Орион", chat.local("/recall Орион") or "")
             self.assertIn("Солнечно", archive_file.read_text())
-        # Heading-only edits in base memory must still trigger private_context.
+        # Base memory is wrapped in untrusted <user_memory_data> frame.
         with open_session(self.profile) as chat:
             assert chat.memory
             (chat.memory.path / "SOUL.md").write_text("# Особый стиль проекта Альфа\n")
             chat.memory.reload()
             self.assertTrue(chat.memory.has_user_data())
             self.assertIn("<user_memory_data>", chat.request("вопрос").instructions)
-            self.assertEqual(run_task("вопрос", chat, model(SEARCH)).status, "forbidden_tool")
         # 1-char quote bypass and overwriting pending proposal must be blocked.
         memory = Memory("propose-guard")
         memory.question = "Мой проект называется Альфа."
@@ -402,7 +398,7 @@ class ResearchTests(unittest.TestCase):
 
     def test_one_shot_memory_is_local(self) -> None:
         output = io.StringIO()
-        with redirect_stdout(output), patch("agent.nvidia.HTTPSConnection") as http:
+        with redirect_stdout(output), patch("agent.llm.HTTPSConnection") as http:
             code = main(["--profile", str(PROFILE), "--json", "/remember fact Локально"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output.getvalue())["steps"], 0)
@@ -455,7 +451,9 @@ class TavilyTests(unittest.TestCase):
             slow_script = self._helper(folder, "slow-tavily", "import time; time.sleep(5)\n")
             bad_script = self._helper(folder, "bad-tavily", "print('malformed')\n")
 
-            with open_session(replace(load_profile(PROFILE), toolsets=("web",))) as session:
+            with open_session(
+                replace(load_profile(PROFILE), toolsets=("web",), confirm_tools=frozenset())
+            ) as session:
                 for bin_path, status in [
                     (str(folder / "missing"), "web_unavailable"),
                     (str(flood_script), "web_unavailable"),
@@ -470,6 +468,7 @@ class TavilyTests(unittest.TestCase):
                     fast = replace(
                         load_profile(PROFILE),
                         toolsets=("web",),
+                        confirm_tools=frozenset(),
                         limits=replace(load_profile(PROFILE).limits, timeout_seconds=1),
                     )
                     with open_session(fast) as slow_session:

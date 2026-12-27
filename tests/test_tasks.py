@@ -15,7 +15,7 @@ from agent.storage import MemoryErrorLocal
 from agent.tasks import Tasks
 from agent.tools import RejectedArguments, ToolCall
 
-WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "workspace.toml"
+WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
 
 class TasksTests(unittest.TestCase):

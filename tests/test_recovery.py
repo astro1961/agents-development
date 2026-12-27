@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.cli import main
-from agent.config import load_profile
+from agent.config import demo_profile
 from agent.core import run_task
 from agent.demo import DemoProvider
 from agent.harness import Session
@@ -24,7 +24,7 @@ class RecoveryTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(chdir(self.root))
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.root)))
-        self.profile = replace(load_profile(), sessions=True)
+        self.profile = replace(demo_profile(), sessions=True)
 
     def chat(self) -> tuple[Session, Recovery]:
         session = self.enterContext(open_session(self.profile, chat=True))

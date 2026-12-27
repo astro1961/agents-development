@@ -10,16 +10,17 @@ from unittest.mock import Mock, patch
 
 from agent.chat import chat_loop
 from agent.cli import main
-from agent.config import load_profile
+from agent.config import Limits, Profile, demo_profile, load_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider
 from agent.harness import Session
 from agent.hooks import AskUser, Cached, Deny, Hook, TaskContext, Verdict
+from agent.policies import LanguageHook, detect_language
 from agent.providers import Answer, Decision, Observation, Request, ToolBatch
 from agent.runtime import open_session
 from agent.tools import Registry, Tool, ToolCall, ToolSpec
 
-PROFILE = Path(__file__).resolve().parents[1] / "agent" / "research.toml"
+PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 CALL = ToolCall("calculate", {"expression": "4*3"})
 
 
@@ -66,7 +67,7 @@ class HookTests(unittest.TestCase):
         self.trace = Trace()
         self.work = Mock(return_value="data")
         self.tool = Tool(ToolSpec("calculate", "test", ("expression",)), self.work)
-        self.profile = replace(load_profile(), tools=frozenset({"calculate"}))
+        self.profile = replace(demo_profile(), tools=frozenset({"calculate"}))
         self.provider = Mock()
         self.provider.complete.side_effect = [CALL, Answer("done")]
 
@@ -263,10 +264,11 @@ class HookTests(unittest.TestCase):
                 return Answer("edited")
 
         out = io.StringIO()
+        cloud_profile = Profile(
+            instructions="test", tools=frozenset(), limits=Limits(), provider="nvidia"
+        )
         with (
-            open_session(
-                load_profile(PROFILE.with_name("nvidia.toml")), hooks=[Transform()]
-            ) as session,
+            open_session(cloud_profile, hooks=[Transform()]) as session,
             patch("agent.chat.api_key", return_value="placeholder"),
             patch("agent.chat.NVIDIAProvider") as model,
             patch("sys.stdin", io.StringIO("test\n/exit\n")),
@@ -325,3 +327,52 @@ class HookTests(unittest.TestCase):
             snapshot.reset.assert_called_once()
             run_task("next", session, self.provider)
             self.assertIsNot(ctx, snapshot.request.call_args.args[0])
+
+    def test_language_hook_matches_user_language_and_retries_once(self) -> None:
+        self.assertEqual(detect_language("Как работает pathlib.Path.resolve и sales.csv?"), "ru")
+        self.assertEqual(detect_language("What sci-fi comedy movies came out recently?"), "en")
+        self.assertIsNone(detect_language("Переведи на английский: добрый день"))
+        self.assertIsNone(detect_language("12 * 7"))
+
+        profile = Profile(
+            instructions="Base",
+            tools=frozenset(),
+            limits=Limits(max_steps=4, max_tool_calls=0),
+            provider="nvidia",
+        )
+        with open_session(profile) as session:
+            self.assertTrue(any(isinstance(h, LanguageHook) for h in session.hooks.entries))
+            # Russian question + English drift -> 1 retry, then Russian answer accepted.
+            llm = Mock()
+            llm.complete.side_effect = [
+                Answer("Here are some great sci-fi comedy movies you should watch today."),
+                Answer("Вот отличные фантастические комедии последних лет."),
+            ]
+            res = run_task("Посоветуй фантастическую комедию", session, llm)
+            self.assertEqual((res.status, res.steps), ("ok", 2))
+            self.assertIn("фантастические комедии", res.answer or "")
+            self.assertTrue(llm.complete.call_args_list[1].args[0].final_only)
+
+            # English question + Russian drift -> 1 retry, then English answer accepted.
+            session.reset()
+            llm.complete.side_effect = [
+                Answer("Вот отличный список фильмов, которые стоит посмотреть сегодня."),
+                Answer("Here are three sci-fi comedies worth watching."),
+            ]
+            res_en = run_task("Recommend a funny sci-fi movie please", session, llm)
+            self.assertEqual((res_en.status, res_en.steps), ("ok", 2))
+            self.assertIn("sci-fi comedies", res_en.answer or "")
+
+            # Short or code-heavy answer must not trigger false retries.
+            session.reset()
+            llm.complete.side_effect = [Answer("```python\nPath.resolve()\n```\nГотово.")]
+            res_code = run_task("Как вызвать Path.resolve?", session, llm)
+            self.assertEqual((res_code.status, res_code.steps), ("ok", 1))
+
+            # Explicit translation request must not be blocked.
+            session.reset()
+            llm.complete.side_effect = [
+                Answer("Good morning, how are you doing today, my dear friend?")
+            ]
+            res_tr = run_task("Переведи на английский: доброе утро, как дела", session, llm)
+            self.assertEqual((res_tr.status, res_tr.steps), ("ok", 1))

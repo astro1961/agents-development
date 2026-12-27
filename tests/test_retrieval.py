@@ -8,7 +8,7 @@ from math import hypot
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent.config import load_profile
+from agent.config import demo_profile
 from agent.core import run_task
 from agent.observability import logging_session
 from agent.providers import Answer, ModelResponse, Request
@@ -56,7 +56,7 @@ class Reader:
 
 
 def measure() -> dict[str, int]:
-    profile = replace(load_profile(), toolsets=("memory",))
+    profile = replace(demo_profile(), toolsets=("memory",))
     scores = {"literal": 0, "fts_rag": 0, "cosine": 0}
     with TemporaryDirectory() as home, isolated_home(Path(home)), open_session(profile) as session:
         notes = profile_path(profile.profile_id) / "memory"

@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from threading import Lock
 
-from .nvidia import payload
+from .llm import payload
 from .providers import ProviderFailure, Request
 
 
