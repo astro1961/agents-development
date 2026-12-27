@@ -23,12 +23,12 @@ class DelegateTests(unittest.TestCase):
         self.bundle = shutil.copytree(DEMO_BUNDLE, self.root / "profile")
         self.profile = load_profile(self.bundle)
 
-    def test_director_command_and_limits(self) -> None:
-        question = "/delegate analyst убытки за 7 дней"
+    def test_delegated_calculation_and_limits(self) -> None:
+        question = "/delegate analyst 12*7"
         with open_session(self.profile) as session:
             result = run_task(question, session, DemoProvider())
             self.assertEqual((result.steps, result.tool_calls), (3, 2))
-            self.assertIn("Ozon", result.answer or "")
+            self.assertEqual(result.answer, "84")
             self.assertEqual(session.history_size, 1)
             limited = run_task(question, session, DemoProvider(), budget=Budget(2, 2))
             self.assertEqual((limited.status, limited.steps), ("budget_limit", 2))
@@ -54,15 +54,15 @@ class DelegateTests(unittest.TestCase):
             self.assertNotIn("private-history", str(child))
             self.assertEqual(
                 {t.name for t in child.tools},
-                {"get_loss_makers", "get_profit_summary", "get_unit_economics"},
+                {"calculate"},
             )
             self.assertEqual(result.usage, {"total_tokens": 17})
             self.assertEqual((result.steps, result.tool_calls), (3, 1))
 
     def test_confirmation_is_not_bypassed(self) -> None:
-        profile = replace(self.profile, confirm_tools=frozenset({"get_loss_makers"}))
+        profile = replace(self.profile, confirm_tools=frozenset({"calculate"}))
         with open_session(profile) as session:
-            result = run_task("/delegate analyst убытки за 7 дней", session, DemoProvider())
+            result = run_task("/delegate analyst 12*7", session, DemoProvider())
             self.assertEqual((result.status, result.tool_calls), ("forbidden_tool", 1))
 
     def test_child_cannot_expand_access_or_choose_provider(self) -> None:
@@ -70,7 +70,7 @@ class DelegateTests(unittest.TestCase):
             'tools=["delegate"]',
             'tools=["web_search"]',
             'tools=["memory_search"]',
-            'tools=["get_daily_brief"]',
+            'tools=["search_demo_jobs"]',
             'tools=[]\nprovider="demo"',
             "tools=[]\n[limits]\nmax_steps=50",
         ):

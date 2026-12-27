@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo analyst research eval harness2-demo brief benchmark retrieval-benchmark model-smoke compare-models
+.PHONY: check test lint typecheck demo research eval harness2-demo benchmark retrieval-benchmark model-smoke compare-models
 check: test lint typecheck
 
 test:
@@ -18,9 +18,6 @@ typecheck:
 demo:
 	@$(PYTHON) -m agent chat --demo
 
-analyst:
-	@$(PYTHON) -m agent chat --profile agent/marketplace-nvidia.toml
-
 research:
 	@$(PYTHON) -m agent chat --profile agent/research.toml
 
@@ -29,9 +26,6 @@ eval:
 
 harness2-demo:
 	@$(PYTHON) -m agent probe --demo
-
-brief:
-	@$(PYTHON) -m agent.marketplace.brief
 
 benchmark:
 	@PYTHONPATH=. $(PYTHON) tests/benchmark.py

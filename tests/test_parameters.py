@@ -1,10 +1,7 @@
 import unittest
 
-from agent.capabilities import DEMO_PROFILE
-from agent.config import load_profile
 from agent.nvidia import payload
 from agent.providers import Request
-from agent.runtime import open_session
 from agent.tools import (
     Arguments,
     InvalidArguments,
@@ -68,13 +65,15 @@ class ParameterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ToolSpec("duplicate", "", ("arg", "arg"))
 
-    def test_default_period_is_seven_days(self) -> None:
-        with open_session(load_profile(DEMO_PROFILE)) as session:
+    def test_optional_integer_default_and_type(self) -> None:
+        spec = ToolSpec("limit", "Лимит", {"count": Parameter("int", required=False)})
+        registry = Registry(Tool(spec, lambda args, timeout: str(args.get("count", 7))))
 
-            def report(args: Arguments) -> str:
-                call = ToolCall("get_profit_summary", args)
-                return session.resolve(call).execute(args, 1)
+        def invoke(args: Arguments) -> str:
+            call = ToolCall("limit", args)
+            return registry.resolve(call, frozenset({"limit"})).execute(args, 1)
 
-            self.assertEqual(report({"platform": "wb"}), report({"platform": "wb", "days": 7}))
-            with self.assertRaises(InvalidArguments):
-                report({"platform": "wb", "days": "7"})
+        self.assertEqual(invoke({}), invoke({"count": 7}))
+        self.assertEqual(invoke({"count": 0}), "0")
+        with self.assertRaises(InvalidArguments):
+            invoke({"count": "7"})

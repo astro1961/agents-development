@@ -22,8 +22,8 @@ _ALLOWED = re.compile(
     r"skills/[a-z0-9-]+/(?:SKILL|references/[\w-]+))\.md"
 )
 _FIXED = re.compile(r"(?:harness|hooks|subagents/[a-z0-9-]+)\.toml")
-DEMO_TASK = "Сравни прибыль B02 на Ozon и Wildberries за семь дней."
-DEMO_BUNDLE = Path(__file__).resolve().parents[1] / "harnesses/director"
+DEMO_TASK = "Вычисли сумму и произведение чисел 12 и 7."
+DEMO_BUNDLE = Path(__file__).resolve().parents[1] / "harnesses/assistant"
 
 
 @dataclass(frozen=True)
@@ -45,28 +45,23 @@ class Patch:
 
 INV = Patch("guardrails.md", "Перед вызовом проверяй тип каждого аргумента по схеме.")
 DOM = Patch(
-    "tool_guidance/get_unit_economics.md",
-    "Для сравнения запроси отчёты обеих площадок по отдельности.",
+    "tool_guidance/calculate.md",
+    "Если требуется несколько результатов, вычисли каждое выражение отдельно.",
 )
 
 
-class ShopExercise(DemoProvider):
-    """Offline fixture with one schema error and one missing report in the baseline."""
+class ArithmeticExercise(DemoProvider):
+    """Offline exercise with a type error and a missing calculation in the baseline."""
 
     def _decide(self, request: Request) -> Answer | ToolCall:
-        compare = any(DOM.text in tool.description for tool in request.tools)
-        reports = [item.result for item in request.observations if not item.error]
-        if not reports or (compare and len(reports) == 1):
+        complete = any(DOM.text in tool.description for tool in request.tools)
+        values = [item.result for item in request.observations if not item.error]
+        if not values:
             typed = INV.text in request.instructions or bool(request.observations)
-            return ToolCall(
-                "get_unit_economics",
-                {
-                    "platform": "wb" if reports else "ozon",
-                    "sku": "B02",
-                    "days": 7 if typed else "7",
-                },
-            )
-        return Answer("\n\n".join(reports))
+            return ToolCall("calculate", {"expression": "12+7" if typed else 12})
+        if complete and len(values) == 1:
+            return ToolCall("calculate", {"expression": "12*7"})
+        return Answer("\n".join(values))
 
 
 def compose(source: Path, target: Path, patches: list[Patch]) -> Path:

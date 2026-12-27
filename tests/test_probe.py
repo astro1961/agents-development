@@ -22,7 +22,7 @@ class ProbeTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.root / "home")))
         self.bundle = shutil.copytree(
-            DEFAULT_PROFILE.parents[1] / "harnesses/director", self.root / "profile"
+            DEFAULT_PROFILE.parents[1] / "harnesses/assistant", self.root / "profile"
         )
 
     def test_concurrent_homes_and_shared_limits(self) -> None:

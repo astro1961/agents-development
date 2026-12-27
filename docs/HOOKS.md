@@ -91,7 +91,7 @@ cat "$AGENT_HOME"/profiles/default/runs/*/trajectory.json
 [[hooks]]
 name = "report-guard"
 event = "before_tool"
-tools = ["get_loss_makers"]
+tools = ["calculate"]
 timeout_ms = 500
 ```
 
@@ -103,7 +103,7 @@ import json
 import sys
 
 event = json.load(sys.stdin)
-decision = "ask" if event["tool"] == "get_loss_makers" else "allow"
+decision = "ask" if event["tool"] == "calculate" else "allow"
 print(json.dumps({"decision": decision}))
 ```
 

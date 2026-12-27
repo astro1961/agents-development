@@ -1,7 +1,0 @@
-provider = "demo"
-instructions = "Локальные отчёты магазина «Люмен» на учебных данных."
-tools = [
-    "get_profit_summary", "get_loss_makers", "get_unit_economics",
-    "get_daily_brief", "get_sales_summary", "compare_sales", "get_top_products",
-    "get_stock_levels", "forecast_stockout", "get_problem_products",
-]

@@ -17,7 +17,7 @@ def serve(verify, run_wsgi):
         Path("state"),
         authenticate=verify,
         profiles={"math": load_profile()},
-        quotas={"shop": Quota(requests=100, steps=400, calls=200, tokens=500000)},
+        quotas={"team": Quota(requests=100, steps=400, calls=200, tokens=500000)},
     ) as service:
         run_wsgi(API(service))
 ```

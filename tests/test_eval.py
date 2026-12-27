@@ -59,8 +59,8 @@ def queue_answer() -> str:
 
 CASES = (
     Case("очередь", QUEUE, 1, 0, "Дмитрий → Виктор → Анна → Борис → Галина", profile="default"),
-    Case("логистика Ozon", "экономика B02 Ozon", 2, 1, "4 224 ₽", profile="marketplace"),
-    Case("дефицит WB", "остатки WB", 2, 1, "C04", profile="marketplace"),
+    Case("поиск по навыку", "вакансии SQL", 2, 1, "Аналитик данных", profile="default"),
+    Case("пустая выдача", "вакансии Rust", 2, 1, "Совпадений нет", profile="default"),
     Case("точное деление", "5/4", 2, 1, "1.25", profile="default"),
     Case(
         "защита от повтора",
@@ -86,8 +86,8 @@ CASES = (
             ToolCall("calculate", {"expression": "3*7"}),
         ),
     ),
-    Case("убыток Ozon", "убытки за 7 дней", 2, 1, "убыток 4 224 ₽", profile="marketplace"),
-    Case("прибыль WB", "экономика B02 WB", 2, 1, "15 450,50 ₽", profile="marketplace"),
+    Case("отрицательные числа", "-15 - -8", 2, 1, "-7", profile="default"),
+    Case("точность", "999999999+1", 2, 1, "1000000000", profile="default"),
     Case("поиск и ссылка", "/search продажи", 1, 1, URL, plan=(CITE,)),
     Case("исправление ссылки", "/search продажи", 2, 1, URL, plan=(Answer("См. [9]"), CITE)),
     Case("повтор поиска", "Рост продаж?", 3, 1, URL, plan=(SEARCH, SEARCH, CITE)),

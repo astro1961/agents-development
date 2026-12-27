@@ -9,7 +9,7 @@ from agent.budget import Budget
 from agent.config import load_profile
 from agent.core import run_task
 from agent.demo import DemoProvider
-from agent.improve import DEMO_BUNDLE, DEMO_TASK, INV, ShopExercise, improve
+from agent.improve import DEMO_BUNDLE, DEMO_TASK, INV, ArithmeticExercise, improve
 from agent.learning import Reflector
 from agent.probe import Probe
 from agent.providers import Answer
@@ -29,8 +29,8 @@ class LearningTests(unittest.TestCase):
             DEMO_BUNDLE,
             DEMO_TASK,
             Budget(22, 12),
-            require=("Ozon", "Wildberries"),
-            executor=lambda _: ShopExercise(),
+            require=("19", "84"),
+            executor=lambda _: ArithmeticExercise(),
         )
         runs, accepted = improve(exp)
         self.assertEqual(len(accepted), 2)
@@ -69,5 +69,5 @@ class LearningTests(unittest.TestCase):
         with open_session(self.profile, chat=True) as session:
             run_task("2+3", session, DemoProvider())
             session.local("/private")
-            run_task(DEMO_TASK, session, ShopExercise())
+            run_task(DEMO_TASK, session, ArithmeticExercise())
             self.assertEqual(session.local("/drafts"), "Черновиков нет.")

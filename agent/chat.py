@@ -19,8 +19,7 @@ from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HS
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
-from .capabilities import DEMO_PROFILE
-from .config import load_profile
+from .config import DEFAULT_PROFILE, load_profile
 from .core import Result, run_task
 from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
@@ -105,7 +104,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     parser.add_argument("--recover", action="store_true", help="сохранять прерванные запросы")
     args = parser.parse_args(argv)
     if args.demo:
-        args.profile = DEMO_PROFILE
+        args.profile = DEFAULT_PROFILE
     with ExitStack() as stack:
         try:
             session = stack.enter_context(open_session(load_profile(args.profile), chat=True))
@@ -273,7 +272,7 @@ def chat_loop(
             print(title)
 
     if demo:
-        LOG.info("market_walkthrough_started")
+        LOG.info("walkthrough_started")
         heading(walkthrough.title if walkthrough else "Демо")
         print("  Локальный показ без сети и LLM")
     else:
@@ -417,12 +416,12 @@ def chat_loop(
                     if notice := capability.notice():
                         print(safe(notice))
             if demo and not tty and result.status != "ok":
-                LOG.error("market_walkthrough_failed")
+                LOG.error("walkthrough_failed")
                 return 1
             if demo and step < len(steps) and tty:
                 print(f"\n  Enter → {steps[step][0]}   ·   /exit")
             if demo and step == len(steps):
-                LOG.info("market_walkthrough_finished")
+                LOG.info("walkthrough_finished")
                 if tty:
                     heading("\nПоказ завершён. Локальный чат открыт.")
                     if walkthrough and walkthrough.hints:

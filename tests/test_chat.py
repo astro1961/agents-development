@@ -3,13 +3,14 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent.chat import Stats, api_key, safe
 from agent.cli import main
 from agent.nvidia import read_stream
+from agent.observability import LOG_PATH
 from agent.providers import Answer, ProviderFailure
 from agent.tools import ToolCall
 
@@ -64,6 +65,28 @@ class ChatTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             read_stream(response, Mock(), 0)
         self.assertEqual(safe("a\x1b[2J\rb"), "a[2Jb")
+
+    def test_guided_demo_runs_engine_offline(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            chdir(folder),
+            redirect_stdout(io.StringIO()) as out,
+            patch("agent.chat.api_key") as key,
+            patch("agent.nvidia.HTTPSConnection") as http,
+        ):
+            self.assertEqual(main(["chat", "--demo"]), 0)
+            logs = LOG_PATH.read_text()
+        key.assert_not_called()
+        http.assert_not_called()
+        text = out.getvalue()
+        self.assertIn("04 / 04", text)
+        self.assertIn("1.25", text)
+        self.assertIn("Совпадений нет", text)
+        self.assertEqual(text.count("✓ calculate"), 2)
+        self.assertEqual(text.count("✓ search_demo_jobs"), 2)
+        self.assertIn("walkthrough_finished", logs)
+        self.assertNotIn("вакансии Rust", logs)
+        self.assertNotIn("Тестовая компания", logs)
 
     def test_commands(self) -> None:
         output = io.StringIO()

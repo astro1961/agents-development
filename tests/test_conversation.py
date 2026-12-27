@@ -69,11 +69,11 @@ class ConversationTests(unittest.TestCase):
     def test_compaction_and_reset(self) -> None:
         session = self.chat()
         for i in range(7):
-            session.remember(f"маркер {i}", "вводная. " * 60 + "Решили выбрать Ozon.")
+            session.remember(f"маркер {i}", "вводная. " * 60 + "Решили выбрать пятницу.")
         request = session.request("далее", ())
         self.assertEqual(session.history_size, 4)
         self.assertIn("маркер 0", request.history[0].answer)
-        self.assertIn("Решили выбрать Ozon.", request.history[0].answer)
+        self.assertIn("Решили выбрать пятницу.", request.history[0].answer)
         self.assertNotIn("маркер", request.instructions)
         self.assertIn("сжато пар: 3", session.local("/context") or "")
         session.local("/compact")

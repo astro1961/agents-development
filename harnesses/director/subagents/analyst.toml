@@ -1,6 +1,0 @@
-instructions = "Ты аналитик магазина. Верни цифры из учебного отчёта, укажи площадку и период."
-tools = ["get_profit_summary", "get_loss_makers", "get_unit_economics"]
-
-[limits]
-max_steps = 3
-max_tool_calls = 2

@@ -13,8 +13,8 @@ from agent.improve import (
     DEMO_TASK,
     DOM,
     INV,
+    ArithmeticExercise,
     Patch,
-    ShopExercise,
     compose,
     improve,
     improved,
@@ -31,8 +31,8 @@ class ImproveTests(unittest.TestCase):
             DEMO_BUNDLE,
             DEMO_TASK,
             Budget(20, 10),
-            require=["ozon", "wildberries"],
-            executor=lambda _: ShopExercise(),
+            require=["19", "84"],
+            executor=lambda _: ArithmeticExercise(),
         )
 
     def test_contrasts_and_immutable_profile(self) -> None:
@@ -40,7 +40,7 @@ class ImproveTests(unittest.TestCase):
         self.assertEqual(set(edits), {"inv", "dom"})
         self.assertEqual([r.metrics["coverage"] for r in runs], [50, 50, 100, 100])
         self.assertEqual([r.metrics["retries"] for r in runs], [1, 0, 1, 0])
-        self.assertIn("15 450,50 ₽", runs[-1].result.answer or "")
+        self.assertEqual(runs[-1].result.answer, "19\n84")
         target = self.exp.path / "Hprime/bundle"
         self.assertIn(INV.text, load_profile(target).instructions)
         self.assertNotIn(INV.text, load_profile(DEMO_BUNDLE).instructions)

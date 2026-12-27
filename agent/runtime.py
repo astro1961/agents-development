@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
-from .capabilities import BUILTINS, Factory, implicit
+from .capabilities import BUILTINS, Factory
 from .config import Profile
 from .conversation import Archive
 from .credentials import NVIDIA, credential
@@ -44,7 +44,7 @@ def open_session(
     extra = capabilities or {}
     if extra.keys() & BUILTINS.keys() or selected - BUILTINS.keys() - extra.keys():
         raise ValueError("Unknown or duplicate capability")
-    enabled = selected | implicit(profile)
+    enabled = selected | {"basic"}
     with ExitStack() as stack:
         try:
             archive = Archive(profile.profile_id) if chat and profile.sessions else None

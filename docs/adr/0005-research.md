@@ -4,7 +4,7 @@
 
 ## Контекст
 
-Агент должен отвечать с опорой на веб-источники и помнить подтверждённые сведения между запусками. Данные продавца и демонстрационные сценарии сохраняют собственные профили. За основу взяты принципы [наборов инструментов](https://hermes-agent.nousresearch.com/docs/user-guide/features/tools) и [памяти Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory).
+Агент должен отвечать с опорой на веб-источники и помнить подтверждённые сведения между запусками. За основу взяты принципы [наборов инструментов](https://hermes-agent.nousresearch.com/docs/user-guide/features/tools) и [памяти Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory).
 
 ## Решение
 

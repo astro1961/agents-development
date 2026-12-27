@@ -2,7 +2,6 @@
 
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
@@ -16,8 +15,6 @@ from .web import Web, public_url
 
 if TYPE_CHECKING:
     from .harness import Session
-
-DEMO_PROFILE = Path(__file__).with_name("marketplace.toml")
 
 
 class Capability(Protocol):
@@ -158,35 +155,18 @@ class SkillCapability(Capability):
 
 
 class Basic(Capability):
+    title = "◆ Agent · локальные инструменты"
+    walkthrough = (
+        ("Вычисление", "12 × 7"),
+        ("Дробный результат", "5 / 4"),
+        ("Поиск в учебных вакансиях", "вакансии Python"),
+        ("Поиск без совпадений", "вакансии Rust"),
+    )
+
     def tools(self) -> tuple[Tool, ...]:
         from .demo import basic_tools
 
         return basic_tools()
-
-
-class Marketplace(Capability):
-    title = "◆ ЛЮМЕН    /    Аналитик директора    ·    WB + Ozon"
-    walkthrough = (
-        ("Сколько магазин заработал за неделю?", "прибыль за 7 дней"),
-        ("Какие товары продаются в убыток?", "убытки за 7 дней"),
-        ("Что съело маржу подсветки на Ozon?", "экономика B02 Ozon"),
-        ("Как тот же товар продаётся на Wildberries?", "экономика B02 WB"),
-    )
-
-    def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        from .marketplace.tools import HINT, local_query, sample_tools
-
-        self._tools = stack.enter_context(sample_tools())
-        self.demo_query = local_query
-        self.hints = (HINT,)
-        if (
-            profile.provider != "demo"
-            and {"get_loss_makers", "get_unit_economics"} <= profile.tools
-        ):
-            self.hints += ("Спросите «Какой товар убыточен на Ozon за неделю? Разбери расходы».",)
-
-    def tools(self) -> tuple[Tool, ...]:
-        return self._tools
 
 
 def _subagents(profile: Profile, stack: ExitStack) -> Capability:
@@ -208,14 +188,4 @@ BUILTINS: dict[str, Factory] = {
     "web": WebCapability,
     "memory": MemoryCapability,
     "skills": SkillCapability,
-    "marketplace": Marketplace,
 }
-
-
-def implicit(profile: Profile) -> set[str]:
-    from .marketplace.tools import REPORTS
-
-    names = {"basic"}
-    if profile.tools.intersection(REPORTS):
-        names.add("marketplace")
-    return names

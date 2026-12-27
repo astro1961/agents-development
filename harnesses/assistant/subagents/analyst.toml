@@ -1,0 +1,6 @@
+instructions = "Выполни расчёт через калькулятор и верни результат."
+tools = ["calculate"]
+
+[limits]
+max_steps = 3
+max_tool_calls = 2

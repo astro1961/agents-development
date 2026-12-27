@@ -38,6 +38,12 @@ class Unit(Capability):
 
 
 class CapabilityTests(unittest.TestCase):
+    def test_explicit_tool_list_loads_only_basic(self) -> None:
+        profile = replace(load_profile(), tools=frozenset({"calculate"}))
+        with open_session(profile) as session:
+            self.assertEqual(set(session.capabilities), {"basic"})
+            self.assertEqual([tool.name for tool in session.tools], ["calculate"])
+
     def test_extension_in_engine_and_chat(self) -> None:
         closed = Mock()
 

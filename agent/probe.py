@@ -152,7 +152,7 @@ class Probe:
 
 def probe_main(argv: Sequence[str]) -> int:
     from .cli import Parser
-    from .improve import DEMO_BUNDLE, DEMO_TASK, ShopExercise, improve
+    from .improve import DEMO_BUNDLE, DEMO_TASK, ArithmeticExercise, improve
 
     parser = Parser(prog="python3 -m agent probe", allow_abbrev=False)
     parser.add_argument("question", nargs="?")
@@ -174,11 +174,11 @@ def probe_main(argv: Sequence[str]) -> int:
         if args.editor or args.profile or args.candidate or args.question:
             raise ValueError("Demo is standalone")
         args.profile, args.question = DEMO_BUNDLE, DEMO_TASK
-        args.require = ["Ozon", "Wildberries"]
+        args.require = ["19", "84"]
     if not args.profile or not args.question or (args.editor and args.candidate):
         raise ValueError("Specify a bundle and question")
     budget = Budget(args.steps, args.calls, monotonic() + args.timeout, tokens=args.tokens)
-    executor: Executor = (lambda profile: ShopExercise()) if args.demo else provider_for
+    executor: Executor = (lambda profile: ArithmeticExercise()) if args.demo else provider_for
     exp = Probe(
         args.profile,
         args.question,

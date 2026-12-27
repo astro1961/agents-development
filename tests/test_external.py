@@ -70,12 +70,10 @@ else:
 
     def test_timeout_and_delegated_calls(self) -> None:
         self.install("time.sleep(5)")
-        self.config.write_text(
-            self.config.read_text() + 'timeout_ms=50\ntools=["get_loss_makers"]\n'
-        )
+        self.config.write_text(self.config.read_text() + 'timeout_ms=50\ntools=["calculate"]\n')
         with open_session(load_profile(self.bundle)) as session:
             start = time.monotonic()
-            result = run_task("/delegate analyst убытки", session, DemoProvider())
+            result = run_task("/delegate analyst 8+7", session, DemoProvider())
             self.assertEqual(result.status, "hook_error")
             self.assertLess(time.monotonic() - start, 2)
 

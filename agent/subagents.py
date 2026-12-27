@@ -9,7 +9,6 @@ from .capabilities import Capability
 from .config import Limits, Profile
 from .core import Execution, Result, active, run_task
 from .hooks import Deny, FinishTools, Hook, TaskContext, Verdict
-from .marketplace.tools import REPORTS
 from .nvidia import OpenAICompatibleProvider
 from .observability import LOG
 from .runtime import open_session
@@ -53,9 +52,7 @@ class ParentPolicy(Hook):
 
 
 class Subagents(Capability):
-    commands = {
-        "/delegate": "поручить задачу по имени, например /delegate analyst убытки за 7 дней"
-    }
+    commands = {"/delegate": "поручить задачу по имени, например /delegate analyst 12*7"}
     task_commands = ("/delegate",)
 
     def __init__(self, profile: Profile) -> None:
@@ -63,12 +60,8 @@ class Subagents(Capability):
         if not folder:
             raise ValueError("Missing subagents")
         self.agents: dict[str, Profile] = {}
-        allowed = set(profile.tools)
-        if "basic" in profile.toolsets:
-            allowed.update(("calculate", "search_demo_jobs"))
-        if "marketplace" in profile.toolsets:
-            allowed.update(REPORTS)
-        allowed.intersection_update({"calculate", "search_demo_jobs", *REPORTS})
+        safe = {"calculate", "search_demo_jobs"}
+        allowed = safe if "basic" in profile.toolsets else safe.intersection(profile.tools)
         for path in sorted(folder.glob("*.toml")):
             cfg = tomllib.loads(read_md(path, 16000))
             role = cfg.get("instructions")
