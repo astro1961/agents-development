@@ -20,9 +20,16 @@ class Budget:
         self._lock = Lock()
         self.token_cap = tokens
         self.charged = 0
+        self._stopped = ""
+
+    def stop(self, status: str) -> None:
+        with self._lock:
+            self._stopped = self._stopped or status
 
     def model(self, request: Request, limit: int = 0) -> tuple[Request, int]:
         with self._lock:
+            if self._stopped:
+                raise ProviderFailure(self._stopped)
             if not self.steps:
                 raise ProviderFailure("budget_limit")
             if limit:
@@ -63,6 +70,8 @@ class Budget:
 
     def reserve_tool(self) -> None:
         with self._lock:
+            if self._stopped:
+                raise ProviderFailure(self._stopped)
             if not self.calls:
                 raise ProviderFailure("budget_limit")
             self.calls -= 1

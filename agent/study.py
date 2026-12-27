@@ -152,6 +152,8 @@ class Study:
                 result = run_task(job.question, session, self.executor(profile), budget=self.budget)
             return index, result
         except ProviderFailure as exc:
+            if exc.status in {"missing_key", "auth_error", "rate_limit"}:
+                self.budget.stop(exc.status)
             return index, Result(exc.status, None, 0, 0, 0)
 
     def run(

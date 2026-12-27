@@ -94,6 +94,25 @@ class ServiceTests(unittest.TestCase):
                 sorted(pool.map(invoke, ["first-credential"] * 2)), ["duplicate_request", "ok"]
             )
 
+    def test_crash_after_dispatch_does_not_replay_or_free_reserved_quota(self) -> None:
+        client = Mock()
+        client.complete.side_effect = SystemExit(1)
+        self.service.executor = lambda _: client
+        with self.assertRaises(SystemExit):
+            self.service.run("first-credential", "math", "4+2", request_id="uncertain")
+        with AgentService(
+            self.root,
+            authenticate=self.clients.get,
+            profiles={"math": load_profile()},
+            quotas={"a": Quota(3, 20, 20, 60000, parallel=1)},
+        ) as restarted:
+            self.assertEqual(restarted.usage("first-credential")["running"], 1)
+            with self.assertRaisesRegex(ServiceError, "duplicate_request"):
+                restarted.run("first-credential", "math", "4+2", request_id="uncertain")
+            with self.assertRaisesRegex(ServiceError, "quota_exceeded"):
+                restarted.run("first-credential", "math", "4+2", request_id="new")
+        client.complete.assert_called_once()
+
     def test_daily_limit_survives_reopen(self) -> None:
         for _ in range(3):
             self.service.run("first-credential", "math", "hi")

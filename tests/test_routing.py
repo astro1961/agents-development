@@ -64,6 +64,19 @@ class RoutingTests(unittest.TestCase):
             budget.model(request)
             self.assertEqual(budget.charged, 2000)
 
+    def test_quota_failure_blocks_queued_model_and_tool_calls(self) -> None:
+        client = Mock()
+        client.complete.side_effect = ProviderFailure("rate_limit")
+        budget = Budget(5, 4)
+        study = Study([self.profile], budget, workers=1, executor=lambda profile: client)
+        result = study.run("test", "vote")
+        self.assertEqual(result.status, "rate_limit")
+        self.assertEqual(result.metrics()["steps"], 1)
+        client.complete.assert_called_once()
+        with self.assertRaises(ProviderFailure):
+            budget.reserve_tool()
+        self.assertEqual(budget.calls, 4)
+
     def test_token_cap_before_network_and_across_steps(self) -> None:
         profile = replace(self.profile, limits=replace(self.profile.limits, max_total_tokens=1))
         client = Mock()

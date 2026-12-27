@@ -15,7 +15,7 @@ _STATUSES = frozenset(
     "ok retry declined synthesize cached invalid_arguments invalid_citations web_unavailable "
     "auth_error rate_limit unknown_tool forbidden_tool hook_error step_limit tool_limit "
     "result_too_large timeout cancelled no_progress tool_error provider_error invalid_response "
-    "output_limit context_limit budget_limit".split()
+    "missing_key output_limit context_limit budget_limit".split()
 )
 
 

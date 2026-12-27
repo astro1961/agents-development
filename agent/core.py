@@ -71,6 +71,8 @@ def run_task(
         return seconds
 
     def finish(status: str, answer: str | None = None) -> Result:
+        if status in {"auth_error", "rate_limit", "cancelled"}:
+            budget.stop(status)
         elapsed = ctx.duration_ms
         usage: dict[str, int] = {}
         for response in (*ctx.responses, *ctx.child_responses):
