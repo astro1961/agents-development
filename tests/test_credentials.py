@@ -19,12 +19,11 @@ class CredentialTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}, clear=True))
         self.directory = self.root / ".env"
         (self.directory / "llm").mkdir(parents=True)
-        (self.directory / "services").mkdir()
         (self.directory / "llm/providers.env").write_text(
             "export NVIDIA_API_KEY='example-nv' # test\n"
         )
-        (self.directory / ".env").write_text("IGNORED=ignored\nALIBABA_API_KEY=example-ali\n")
-        self.service_file = self.directory / "services/services.env"
+        (self.directory / "alibaba").write_text("IGNORED=ignored\nALIBABA_API_KEY=example-ali\n")
+        self.service_file = self.directory / "cloudflare-workers"
         self.service_file.write_text(
             "CLOUDFLARE_API_TOKEN=example-cf\nCLOUDFLARE_ACCOUNT_ID=" + "a" * 32
         )
@@ -56,7 +55,7 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(credential(ALIBABA, "IGNORED"), "")
         alternate = self.root / "alternate"
         alternate.mkdir()
-        (alternate / ".env").symlink_to(self.directory / ".env")
+        (alternate / "alibaba").symlink_to(self.directory / "alibaba")
         os.environ["AGENT_ENV_DIR"] = str(alternate)
         self.assertEqual(credential(ALIBABA, "ALIBABA_API_KEY"), "")
         (self.root / ".hermes").mkdir()

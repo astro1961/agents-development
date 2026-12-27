@@ -13,9 +13,9 @@ ALIBABA = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
 _FILES = {
     (NVIDIA, "NVIDIA_API_KEY"): "llm/providers.env",
-    (ALIBABA, "ALIBABA_API_KEY"): ".env",
-    (CLOUDFLARE, "CLOUDFLARE_API_TOKEN"): "services/services.env",
-    (CLOUDFLARE, "CLOUDFLARE_ACCOUNT_ID"): "services/services.env",
+    (ALIBABA, "ALIBABA_API_KEY"): "alibaba",
+    (CLOUDFLARE, "CLOUDFLARE_API_TOKEN"): "cloudflare-workers",
+    (CLOUDFLARE, "CLOUDFLARE_ACCOUNT_ID"): "cloudflare-workers",
 }
 
 

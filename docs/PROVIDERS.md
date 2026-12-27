@@ -43,8 +43,8 @@ AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m agent --json --profile agent/alib
 | Профиль | Файл относительно AGENT_ENV_DIR | Что читается |
 |---|---|---|
 | nvidia.toml | llm/providers.env | NVIDIA_API_KEY |
-| alibaba.toml | .env | ALIBABA_API_KEY |
-| cloudflare.toml | services/services.env | CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID |
+| alibaba.toml | alibaba | ALIBABA_API_KEY |
+| cloudflare.toml | cloudflare-workers | CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID |
 
 Ключи из окружения имеют приоритет. Файлы включаются явным абсолютным путём AGENT_ENV_DIR. Программа читает именованные строки без запуска shell. Другие переменные из файлов не импортируются. Источник для NVIDIA в чате при отсутствии настройки каталога и ключа в окружении — прежний ~/.hermes/.env. Изменять этот файл не нужно.
 
