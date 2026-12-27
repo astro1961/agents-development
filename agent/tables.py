@@ -33,8 +33,13 @@ MAX_SHARED_STRINGS = 100_000
 MAX_TABLE_ROWS = 10_000
 MAX_TABLE_COLS = 100
 
-_MD_SEP = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_SEP = re.compile(r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\s*$")
 _PLAIN_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
+_THOUSANDS_COMMA = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+$")
+_THOUSANDS_DOT = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
+_CURRENCY_RE = re.compile(
+    r"^(?:[₽$€£¥]\s*)+|(?:\s*(?:[₽$€£¥]|руб\.?|р\.|rub|usd|eur))+$", re.IGNORECASE
+)
 _CELL_REF = re.compile(r"^([A-Za-z]{1,4})\d+$")
 _DOCTYPE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -70,7 +75,8 @@ def _bool_arg(args: Arguments, name: str, default: bool = False) -> bool:
 
 
 def parse_decimal(raw: str) -> Decimal | None:
-    text = raw.strip().replace("\u00a0", "").replace("\u202f", "").replace(" ", "")
+    text = raw.strip().replace("\u00a0", "").replace("\u202f", "")
+    text = _CURRENCY_RE.sub("", text).strip().replace(" ", "")
     if not text:
         return None
     if "," in text and "." in text:
@@ -81,6 +87,13 @@ def parse_decimal(raw: str) -> Decimal | None:
     elif "," in text:
         if text.count(",") == 1:
             text = text.replace(",", ".")
+        elif _THOUSANDS_COMMA.fullmatch(text):
+            text = text.replace(",", "")
+        else:
+            return None
+    elif text.count(".") > 1:
+        if _THOUSANDS_DOT.fullmatch(text):
+            text = text.replace(".", "")
         else:
             return None
     try:
@@ -397,7 +410,10 @@ class Tables:
         if suffix == ".xlsx":
             rel, raw = self.workspace.open_read_bytes(raw_path, max_bytes=MAX_XLSX_BYTES)
             return rel, _parse_xlsx(raw, sheet_name=sheet)
-        rel, text = self.workspace.read_text(raw_path, max_bytes=MAX_CSV_BYTES)
+        fallbacks = ("cp1251",) if suffix in {".csv", ".tsv"} else ()
+        rel, text = self.workspace.read_text(
+            raw_path, max_bytes=MAX_CSV_BYTES, fallback_encodings=fallbacks
+        )
         if suffix == ".tsv":
             return rel, _parse_csv(text, delimiter="\t")
         if suffix == ".csv":
@@ -454,9 +470,9 @@ class Tables:
         chosen_headers = tuple(table.headers[i] for i in col_indices)
         sliced = [tuple(row[i] for i in col_indices) for row in table.rows[offset : offset + limit]]
         rendered = _render_md_table(chosen_headers, sliced)
+        shown = f"показаны {offset + 1}–{offset + len(sliced)}" if sliced else "показано 0"
         header = (
-            f"Таблица: {rel} · {table.meta} · строк: {len(table.rows)} "
-            f"(показаны {offset + 1}–{offset + len(sliced)})\n"
+            f"Таблица: {rel} · {table.meta} · строк: {len(table.rows)} ({shown})\n"
             f"Колонки: {', '.join(table.headers)}"
         )
         LOG.info("table_read", extra={"rows": len(sliced)})
@@ -483,10 +499,14 @@ class Tables:
             return self._format_load_error(exc)
 
         rows = list(table.rows)
+        if (filter_op or filter_value) and not filter_col:
+            return f"Укажите filter_col для фильтрации. Доступны: {', '.join(table.headers)}"
         if filter_col:
             f_idx = _resolve_column(table.headers, filter_col)
             if f_idx is None:
                 return f"Колонка «{filter_col}» не найдена. Доступны: {', '.join(table.headers)}"
+            if not filter_value:
+                return f"Укажите filter_value для фильтрации по колонке «{table.headers[f_idx]}»."
             op = filter_op or "eq"
             target_dec = parse_decimal(filter_value)
             filtered: list[tuple[str, ...]] = []
@@ -646,8 +666,11 @@ class Tables:
                     padded.extend("" for _ in range(len(headers) - len(padded)))
                 writer.writerow([sanitize_csv_cell(c) for c in padded])
             content = buf.getvalue()
+        append_sep = "\n\n" if fmt == "md" else "\n"
         try:
-            rel, size = self.workspace.write_text(raw_path, content, mode=mode)
+            rel, size = self.workspace.write_text(
+                raw_path, content, mode=mode, append_sep=append_sep
+            )
         except InvalidArguments:
             raise
         except FileExistsError:
@@ -655,7 +678,10 @@ class Tables:
         except ValueError:
             return "Размер таблицы превышает допустимый лимит записи."
         LOG.info("table_written", extra={"rows": len(rows)})
-        return f"Записана таблица {rel} (строк: {len(rows)}, колонок: {len(headers)}, {size} B)."
+        return (
+            f"Записана таблица {rel} (строк: {len(rows)}, колонок: {len(headers)}, {size} B). "
+            "Операция завершена, не повторяй этот вызов."
+        )
 
     def tools(self) -> tuple[Tool, ...]:
         return (

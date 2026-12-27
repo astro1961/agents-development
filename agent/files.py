@@ -292,19 +292,37 @@ class Workspace:
         finally:
             os.close(fd)
 
-    def read_text(self, raw_path: str, max_bytes: int = MAX_READ_BYTES) -> tuple[str, str]:
+    def read_text(
+        self,
+        raw_path: str,
+        max_bytes: int = MAX_READ_BYTES,
+        *,
+        fallback_encodings: tuple[str, ...] = (),
+    ) -> tuple[str, str]:
         rel, data = self.open_read_bytes(raw_path, max_bytes=max_bytes)
         if b"\x00" in data:
             raise ValueError("binary_file")
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            raise ValueError("binary_file") from None
+        text: str | None = None
+        for encoding in ("utf-8-sig", *fallback_encodings):
+            try:
+                text = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError("binary_file")
         if has_secret(text):
             raise RejectedArguments
         return rel, text
 
-    def write_text(self, raw_path: str, content: str, *, mode: str = "create") -> tuple[str, int]:
+    def write_text(
+        self,
+        raw_path: str,
+        content: str,
+        *,
+        mode: str = "create",
+        append_sep: str = "",
+    ) -> tuple[str, int]:
         if mode not in {"create", "overwrite", "append"}:
             raise InvalidArguments
         parts = normalize_rel(raw_path)
@@ -351,7 +369,16 @@ class Workspace:
                         existing_text = raw_old.decode("utf-8")
                     except UnicodeDecodeError:
                         raise ValueError("binary_file") from None
-            final_text = existing_text + content if (exists and mode == "append") else content
+            if exists and mode == "append":
+                sep = ""
+                if append_sep and existing_text and not existing_text.endswith(append_sep):
+                    if append_sep == "\n\n" and existing_text.endswith("\n"):
+                        sep = "\n"
+                    else:
+                        sep = append_sep
+                final_text = existing_text + sep + content
+            else:
+                final_text = content
             if has_secret(final_text):
                 raise RejectedArguments
             final_bytes = final_text.encode("utf-8")
@@ -538,8 +565,11 @@ class Workspace:
                     body += f"\nДоступные заголовки:\n{toc}"
                 return self.wrap_data(f"Файл: {rel}", body)
             start_line, end_line = span
+        if total == 0:
+            LOG.info("file_read", extra={"rows": 0})
+            return self.wrap_data(f"Файл: {rel} (пустой файл)", "")
         final_end = min(total, end_line) if end_line is not None else total
-        if start_line > total and total > 0:
+        if start_line > total:
             return self.wrap_data(f"Файл: {rel}", f"В файле всего {total} строк.")
         selected = lines[start_line - 1 : final_end]
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line)]
@@ -634,7 +664,10 @@ class Workspace:
                 return f"Содержимое превышает лимит {MAX_WRITE_BYTES // 1024} КБ."
             return "Не удалось записать файл."
         LOG.info("file_written", extra={"rows": size})
-        return f"Записан файл {rel} ({_format_size(size)}, режим: {mode})."
+        return (
+            f"Записан файл {rel} ({_format_size(size)}, режим: {mode}). "
+            "Операция завершена, не повторяй этот вызов."
+        )
 
     def file_patch(self, args: Arguments, timeout: float) -> str:
         raw_path = text_arg(args, "path")
@@ -650,12 +683,20 @@ class Workspace:
             return "Файл не найден. Проверьте список через file_list."
         except ValueError:
             return "Нельзя редактировать этот файл (бинарный или превышает лимит размера)."
-        count = text.count(old_text)
+        use_crlf = False
+        working = text
+        count = working.count(old_text)
+        if count == 0 and "\r\n" in text and "\r" not in old_text:
+            working = text.replace("\r\n", "\n")
+            count = working.count(old_text)
+            use_crlf = count == 1
         if count == 0:
             return "Фрагмент old_text не найден в файле."
         if count > 1:
             return f"Фрагмент old_text встречается {count} раз; уточните более длинный контекст."
-        updated = text.replace(old_text, new_text, 1)
+        updated = working.replace(old_text, new_text, 1)
+        if use_crlf:
+            updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
         try:
             rel, size = self.write_text(rel, updated, mode="overwrite")
         except InvalidArguments:
@@ -663,7 +704,10 @@ class Workspace:
         except ValueError:
             return f"Итоговый файл превышает лимит {MAX_WRITE_BYTES // 1024} КБ."
         LOG.info("file_patched", extra={"rows": size})
-        return f"Обновлён файл {rel} ({_format_size(size)})."
+        return (
+            f"Обновлён файл {rel} ({_format_size(size)}). "
+            "Операция завершена, не повторяй этот вызов."
+        )
 
     def tools(self) -> tuple[Tool, ...]:
         return (

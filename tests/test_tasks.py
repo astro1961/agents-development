@@ -141,3 +141,21 @@ class TasksTests(unittest.TestCase):
             blocked_web_inj = run_task("поищи", session, provider)
             self.assertEqual(blocked_web_inj.status, "forbidden_tool")
             self.assertNotIn("Вредоносная задача", session.local("/tasks") or "")
+
+    def test_manual_markdown_checklist_and_notes_are_preserved(self) -> None:
+        tasks = Tasks("manual")
+        tasks.file.write_text(
+            "# Задачи\n\n- [ ] T1 [normal] Основная\n- [ ] Ручная заметка\n"
+            "- [x] Ручная закрытая\n\n## Примечания\nНе потерять этот текст\n",
+            encoding="utf-8",
+        )
+        listing = tasks.command("/tasks all") or ""
+        self.assertIn("T1", listing)
+        self.assertIn("Ручная заметка", listing)
+        self.assertIn("Ручная закрытая", listing)
+        tasks.command("/task add Новая")
+        saved = tasks.file.read_text(encoding="utf-8")
+        self.assertIn("Ручная заметка", saved)
+        self.assertIn("Ручная закрытая", saved)
+        self.assertIn("Не потерять этот текст", saved)
+        self.assertIn("Новая", saved)

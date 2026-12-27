@@ -28,6 +28,7 @@ _LINE_RE = re.compile(
     r"(?: \[due:(\d{4}-\d{2}-\d{2})\])?"
     r"(?: \[#([a-zA-Zа-яА-ЯёЁ0-9_-]{1,32})\])? (.+)$"
 )
+_PLAIN_LINE_RE = re.compile(r"^- \[([ xX])\] (.+)$")
 _TASKS_DATA_TAG = re.compile(r"</?tasks_data\b[^>]*>", re.IGNORECASE)
 
 
@@ -146,14 +147,20 @@ class Tasks:
         with locked(self.path):
             if not self.file.exists() and not self.file.is_symlink():
                 write_md(self.file, _HEADER + "\n")
-            count = len(self._load_unlocked())
+            items, _ = self._load_unlocked()
+            count = len(items)
         LOG.info("tasks_opened", extra={"rows": count})
 
-    def _load_unlocked(self) -> list[TaskItem]:
+    def _load_unlocked(self) -> tuple[list[TaskItem], list[str]]:
         raw = read_md(self.file, _MAX_FILE_BYTES)
         items: list[TaskItem] = []
-        for line in raw.splitlines():
-            if match := _LINE_RE.match(line.strip()):
+        plain: list[tuple[bool, str]] = []
+        extra: list[str] = []
+        for raw_line in raw.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped == _HEADER:
+                continue
+            if match := _LINE_RE.match(stripped):
                 items.append(
                     TaskItem(
                         ident=match.group(2).upper(),
@@ -164,12 +171,24 @@ class Tasks:
                         text=match.group(6).strip(),
                     )
                 )
-        return items
+            elif pmatch := _PLAIN_LINE_RE.match(stripped):
+                plain.append((pmatch.group(1).lower() == "x", pmatch.group(2).strip()))
+            else:
+                extra.append(raw_line)
+        if plain:
+            next_num = max((it.num for it in items), default=0) + 1
+            for done, text in plain:
+                if text:
+                    items.append(TaskItem(f"T{next_num}", done, "normal", "", "", text))
+                    next_num += 1
+        return items, extra
 
-    def _save_unlocked(self, items: list[TaskItem]) -> None:
+    def _save_unlocked(self, items: list[TaskItem], extra: list[str] | None = None) -> None:
         if len(items) > _MAX_TASKS:
             raise MemoryErrorLocal(f"Список задач заполнен (максимум {_MAX_TASKS}).")
         lines = [_HEADER, "", *(item.render_md() for item in items)]
+        if extra:
+            lines.extend(["", *extra])
         content = "\n".join(lines).rstrip() + "\n"
         if len(content.encode("utf-8")) > _MAX_FILE_BYTES:
             raise MemoryErrorLocal("Файл задач превысил допустимый размер.")
@@ -203,7 +222,7 @@ class Tasks:
 
     def count_open(self) -> tuple[int, int]:
         with locked(self.path):
-            items = self._load_unlocked()
+            items, _ = self._load_unlocked()
         open_count = sum(1 for it in items if not it.done)
         return open_count, len(items)
 
@@ -218,13 +237,13 @@ class Tasks:
         clean_due = _validate_due(due, for_tool=for_tool)
         clean_tag = _validate_tag(tag, for_tool=for_tool)
         with locked(self.path):
-            items = self._load_unlocked()
+            items, extra = self._load_unlocked()
             if any(not it.done and it.text.casefold() == clean_text.casefold() for it in items):
                 return None, "Такая открытая задача уже есть."
             next_num = max((it.num for it in items), default=0) + 1
             created = TaskItem(f"T{next_num}", False, priority, clean_due, clean_tag, clean_text)
             items.append(created)
-            self._save_unlocked(items)
+            self._save_unlocked(items, extra)
         return created, f"Добавлена задача {created.ident}: {created.text}"
 
     def update_item(
@@ -253,7 +272,7 @@ class Tasks:
         clear_tag = tag.strip().casefold() == "none"
         clean_tag = "" if clear_tag else (_validate_tag(tag, for_tool=for_tool) if tag else "")
         with locked(self.path):
-            items = self._load_unlocked()
+            items, extra = self._load_unlocked()
             idx = next((i for i, it in enumerate(items) if it.ident == ident), None)
             if idx is None:
                 return f"Задача {ident} не найдена."
@@ -267,23 +286,23 @@ class Tasks:
                 tag="" if clear_tag else (clean_tag or cur.tag),
             )
             items[idx] = updated
-            self._save_unlocked(items)
+            self._save_unlocked(items, extra)
         state = "выполнена" if updated.done else "открыта"
         return f"Обновлена задача {updated.ident} ({state}): {updated.text}"
 
     def delete_item(self, raw_id: str, *, for_tool: bool) -> str:
         ident = _normalize_id(raw_id, for_tool=for_tool)
         with locked(self.path):
-            items = self._load_unlocked()
+            items, extra = self._load_unlocked()
             kept = [it for it in items if it.ident != ident]
             if len(kept) == len(items):
                 return f"Задача {ident} не найдена."
-            self._save_unlocked(kept)
+            self._save_unlocked(kept, extra)
         return f"Задача {ident} удалена."
 
     def listing(self, *, status: str = "open", tag: str = "") -> tuple[int, str]:
         with locked(self.path):
-            items = self._load_unlocked()
+            items, _ = self._load_unlocked()
         clean_tag = tag.strip().lstrip("#").casefold()
         filtered = [
             it

@@ -423,3 +423,47 @@ class FilesAndTablesTests(unittest.TestCase):
             logs = LOG_PATH.read_text()
             self.assertNotIn("Локальный факт", logs)
             self.assertNotIn("notes.md", logs)
+
+    def test_append_newline_crlf_patch_cp1251_currency_and_md_edge_cases(self) -> None:
+        # 1. table_write(mode="append") adds missing newline before new CSV rows.
+        (self.root / "no_nl.csv").write_text("A,B\n1,2", encoding="utf-8")
+        self.tables.table_write(
+            {"path": "no_nl.csv", "data": '[["A","B"],["3","4"]]', "mode": "append"}, 5
+        )
+        self.assertEqual((self.root / "no_nl.csv").read_text(encoding="utf-8"), "A,B\n1,2\n3,4\n")
+
+        # 2. file_patch matches LF old_text in CRLF file and preserves CRLF line endings.
+        (self.root / "crlf.md").write_bytes(b"line1\r\nline2\r\n")
+        patched = self.ws.file_patch(
+            {"path": "crlf.md", "old_text": "line1\nline2", "new_text": "A\nB"}, 5
+        )
+        self.assertIn("Обновлён файл", patched)
+        self.assertEqual((self.root / "crlf.md").read_bytes(), b"A\r\nB\r\n")
+
+        # 3. cp1251 Russian Excel CSV fallback + currency & thousand separators in parse_decimal.
+        (self.root / "win1251.csv").write_bytes(
+            "Товар;Сумма\nХлеб;1 500 руб.\nСыр;300 р.\n".encode("cp1251")
+        )
+        cp_sum = self.tables.table_aggregate(
+            {"path": "win1251.csv", "agg_col": "Сумма", "agg_op": "sum"}, 5
+        )
+        self.assertIn("| sum(Сумма) | 1800 | 2 |", cp_sum)
+        self.assertEqual(str(parse_decimal("1 500 ₽")), "1500")
+        self.assertEqual(str(parse_decimal("$200.50")), "200.50")
+        self.assertEqual(str(parse_decimal("1,234,567")), "1234567")
+        self.assertEqual(str(parse_decimal("1.234.567")), "1234567")
+
+        # 4. 1-column Markdown table and short-dash separator.
+        (self.root / "one.md").write_text("| Имя |\n| --- |\n| Алиса |\n", encoding="utf-8")
+        self.assertIn("Алиса", self.tables.table_read({"path": "one.md"}, 5))
+        (self.root / "short.md").write_text("| A | B |\n| - | -- |\n| 1 | 2 |\n", encoding="utf-8")
+        self.assertIn("| 1 | 2 |", self.tables.table_read({"path": "short.md"}, 5))
+
+        # 5. Clean empty/out-of-range headers and filter_value validation.
+        (self.root / "empty.md").write_text("", encoding="utf-8")
+        self.assertIn("пустой файл", self.ws.file_read({"path": "empty.md"}, 5))
+        self.assertIn("показано 0", self.tables.table_read({"path": "no_nl.csv", "offset": 99}, 5))
+        hint = self.tables.table_aggregate(
+            {"path": "no_nl.csv", "filter_col": "A", "filter_op": "gt"}, 5
+        )
+        self.assertIn("Укажите filter_value", hint)
