@@ -177,3 +177,14 @@ flowchart LR
     Core --> Budget
     Core --> TraceHook --> Diff[diff_runs] --> Report[report.json]
 ```
+
+В режиме улучшения `improve.py` вызывает Probe для исходного профиля, двух независимых вариантов и итоговой сборки. Editor и Composer используют тот же интерфейс Provider с пустым списком инструментов.
+
+```mermaid
+flowchart LR
+    H0 --> Editor --> inv --> Compare
+    Editor --> dom --> Compare
+    Compare --> Composer --> Replay
+    Replay -->|Подтверждено| Export[Hprime/bundle]
+    Replay -->|Нет выигрыша| Baseline[Оставить H0]
+```

@@ -137,10 +137,13 @@ class Probe:
 
 def probe_main(argv: Sequence[str]) -> int:
     from .cli import Parser
+    from .improve import DEMO_BUNDLE, DEMO_TASK, ShopExercise, improve
 
     parser = Parser(prog="python3 -m agent probe", allow_abbrev=False)
-    parser.add_argument("question")
-    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("question", nargs="?")
+    parser.add_argument("--profile", type=Path)
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--editor", type=Path)
     parser.add_argument("--candidate", action="append", type=Path, default=[])
     parser.add_argument("--require", action="append", default=[])
     parser.add_argument("--steps", type=int, default=32)
@@ -151,19 +154,54 @@ def probe_main(argv: Sequence[str]) -> int:
     args = parser.parse_args(argv)
     if not 0 < args.timeout <= 3600 or len(args.candidate) > 16:
         raise ValueError("Invalid probe limits")
+    if args.demo:
+        if args.editor or args.profile or args.candidate or args.question:
+            raise ValueError("Demo is standalone")
+        args.profile, args.question = DEMO_BUNDLE, DEMO_TASK
+        args.require = ["Ozon", "Wildberries"]
+    if not args.profile or not args.question or (args.editor and args.candidate):
+        raise ValueError("Specify a bundle and question")
     budget = Budget(args.steps, args.calls, monotonic() + args.timeout)
-    exp = Probe(args.profile, args.question, budget, require=args.require, workers=args.workers)
+    executor: Executor = (lambda profile: ShopExercise()) if args.demo else provider_for
+    exp = Probe(
+        args.profile,
+        args.question,
+        budget,
+        require=args.require,
+        workers=args.workers,
+        executor=executor,
+    )
+    selection = "H0"
     try:
-        runs = [exp.run("H0", args.profile)]
-        runs.extend(exp.compare({f"H{i}": p for i, p in enumerate(args.candidate, 1)}))
+        if args.editor or args.demo:
+            editor = load_profile(args.editor) if args.editor else None
+            runs, accepted = improve(exp, editor)
+            if accepted:
+                selection = "Hprime"
+        else:
+            runs = [exp.run("H0", args.profile)]
+            runs.extend(exp.compare({f"H{i}": p for i, p in enumerate(args.candidate, 1)}))
     except ProviderFailure as exc:
         print(json.dumps({"status": exc.status}) if args.json else exc.status)
         return 1
-    report = exp.report(runs)
+    report = exp.report(runs, selection)
     if args.json:
         print(json.dumps({**report, "path": str(exp.path)}))
     else:
+        print("Профиль  Статус                 Шаги  Вызовы  Повторы  Ошибки  Полнота  Токены")
         for run in runs:
-            print(run.name, run.result.status, run.metrics, "Δ", diff_runs(runs[0], run))
-        print(exp.path)
+            m = run.metrics
+            print(
+                f"{run.name:<8} {run.result.status:<22} {m['steps']!s:>4} {m['calls']!s:>7}"
+                f" {m['retries']!s:>8} {m['errors']!s:>7} {m['coverage']!s:>7}%"
+                f" {m['tokens'] if m['tokens'] is not None else '—'!s:>7}"
+            )
+        print("Выбран", selection)
+        print("Отчёт", exp.path / "report.json")
+        if selection == "Hprime":
+            print("Проверенный профиль", exp.path / selection / "bundle")
+    if args.demo:
+        return int(selection != "Hprime")
+    if args.editor:
+        return int(next(r.result.status for r in runs if r.name == selection) != "ok")
     return int(any(r.result.status != "ok" for r in runs))

@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo analyst research eval
+.PHONY: check test lint typecheck demo analyst research eval harness2-demo
 check: test lint typecheck
 
 test:
@@ -26,3 +26,6 @@ research:
 
 eval:
 	@PYTHONPATH=. $(PYTHON) tests/test_eval.py
+
+harness2-demo:
+	@$(PYTHON) -m agent probe --demo
