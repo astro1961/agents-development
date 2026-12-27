@@ -17,6 +17,7 @@ _FILES = {
     (CLOUDFLARE, "CLOUDFLARE_API_TOKEN"): "cloudflare-workers",
     (CLOUDFLARE, "CLOUDFLARE_ACCOUNT_ID"): "cloudflare-workers",
 }
+_RESERVED = {name: url for url, name in _FILES}
 
 
 def file_value(path: Path, name: str) -> str:
@@ -37,6 +38,9 @@ def file_value(path: Path, name: str) -> str:
 
 
 def credential(base_url: str, name: str) -> str:
+    owner = _RESERVED.get(name)
+    if owner is not None and base_url != owner:
+        return ""
     if value := os.environ.get(name, "").strip():
         return value
     directory = os.environ.get("AGENT_ENV_DIR")

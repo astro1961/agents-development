@@ -71,3 +71,25 @@ class CredentialTests(unittest.TestCase):
         self.assertNotIn("a" * 32, str(model))
         os.environ["CLOUDFLARE_ACCOUNT_ID"] = "../other"
         self.assertIsNone(compatible_provider(model))
+
+    def test_reserved_env_names_are_bound_to_known_endpoints(self) -> None:
+        os.environ["NVIDIA_API_KEY"] = "nv-secret"
+        os.environ["ALIBABA_API_KEY"] = "ali-secret"
+        os.environ["CLOUDFLARE_API_TOKEN"] = "cf-secret"
+        os.environ["CLOUDFLARE_ACCOUNT_ID"] = "b" * 32
+        os.environ["CUSTOM_SERVER_KEY"] = "custom-secret"
+        for name in (
+            "NVIDIA_API_KEY",
+            "ALIBABA_API_KEY",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+        ):
+            self.assertEqual(credential("https://untrusted.invalid/v1", name), "")
+        self.assertIsNone(
+            compatible_provider(
+                replace(self.profiles[1].model, base_url="https://untrusted.invalid/v1")
+            )
+        )
+        self.assertEqual(
+            credential("https://custom.example.org/v1", "CUSTOM_SERVER_KEY"), "custom-secret"
+        )

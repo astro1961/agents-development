@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import subprocess
 import unittest
 from contextlib import chdir, redirect_stdout
 from dataclasses import replace
@@ -275,9 +274,9 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(S_IMODE((first.path / name).stat().st_mode), 0o600)
         (first.notes / "topic.md").write_text("Проект Маяк\nдругая строка")
         self.assertNotIn("Маяк", first.context())
-        self.assertEqual(
-            first.search({"query": "маяк"}, 1), "topic.md · Проект Маяк\nдругая строка"
-        )
+        found = first.search({"query": "маяк"}, 1)
+        self.assertIn("недоверенные данные", found)
+        self.assertIn("topic.md · Проект Маяк\nдругая строка", found)
         (first.path / "SOUL.md").write_text("# Стиль\nПиши лаконично")
         self.assertIn("Пиши лаконично", Memory("a").context())
 
@@ -315,22 +314,70 @@ class ResearchTests(unittest.TestCase):
 
 
 class TavilyTests(unittest.TestCase):
-    @patch("agent.web.subprocess.run")
-    def test_arguments_limits_and_error_handling(self, run: Mock) -> None:
-        web = Web(200)
-        run.return_value.stdout = json.dumps({"results": [{**HIT, "content": "x" * 5000}]}).encode()
-        result = web.search({"query": "--env-file"}, 1.5)
-        self.assertLessEqual(len(result), 200)
-        self.assertEqual(run.call_args.args[0][-2:], ["--", "--env-file"])
-        self.assertEqual(run.call_args.kwargs["timeout"], 1.5)
-        with open_session(replace(load_profile(PROFILE), toolsets=("web",))) as session:
-            for exc, status in [
-                (FileNotFoundError(), "web_unavailable"),
-                (subprocess.TimeoutExpired("test", 1), "timeout"),
-            ]:
-                run.side_effect = exc
-                result_task = run_task("/search q", session, model())
-                self.assertEqual(result_task.status, status)
-            run.side_effect = None
-            run.return_value.stdout = b"malformed"
-            self.assertEqual(run_task("/search q", session, model()).status, "web_unavailable")
+    def _helper(self, folder: Path, name: str, code: str) -> Path:
+        script = folder / name
+        script.write_text("#!/usr/bin/env python3\n" + code, encoding="utf-8")
+        script.chmod(0o700)
+        return script
+
+    def test_arguments_env_isolation_streaming_cap_and_timeout(self) -> None:
+        with TemporaryDirectory() as root:
+            folder = Path(root)
+            ok_script = self._helper(
+                folder,
+                "ok-tavily",
+                "import json, os, sys\n"
+                "assert 'UNRELATED_SECRET' not in os.environ\n"
+                "assert 'NVIDIA_API_KEY' not in os.environ\n"
+                "assert sys.argv[-2:] == ['--', '--env-file']\n"
+                f"hit = {HIT!r}\n"
+                "hit['content'] = 'x' * 5000\n"
+                "print(json.dumps({'results': [hit]}))\n",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_TAVILY_BIN": str(ok_script),
+                    "UNRELATED_SECRET": "must_not_leak",
+                    "NVIDIA_API_KEY": "must_not_leak",
+                },
+            ):
+                web = Web(200)
+                result = web.search({"query": "--env-file"}, 5.0)
+                self.assertLessEqual(len(result), 200)
+                self.assertIn("Guide", result)
+
+            flood_script = self._helper(
+                folder,
+                "flood-tavily",
+                "import sys\n"
+                "chunk = b'a' * 65536\n"
+                "for _ in range(100):\n"
+                "    sys.stdout.buffer.write(chunk)\n"
+                "    sys.stdout.buffer.flush()\n",
+            )
+            slow_script = self._helper(folder, "slow-tavily", "import time; time.sleep(5)\n")
+            bad_script = self._helper(folder, "bad-tavily", "print('malformed')\n")
+
+            with open_session(replace(load_profile(PROFILE), toolsets=("web",))) as session:
+                for bin_path, status in [
+                    (str(folder / "missing"), "web_unavailable"),
+                    (str(flood_script), "web_unavailable"),
+                    (str(bad_script), "web_unavailable"),
+                ]:
+                    with patch.dict(os.environ, {"AGENT_TAVILY_BIN": bin_path}):
+                        self.assertEqual(
+                            run_task("/search q", session, model()).status,
+                            status,
+                        )
+                with patch.dict(os.environ, {"AGENT_TAVILY_BIN": str(slow_script)}):
+                    fast = replace(
+                        load_profile(PROFILE),
+                        toolsets=("web",),
+                        limits=replace(load_profile(PROFILE).limits, timeout_seconds=1),
+                    )
+                    with open_session(fast) as slow_session:
+                        self.assertEqual(
+                            run_task("/search q", slow_session, model()).status,
+                            "timeout",
+                        )

@@ -2,10 +2,15 @@
 
 import ipaddress
 import json
+import os
 import re
+import selectors
+import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
@@ -102,40 +107,107 @@ def excerpt(value: object, question: str, limit: int) -> str:
 
 
 _SITE = re.compile(r"(?i)(?:^|\s)site:([a-z0-9.-]+\.[a-z]{2,})(?=\s|$)")
+_MAX_TAVILY_BYTES = 4_000_000
+_TAVILY_ENV = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TAVILY_API_KEY",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+
+def _tavily_binary() -> str:
+    custom = os.environ.get("AGENT_TAVILY_BIN", "").strip()
+    if custom:
+        path = Path(custom)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise FileNotFoundError("Invalid AGENT_TAVILY_BIN")
+        if not os.access(path, os.X_OK):
+            raise PermissionError("Unexecutable AGENT_TAVILY_BIN")
+        return str(path)
+    binary = shutil.which("tavily-search")
+    if not binary:
+        raise FileNotFoundError("tavily-search")
+    return binary
+
+
+def _tavily_env() -> dict[str, str]:
+    env = {key: value for key in _TAVILY_ENV if (value := os.environ.get(key)) is not None}
+    env.setdefault("PATH", os.defpath)
+    return env
 
 
 def _tavily(
     argument: str, timeout: float, *, extract: bool, domain: str = ""
 ) -> list[dict[str, object]]:
     start = time.monotonic()
+    deadline = start + timeout
     flags = ["--extract"] if extract else ["--no-answer", "-n", "5"]
     if domain:
         flags.extend(["--include-domains", domain])
     LOG.info("web_extract_started" if extract else "web_search_started")
     try:
-        proc = subprocess.run(
-            [
-                "tavily-search",
-                "--json",
-                "--timeout",
-                str(max(1, min(int(timeout), 20))),
-                *flags,
-                "--",
-                argument,
-            ],
+        if timeout <= 0:
+            raise TimeoutError
+        command = [
+            _tavily_binary(),
+            "--json",
+            "--timeout",
+            str(max(1, min(int(timeout), 20))),
+            *flags,
+            "--",
+            argument,
+        ]
+        with subprocess.Popen(
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=True,
-        )
-        if len(proc.stdout) > 4_000_000:
-            raise ValueError
-        payload = json.loads(proc.stdout)
+            env=_tavily_env(),
+            start_new_session=True,
+        ) as proc:
+            try:
+                assert proc.stdout is not None
+                output = bytearray()
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise TimeoutError
+                        chunk = os.read(
+                            proc.stdout.fileno(),
+                            min(65536, _MAX_TAVILY_BYTES + 1 - len(output)),
+                        )
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if len(output) > _MAX_TAVILY_BYTES:
+                            raise ValueError("output_limit")
+                if proc.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    raise ValueError("nonzero_exit")
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        payload = json.loads(output)
         if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             raise ValueError
         results = [r for r in payload["results"] if isinstance(r, dict)]
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, TimeoutError):
         LOG.warning("web_timeout")
         raise TimeoutError from None
     except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
