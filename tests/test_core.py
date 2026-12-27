@@ -120,9 +120,46 @@ class EngineTests(unittest.TestCase):
         tool = Tool(ToolSpec("write", "Create item", ("id",), mutating=True), writer)
         session = Session(Profile("test", frozenset({"write"}), Limits()), Registry(tool))
         call = ToolCall("write", {"id": "op-1"})
+        padded = ToolCall("write", {"id": " op-1 "})
         res = run_task("x", session, Script(call, call, Answer("ok")))
         self.assertEqual((res.status, res.tool_calls), ("no_progress", 1))
         writer.assert_called_once()
+        writer.reset_mock()
+        res_pad = run_task("x", session, Script(call, padded, Answer("ok")))
+        self.assertEqual((res_pad.status, res_pad.tool_calls), ("no_progress", 1))
+        writer.assert_called_once()
+
+    def test_soft_decline_in_batch_and_non_mapping_arguments(self) -> None:
+        from agent.hooks import AskUser, Deny, Hook, TaskContext, Verdict
+        from agent.providers import ToolBatch
+
+        class AlwaysAsk(Hook):
+            def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
+                return AskUser()
+
+        session = Session(
+            Profile("test", frozenset({"lookup"}), Limits(max_steps=4, max_tool_calls=4)),
+            self.registry,
+            hooks=(AlwaysAsk(),),
+        )
+        batch = ToolBatch((CALL, ToolCall("lookup", {"query": "other"})))
+        prompts = 0
+
+        def decline(_: ToolCall) -> Deny:
+            nonlocal prompts
+            prompts += 1
+            return Deny("Отклонено.", terminal=False)
+
+        res = run_task("x", session, Script(batch, Answer("без инструмента")), approve=decline)
+        self.assertEqual((res.status, res.answer, prompts), ("ok", "без инструмента", 1))
+        self.execute.assert_not_called()
+
+        # Non-Mapping call.arguments must yield invalid_arguments, not hook_error or execution.
+        for bad_args in (None, [("query", "example")]):
+            bad_call = ToolCall("lookup", bad_args)  # type: ignore[arg-type]
+            bad_res = run_task("x", self.session, Script(bad_call))
+            self.assertEqual(bad_res.status, "invalid_arguments")
+        self.execute.assert_not_called()
 
     def test_repeated_result_stops_loop_but_changed_result_can_continue(self) -> None:
         result = run_task("x", self.session, Script(CALL, CALL))

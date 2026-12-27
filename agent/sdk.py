@@ -222,16 +222,18 @@ class AgentService:
                 used["requests"] >= quota.requests
                 or remaining < 1
                 or steps < 1
+                or calls < 0
                 or used["running"] >= quota.parallel
             ):
                 raise ServiceError("quota_exceeded")
             per_task = limits.max_total_tokens or max(1, quota.tokens // quota.parallel)
             tokens = min(remaining, per_task)
+            budget = Budget(steps, calls, tokens=tokens)
             db.execute(
                 "INSERT INTO tasks VALUES (?,?,?,?,?,'running',?,?,?,0)",
                 (user.tenant, rid, user.subject, name, day, steps, calls, tokens),
             )
-        return Budget(steps, calls, tokens=tokens)
+        return budget
 
     def run(
         self, credential: str, profile: str, question: str, *, request_id: str | None = None
@@ -257,6 +259,7 @@ class AgentService:
         steps, calls = budget.steps, budget.calls
         settings = self.profiles[profile]
         LOG.info("service_task_started")
+        dispatched = False
         try:
             tenant = private_dir(private_dir(self.root / "tenants") / user.tenant)
             home = private_dir(tenant / profile)
@@ -264,7 +267,13 @@ class AgentService:
                 isolated_home(home),
                 open_session(settings, capabilities=self.capabilities) as session,
             ):
-                result = run_task(question, session, self.executor(settings), budget=budget)
+                provider = self.executor(settings)
+                dispatched = True
+                result = run_task(question, session, provider, budget=budget)
+        except KeyboardInterrupt:
+            if dispatched:
+                raise
+            result = Result("cancelled", None, 0, 0, 0)
         except ProviderFailure:
             result = Result("provider_error", None, 0, 0, 0)
         except Exception:
@@ -272,8 +281,10 @@ class AgentService:
             result = Result("service_error", None, 0, 0, 0)
         with self._db() as db:
             db.execute(
-                """UPDATE tasks SET status=?,steps=?,calls=?,tokens=?,duration_ms=?
-                          WHERE tenant=? AND request_id=?""",
+                """UPDATE tasks
+                   SET status=CASE WHEN status='running' THEN ? ELSE status END,
+                       steps=?,calls=?,tokens=?,duration_ms=?
+                   WHERE tenant=? AND request_id=?""",
                 (
                     result.status,
                     steps - budget.steps,

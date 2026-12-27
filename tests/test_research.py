@@ -96,12 +96,19 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("Проверенные вычисления", last["messages"][-1]["content"])
 
     def test_identical_web_call_reuses_evidence_without_network(self) -> None:
-        llm = model(SEARCH, SEARCH, Answer("Ответ [1]."))
+        padded = ToolCall("web_search", {"query": " sample "}, "step2")
+        llm = model(SEARCH, padded, Answer("Ответ [1]."))
         result = run_task("Вопрос", self.session, llm)
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.tool_calls, 1)
         self.tavily.assert_called_once()
         self.assertTrue(llm.complete.call_args.args[0].final_only)
+
+        # No-web citation_retry must set request.final_only=True.
+        no_web = model(Answer("Выдумка [1]."), Answer("Без ссылок."))
+        res2 = run_task("вопрос без поиска", self.session, no_web)
+        self.assertEqual(res2.status, "ok")
+        self.assertTrue(no_web.complete.call_args_list[1].args[0].final_only)
 
     def test_explicit_site_is_enforced_on_refinement(self) -> None:
         self.tavily.return_value = [HIT, {**HIT, "url": "https://docs.example.org.fake.org/test"}]

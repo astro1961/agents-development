@@ -140,6 +140,8 @@ class Session:
         if len(parts) < 2 or not parts[1].strip():
             return False
         head = parts[0].casefold()
+        if head == "/delegate" and len(parts[1].split(None, 1)) < 2:
+            return False
         return any(
             head == cmd.casefold()
             for cap in self.capabilities.values()

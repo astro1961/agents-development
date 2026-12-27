@@ -26,23 +26,36 @@ class Budget:
         with self._lock:
             self._stopped = self._stopped or status
 
+    def has_step(self) -> bool:
+        with self._lock:
+            return self.steps > 0
+
     def model(
-        self, request: Request, limit: int = 0, *, step_reserved: bool = False
+        self,
+        request: Request,
+        limit: int = 0,
+        *,
+        step_reserved: bool = False,
+        task_charged: int | None = None,
     ) -> tuple[Request, int]:
         with self._lock:
             if self._stopped:
                 raise ProviderFailure(self._stopped)
             if not step_reserved and not self.steps:
                 raise ProviderFailure("budget_limit")
-            if limit:
-                self.token_cap = min(self.token_cap or limit, limit)
-            reserved = 0
+            remaining_caps: list[int] = []
             if self.token_cap:
+                remaining_caps.append(self.token_cap - self.charged)
+            if limit:
+                spent = self.charged if task_charged is None else task_charged
+                remaining_caps.append(limit - spent)
+            reserved = 0
+            if remaining_caps:
                 # shortcut: conservative byte estimate, use the model tokenizer when available.
                 body = payload(request)
                 estimate = len(json.dumps(body, ensure_ascii=False).encode())
-                remaining = self.token_cap - self.charged
-                if request.history and estimate >= remaining:
+                remaining = min(remaining_caps)
+                if request.history and not request.require_history and estimate >= remaining:
                     # Two JSON brackets cost as much as the separator after a pair.
                     messages = body["messages"]
                     costs = [
@@ -63,13 +76,16 @@ class Budget:
                 self.steps -= 1
             return request, reserved
 
-    def settle(self, reserved: int, usage: dict[str, int]) -> None:
+    def settle(self, reserved: int, usage: dict[str, int]) -> int:
         total = usage.get("total_tokens")
         if total is None and {"prompt_tokens", "completion_tokens"} <= usage.keys():
             total = usage["prompt_tokens"] + usage["completion_tokens"]
         if type(total) is int and total > 0:
+            delta = total - reserved
             with self._lock:
-                self.charged += total - reserved
+                self.charged += delta
+            return delta
+        return 0
 
     def reserve_batch(self, count: int, *, need_step: bool = True) -> None:
         with self._lock:

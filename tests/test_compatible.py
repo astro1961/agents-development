@@ -244,3 +244,105 @@ api_key_env="TEST_PROVIDER_API_KEY"
         with self.assertRaises(ProviderFailure) as amb_err:
             decode(ambiguous)
         self.assertEqual(amb_err.exception.usage["total_tokens"], 50)
+
+    def test_stream_null_error_sparse_indices_usage_on_error_and_wall_clock_timeout(self) -> None:
+        import time
+
+        from agent.nvidia import read_stream
+        from agent.providers import ToolBatch
+
+        # 1. "error": null is tolerated, sparse 1-based tool indices work cleanly.
+        chunks = [
+            {
+                "error": None,
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "id": "a",
+                                    "function": {
+                                        "name": "calculate",
+                                        "arguments": '{"expression":',
+                                    },
+                                },
+                                {
+                                    "index": 3,
+                                    "id": "b",
+                                    "function": {
+                                        "name": "calculate",
+                                        "arguments": '{"expression":"2+2"}',
+                                    },
+                                },
+                            ]
+                        }
+                    }
+                ],
+            },
+            {
+                "error": None,
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [{"index": 1, "function": {"arguments": '"1+1"}'}}]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        ]
+        body = "".join(f"data: {json.dumps(c)}\n" for c in chunks) + "data: [DONE]\n"
+        resp_mock = Mock()
+        resp_mock.readline = io.BytesIO(body.encode()).readline
+        parsed = read_stream(resp_mock, lambda _: None, float("inf"))
+        self.assertIsInstance(parsed.decision, ToolBatch)
+        assert isinstance(parsed.decision, ToolBatch)
+        self.assertEqual([c.call_id for c in parsed.decision.calls], ["a", "b"])
+        self.assertEqual(parsed.usage["total_tokens"], 15)
+
+        # 2. Stream failure after usage/reasoning preserves both on ProviderFailure.
+        partial = (
+            'data: {"choices":[{"delta":{"reasoning_content":"think"}}],'
+            '"usage":{"prompt_tokens":20,"completion_tokens":7,"total_tokens":27}}\n'
+            'data: {"error":{"message":"boom"}}\n'
+        )
+        err_mock = Mock()
+        err_mock.readline = io.BytesIO(partial.encode()).readline
+        with self.assertRaises(ProviderFailure) as stream_err:
+            read_stream(err_mock, lambda _: None, float("inf"))
+        self.assertEqual(stream_err.exception.status, "provider_error")
+        self.assertEqual(stream_err.exception.usage["total_tokens"], 27)
+        self.assertEqual(stream_err.exception.reasoning_chars, 5)
+
+        # 3. Wall-clock timeout is enforced against a slow trickling HTTP server.
+        class TrickleServer(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for _ in range(20):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                except OSError:
+                    pass
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), TrickleServer))
+        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        req = Request("sys", (), "q", (), ())
+        for emit in (None, lambda _: None):
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                OpenAICompatibleProvider(url, emit=emit).complete(req, timeout=0.25)
+            self.assertLess(time.monotonic() - t0, 1.0)

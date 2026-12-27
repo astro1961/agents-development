@@ -66,20 +66,24 @@ def open_session(
             tools.extend(group)
             if name in selected:
                 allowed.update(tool.spec.name for tool in group)
-        if guidance := profile.folder("tool_guidance"):
-            for index, tool in enumerate(tools):
-                spec = tool.spec
-                if spec.name not in allowed or not re.fullmatch(r"[a-zA-Z0-9_-]+", spec.name):
-                    continue
-                if note := read_md(guidance / (spec.name + ".md"), 2000).strip():
-                    described = replace(spec, description=spec.description + "\n" + note)
-                    tools[index] = replace(tool, spec=described)
-        bound = replace(profile, tools=frozenset(allowed))
+        try:
+            if guidance := profile.folder("tool_guidance"):
+                for index, tool in enumerate(tools):
+                    spec = tool.spec
+                    if spec.name not in allowed or not re.fullmatch(r"[a-zA-Z0-9_-]+", spec.name):
+                        continue
+                    if note := read_md(guidance / (spec.name + ".md"), 2000).strip():
+                        described = replace(spec, description=spec.description + "\n" + note)
+                        tools[index] = replace(tool, spec=described)
+            bound = replace(profile, tools=frozenset(allowed))
+            ext = external_hooks(bound)
+        except (OSError, UnicodeError) as exc:
+            raise MemoryErrorLocal("Ошибка загрузки профиля") from exc
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
         yield Session(
             bound,
             Registry(*tools),
             archive=archive,
             capabilities=active,
-            hooks=(*external_hooks(bound), *hooks),
+            hooks=(*ext, *hooks),
         )

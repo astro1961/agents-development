@@ -107,6 +107,12 @@ class ToolCall:
     call_id: str | None = field(default=None, compare=False)
 
 
+def canonical_call(call: ToolCall) -> tuple[str, tuple[tuple[str, Value], ...]]:
+    """Normalize string whitespace and argument ordering for duplicate-call guards."""
+    items = sorted((k, v.strip() if isinstance(v, str) else v) for k, v in call.arguments.items())
+    return (call.name, tuple(items))
+
+
 @dataclass(frozen=True)
 class Tool:
     spec: ToolSpec

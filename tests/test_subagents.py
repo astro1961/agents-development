@@ -80,3 +80,31 @@ class DelegateTests(unittest.TestCase):
             path.write_text('instructions="q"\n' + config)
             with self.assertRaises(ValueError), open_session(self.profile):
                 pass
+        # Child cannot set max_total_tokens=0 (unlimited) when parent enforces a positive cap.
+        capped_parent = replace(
+            self.profile, limits=replace(self.profile.limits, max_total_tokens=5000)
+        )
+        path = self.bundle / "subagents/analyst.toml"
+        path.write_text('instructions="q"\ntools=["calculate"]\n[limits]\nmax_total_tokens=0\n')
+        with self.assertRaises(ValueError), open_session(capped_parent):
+            pass
+        # Conversely, child CAN tighten max_total_tokens when parent is unlimited (0).
+        path.write_text('instructions="q"\ntools=["calculate"]\n[limits]\nmax_total_tokens=1000\n')
+        with open_session(self.profile) as session:
+            self.assertIsNotNone(session)
+        # /delegate at step 0 must enforce parent max_total_tokens before child calls model.
+        path.write_text('instructions="q"\ntools=["calculate"]\n[limits]\nmax_total_tokens=1\n')
+        tight_parent = replace(
+            self.profile, limits=replace(self.profile.limits, max_total_tokens=1)
+        )
+        provider = Mock()
+        with open_session(tight_parent) as session:
+            res = run_task("/delegate analyst 2+2", session, provider)
+            self.assertEqual(res.status, "budget_limit")
+            provider.complete.assert_not_called()
+        # Malformed /delegate without task must fail with invalid_arguments, never invoke LLM.
+        path.write_text('instructions="q"\ntools=["calculate"]\n')
+        with open_session(self.profile) as session:
+            res = run_task("/delegate analyst", session, provider)
+            self.assertEqual(res.status, "invalid_arguments")
+            provider.complete.assert_not_called()

@@ -24,13 +24,26 @@ from .tools import (
     text_arg,
 )
 
+_ZERO_UNLIMITED = frozenset({"max_total_tokens", "history_chars"})
+
+
+def _child_limit_allowed(name: str, child_val: object, parent_val: int) -> bool:
+    if type(child_val) is not int:
+        return False
+    if name in _ZERO_UNLIMITED:
+        if parent_val > 0:
+            return 0 < child_val <= parent_val
+        return child_val >= 0
+    return child_val <= parent_val
+
 
 class DelegateCommand(Hook):
     def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
-        cmd, _, arg = ctx.question.partition(" ")
-        if cmd != "/delegate":
+        parts = ctx.question.strip().split(None, 2)
+        if not parts or parts[0].casefold() != "/delegate":
             return None
-        name, _, question = arg.strip().partition(" ")
+        name = parts[1] if len(parts) > 1 else ""
+        question = parts[2].strip() if len(parts) > 2 else ""
         return ToolCall("delegate", {"agent": name, "task": question})
 
 
@@ -79,7 +92,8 @@ class Subagents(Capability):
                 or not isinstance(limits, dict)
                 or limits.keys() - {field.name for field in fields(Limits)}
                 or any(
-                    type(v) is not int or v > getattr(profile.limits, k) for k, v in limits.items()
+                    not _child_limit_allowed(k, v, getattr(profile.limits, k))
+                    for k, v in limits.items()
                 )
             ):
                 raise ValueError("Invalid child profile")

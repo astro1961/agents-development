@@ -1,6 +1,7 @@
 """Bounded synchronous task loop. One step is one provider invocation."""
 
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -18,7 +19,7 @@ from .providers import (
     ProviderFailure,
     ToolBatch,
 )
-from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure
+from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure, canonical_call
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,9 @@ def run_task(
 ) -> Result:
     limits = session.profile.limits
     started = time.monotonic()
-    budget = budget or Budget(limits.max_steps, limits.max_tool_calls)
+    budget = budget or Budget(
+        limits.max_steps, limits.max_tool_calls, tokens=limits.max_total_tokens
+    )
     deadline = min(started + limits.timeout_seconds, budget.deadline)
     parent = active.get(None)
     if parent:
@@ -65,6 +68,7 @@ def run_task(
     phase = "hook"
     step_reserved = False
     reserved_calls = 0
+    task_charged = 0
 
     def remaining() -> float:
         seconds = ctx.remaining_s
@@ -105,7 +109,7 @@ def run_task(
         finally:
             ctx.deadline += time.monotonic() - start
 
-    def invoke(call: ToolCall, group: int | None) -> bool:
+    def invoke(call: ToolCall, group: int | None, batch_declined: dict[str, str]) -> bool:
         nonlocal phase, reserved_calls
         ctx.start_attempt(call)
         phase = "tool"
@@ -115,9 +119,19 @@ def run_task(
             raise ToolFailure("unknown_tool") from None
         except PermissionError:
             raise ToolFailure("forbidden_tool") from None
+        if not isinstance(call.arguments, Mapping):
+            raise InvalidArguments
 
         phase = "hook"
         call = replace(call, arguments=MappingProxyType(dict(call.arguments)))
+        if call.name in batch_declined:
+            ctx.end_attempt("declined")
+            ctx.observations += (
+                Observation(
+                    call, batch_declined[call.name][: limits.max_result_chars], group, error=True
+                ),
+            )
+            return False
         if call.name in ctx.declined:
             raise ToolFailure("forbidden_tool")
         verdict = session.hooks.before_tool(ctx, call, confirm)
@@ -126,6 +140,7 @@ def run_task(
                 raise ToolFailure("forbidden_tool")
             ctx.end_attempt("declined")
             ctx.declined.add(call.name)
+            batch_declined[call.name] = verdict.reason
             ctx.observations += (
                 Observation(call, verdict.reason[: limits.max_result_chars], group, error=True),
             )
@@ -142,8 +157,9 @@ def run_task(
             remaining()
         else:
             phase = "tool"
+            call_key = canonical_call(call)
             if tool.spec.mutating and any(
-                not obs.error and obs.call == call for obs in ctx.observations
+                not obs.error and canonical_call(obs.call) == call_key for obs in ctx.observations
             ):
                 raise ToolFailure("no_progress")
             LOG.debug("tool_call", extra={"tool_calls": ctx.tool_calls + 1})
@@ -171,7 +187,13 @@ def run_task(
         observation = session.hooks.after_tool(ctx, Observation(call, text, group))
         if len(observation.result) > limits.max_result_chars:
             raise ToolFailure("result_too_large")
-        if observation in ctx.observations:
+        obs_key = canonical_call(observation.call)
+        if any(
+            not obs.error
+            and obs.result == observation.result
+            and canonical_call(obs.call) == obs_key
+            for obs in ctx.observations
+        ):
             raise ToolFailure("no_progress")
         ctx.end_attempt("cached" if ctx.cached else "ok")
         ctx.observations += (observation,)
@@ -192,8 +214,12 @@ def run_task(
                 phase = "provider"
                 timeout = remaining()
                 request, reserved = budget.model(
-                    request, limits.max_total_tokens, step_reserved=step_reserved
+                    request,
+                    limits.max_total_tokens,
+                    step_reserved=step_reserved,
+                    task_charged=task_charged,
                 )
+                task_charged += reserved
                 step_reserved = False
                 ctx.step += 1
                 ctx.start_attempt()
@@ -202,7 +228,7 @@ def run_task(
                     response = provider.complete(request, timeout=timeout)
                 except ProviderFailure as exc:
                     if exc.usage:
-                        budget.settle(reserved, exc.usage)
+                        task_charged += budget.settle(reserved, exc.usage)
                         ctx.responses.append(
                             ModelResponse(None, exc.usage, "error", exc.reasoning_chars)
                         )
@@ -215,7 +241,7 @@ def run_task(
                         response,
                         finish_reason="stop" if isinstance(response, Answer) else "tool_calls",
                     )
-                budget.settle(reserved, response.usage)
+                task_charged += budget.settle(reserved, response.usage)
                 ctx.responses.append(response)
                 if response.finish_reason == "length":
                     return finish("output_limit")
@@ -227,7 +253,10 @@ def run_task(
                     return finish("invalid_response")
                 phase = "hook"
                 decision = session.hooks.after_model(
-                    ctx, raw, last=ctx.total_steps == limits.max_steps
+                    ctx,
+                    raw,
+                    last=ctx.total_steps == limits.max_steps
+                    or (not step_reserved and not budget.has_step()),
                 )
                 remaining()
                 ctx.end_attempt("retry" if decision is None else "ok")
@@ -254,15 +283,17 @@ def run_task(
             reserved_calls = len(batch)
             step_reserved = True
             group = ctx.step if len(batch) > 1 else None
+            batch_declined: dict[str, str] = {}
             try:
                 for call in batch:
                     try:
-                        if invoke(call, group):
+                        if invoke(call, group, batch_declined):
                             ctx.final_only = True
                             break
                     except InvalidArguments as exc:
                         if (
                             phase != "tool"
+                            or ctx.step == 0
                             or isinstance(exc, RejectedArguments)
                             or repairs >= limits.argument_retries
                             or ctx.total_steps + 1 >= limits.max_steps

@@ -2,8 +2,9 @@
 
 import json
 import re
+import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from typing import Any
@@ -136,20 +137,92 @@ def _normalize_batch(
     return tuple(cleaned)
 
 
-def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) -> ModelResponse:
-    counts: dict[str, int] = {}
-    try:
-        data = json.loads(raw)
-        usage = data.get("usage") or {}
-        counts = {
-            k: usage[k]
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
-            if type(usage.get(k)) is int and usage[k] >= 0
-        }
-        details = usage.get("completion_tokens_details") or {}
+def _parse_usage(raw_usage: object) -> dict[str, int]:
+    if not isinstance(raw_usage, dict):
+        return {}
+    counts = {
+        k: raw_usage[k]
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if type(raw_usage.get(k)) is int and raw_usage[k] >= 0
+    }
+    details = raw_usage.get("completion_tokens_details")
+    if isinstance(details, dict):
         tokens = details.get("reasoning_tokens")
         if type(tokens) is int and tokens >= 0:
             counts["reasoning_tokens"] = tokens
+    return counts
+
+
+def _set_timeout(sock: object, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    if isinstance(sock, socket.socket):
+        sock.settimeout(remaining)
+
+
+def _read_body(response: HTTPResponse, sock: object, deadline: float) -> bytes:
+    if not isinstance(response, HTTPResponse):
+        raw = response.read(1048577)
+        if len(raw) > 1048576:
+            raise ProviderFailure("invalid_response")
+        return raw
+    buf = bytearray()
+    while len(buf) <= 1048576:
+        _set_timeout(sock, deadline)
+        chunk = response.read1(min(65536, 1048577 - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    if len(buf) > 1048576:
+        raise ProviderFailure("invalid_response")
+    return bytes(buf)
+
+
+def _iter_sse_lines(
+    response: HTTPResponse, sock: object, deadline: float, limit: int
+) -> Iterator[bytes]:
+    remaining = limit
+    if isinstance(response, HTTPResponse):
+        buf = bytearray()
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                yield line
+                continue
+            _set_timeout(sock, deadline)
+            chunk = response.read1(min(65536, remaining + 1))
+            if not chunk:
+                if buf:
+                    yield bytes(buf)
+                return
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ProviderFailure("invalid_response")
+            buf.extend(chunk)
+    else:
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            line = response.readline(remaining + 1)
+            remaining -= len(line)
+            if not line:
+                return
+            if remaining < 0:
+                raise ProviderFailure("invalid_response")
+            yield line
+
+
+def _decode_data(
+    data: object, *, reasoning_chars: int = 0, workers_ai: bool = False
+) -> ModelResponse:
+    counts: dict[str, int] = {}
+    try:
+        if not isinstance(data, dict):
+            raise ValueError
+        counts = _parse_usage(data.get("usage"))
         choice = data["choices"][0]
         message = choice.get("message") or {}
         reason = choice["finish_reason"]
@@ -192,37 +265,47 @@ def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) ->
     raise ProviderFailure("invalid_response", usage=counts, reasoning_chars=reasoning_chars)
 
 
+def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) -> ModelResponse:
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ProviderFailure("invalid_response", reasoning_chars=reasoning_chars) from None
+    return _decode_data(data, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
+
+
 def read_stream(
     response: HTTPResponse,
     emit: Callable[[str], None],
     deadline: float,
     *,
     workers_ai: bool = False,
+    sock: object = None,
 ) -> ModelResponse:
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
     reasoning_chars = 0
     finish = None
     counts: dict[str, int] = {}
-    remaining = 1048576
+    done = False
     try:
-        while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            line = response.readline(remaining + 1)
-            remaining -= len(line)
-            if not line or remaining < 0:
-                raise ProviderFailure("invalid_response")
+        for line in _iter_sse_lines(response, sock, deadline, 1048576):
             if not line.startswith(b"data:"):
                 continue
             raw = line[5:].strip()
             if raw == b"[DONE]":
+                done = True
                 break
             event = json.loads(raw)
-            if "error" in event:
-                raise ProviderFailure("provider_error")
+            if not isinstance(event, dict):
+                raise ProviderFailure(
+                    "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+                )
             if event.get("usage"):
-                counts = event["usage"]
+                counts.update(_parse_usage(event["usage"]))
+            if event.get("error") is not None:
+                raise ProviderFailure(
+                    "provider_error", usage=counts, reasoning_chars=reasoning_chars
+                )
             if not event.get("choices"):
                 continue
             choice = event["choices"][0]
@@ -234,17 +317,23 @@ def read_stream(
                 text = str(text)
             if text is not None and text != "":
                 if not isinstance(text, str):
-                    raise ProviderFailure("invalid_response")
+                    raise ProviderFailure(
+                        "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+                    )
                 content.append(text)
                 emit(text)
-            for call in delta.get("tool_calls") or ():
-                index = call.get("index", 0)
+            delta_calls = delta.get("tool_calls") or ()
+            for pos, call in enumerate(delta_calls):
+                default_idx = pos if len(delta_calls) > 1 else 0
+                index = call.get("index", default_idx)
                 if (
                     type(index) is not int
                     or index < 0
                     or call.get("type", "function") != "function"
                 ):
-                    raise ProviderFailure("invalid_response")
+                    raise ProviderFailure(
+                        "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+                    )
                 entry = fragments.setdefault(
                     index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
@@ -252,21 +341,29 @@ def read_stream(
                 function = call.get("function") or {}
                 for key in ("name", "arguments"):
                     entry["function"][key] += function.get(key) or ""
+        if not done:
+            raise ProviderFailure("invalid_response", usage=counts, reasoning_chars=reasoning_chars)
         message: dict[str, Any] = {"content": "".join(content)}
         if fragments:
-            calls = [fragments[i] for i in range(len(fragments))]
+            calls = [fragments[i] for i in sorted(fragments)]
             for fragment in calls:
                 if not fragment["id"]:
                     fragment["id"] = None
             message["tool_calls"] = calls
         result = {"choices": [{"message": message, "finish_reason": finish}], "usage": counts}
-        return decode(
-            json.dumps(result).encode(),
-            reasoning_chars=reasoning_chars,
-            workers_ai=workers_ai,
-        )
+        return _decode_data(result, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
+    except ProviderFailure as exc:
+        if (counts and not exc.usage) or (reasoning_chars and not exc.reasoning_chars):
+            raise ProviderFailure(
+                exc.status,
+                usage=exc.usage or counts,
+                reasoning_chars=exc.reasoning_chars or reasoning_chars,
+            ) from None
+        raise
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
-        raise ProviderFailure("invalid_response") from None
+        raise ProviderFailure(
+            "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+        ) from None
 
 
 class OpenAICompatibleProvider:
@@ -283,6 +380,9 @@ class OpenAICompatibleProvider:
 
     def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         start = time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError
+        deadline = start + timeout
         transport = HTTPSConnection if self.url.scheme == "https" else HTTPConnection
         conn = transport(self.url.netloc, timeout=timeout)
         headers = {"Content-Type": "application/json"}
@@ -300,6 +400,7 @@ class OpenAICompatibleProvider:
                 json.dumps(body).encode(),
                 headers,
             )
+            _set_timeout(conn.sock, deadline)
             response = conn.getresponse()
             status = response.status
             if status in (401, 403):
@@ -310,17 +411,17 @@ class OpenAICompatibleProvider:
                 raise TimeoutError
             if status != 200:
                 raise ProviderFailure("provider_error")
+            workers_ai = self.url.hostname == "api.cloudflare.com"
             if self.emit:
                 return read_stream(
                     response,
                     self.emit,
-                    start + timeout,
-                    workers_ai=self.url.hostname == "api.cloudflare.com",
+                    deadline,
+                    workers_ai=workers_ai,
+                    sock=conn.sock,
                 )
-            raw = response.read(1048577)
-            if len(raw) > 1048576:
-                raise ProviderFailure("invalid_response")
-            return decode(raw, workers_ai=self.url.hostname == "api.cloudflare.com")
+            raw = _read_body(response, conn.sock, deadline)
+            return decode(raw, workers_ai=workers_ai)
         finally:
             conn.close()
             LOG.info(

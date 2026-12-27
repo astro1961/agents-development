@@ -176,6 +176,7 @@ class Learning(Capability):
                 3 * limits.max_steps,
                 3 * limits.max_tool_calls,
                 monotonic() + 3 * limits.timeout_seconds,
+                tokens=3 * limits.max_total_tokens,
             )
             exp = Probe(bundle, question, budget, workers=1)
             runs, accepted = improve(exp, draft={"inv": edit})

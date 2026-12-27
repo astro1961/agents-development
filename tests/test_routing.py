@@ -84,3 +84,23 @@ class RoutingTests(unittest.TestCase):
             result = run_task("q", session, client)
             self.assertEqual((result.status, result.steps), ("budget_limit", 0))
             client.complete.assert_not_called()
+
+    def test_shared_budget_not_poisoned_and_require_history_raises_budget_limit(self) -> None:
+        # 1. Tight per-profile max_total_tokens must not permanently clamp shared Budget.token_cap.
+        profile = replace(self.profile, limits=replace(self.profile.limits, max_total_tokens=3000))
+        shared = Budget(10, 4, tokens=50000)
+        client = Mock()
+        client.complete.return_value = ModelResponse(Answer("ok"), {"total_tokens": 2500})
+        outcome = Study([profile], shared, workers=1, executor=lambda _: client).run("2+2", "vote")
+        self.assertEqual(outcome.status, "ok")
+        self.assertEqual(shared.token_cap, 50000)
+        self.assertEqual(shared.charged, 7500)
+
+        # 2. Token exhaustion with require_history=True raises budget_limit, not context_limit.
+        from agent.providers import Request, Turn
+
+        tight = Budget(2, 0, tokens=10)
+        req = Request("sys", (Turn("old", "ans"),), "q", (), (), require_history=True)
+        with self.assertRaises(ProviderFailure) as err:
+            tight.model(req)
+        self.assertEqual(err.exception.status, "budget_limit")

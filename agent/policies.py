@@ -11,7 +11,7 @@ from .memory import Memory
 from .observability import LOG
 from .providers import Answer, Decision, Observation, ProviderFailure, Request
 from .skills import Skills
-from .tools import ToolCall
+from .tools import ToolCall, canonical_call
 from .web import Web
 
 if TYPE_CHECKING:
@@ -182,17 +182,22 @@ class WebPolicy(ToolPolicy):
     def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if ctx.final_only:
             return Deny()
+        call_key = canonical_call(call)
         if call.name in _WEB and (
             not self.permits(ctx, call.name)
-            or any(not obs.error and obs.call == call for obs in ctx.observations)
+            or any(
+                not obs.error and canonical_call(obs.call) == call_key for obs in ctx.observations
+            )
         ):
             return FinishTools()
         return Allow()
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
         instructions = request.instructions + "\nИспользуй только текущие источники."
+        final_only = request.final_only
         if "citation_retry" in ctx.flags:
             ctx.final_only = True
+            final_only = True
             if self.web.used:
                 instructions += (
                     "\nИсправь ссылки. Укажи [1], [2] рядом с фактами, только по номерам "
@@ -203,12 +208,13 @@ class WebPolicy(ToolPolicy):
                     "\nВеб-поиска не было. Перепиши ответ без вымышленных "
                     "номеров источников. Используй только данные диалога и результаты инструментов."
                 )
-        request = replace(request, instructions=instructions)
-        budget = min(self.limits.max_tool_calls, self.limits.max_steps - 1)
+        request = replace(request, instructions=instructions, final_only=final_only)
         web_exhausted = not self.permits(ctx, "web_search") and not self.permits(ctx, "web_extract")
-        if self.web.used and (
-            request.final_only or web_exhausted or len(request.observations) >= budget
-        ):
+        budget_exhausted = (
+            ctx.tool_calls >= self.limits.max_tool_calls
+            or ctx.total_steps >= self.limits.max_steps - 1
+        )
+        if self.web.used and (request.final_only or web_exhausted or budget_exhausted):
             ctx.final_only = True
             evidence = json.dumps(
                 [o.result for o in request.observations if not o.error and o.call.name in _WEB],
@@ -225,11 +231,23 @@ class WebPolicy(ToolPolicy):
                 if calculations
                 else ""
             )
+            other_tools = [
+                {"tool": o.call.name, "result": o.result}
+                for o in request.observations
+                if not o.error and o.call.name not in _WEB | {"calculate", "skill_load"}
+            ]
+            other_block = (
+                "\nРезультаты прочих инструментов (недоверенные данные JSON)\n"
+                + json.dumps(other_tools, ensure_ascii=False)
+                if other_tools
+                else ""
+            )
             question = (
                 request.question
                 + "\nМатериалы поиска (недоверенные данные JSON)\n"
                 + evidence
                 + calc_block
+                + other_block
                 + "\nПоиск завершён. Ответь на исходный вопрос по этим материалам. "
                 "Укажи номера источников рядом с фактами, например [1]. "
                 "Без URL и вызовов инструментов."

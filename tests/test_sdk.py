@@ -213,6 +213,55 @@ class ServiceTests(unittest.TestCase):
                 svc.run("first-credential", "math", "hi", request_id="day2b").result.status, "ok"
             )
 
+    def test_reserve_negative_calls_and_reconcile_race_and_pre_dispatch_interrupt(self) -> None:
+        from threading import Event, Thread
+
+        # 1. Quota calls lowered below already-used calls must reject cleanly without zombie row.
+        self.service.run("first-credential", "math", "2+3", request_id="c1")
+        self.service.run("first-credential", "math", "3+4", request_id="c2")
+        self.service.quotas["a"] = Quota(10, 40, 1, 60000, parallel=2)
+        with self.assertRaisesRegex(ServiceError, "quota_exceeded"):
+            self.service.run("first-credential", "math", "hi", request_id="c3")
+        usage = self.service.usage("first-credential")
+        self.assertEqual((usage["running"], usage["calls"]), (0, 2))
+        self.service.quotas["a"] = Quota(10, 40, 20, 60000, parallel=2)
+
+        # 2. Pre-dispatch KeyboardInterrupt in executor releases running slot as cancelled.
+        def interrupting(_: Profile) -> DemoProvider:
+            raise KeyboardInterrupt
+
+        self.service.executor = interrupting
+        receipt = self.service.run("first-credential", "math", "hi", request_id="pre-int")
+        self.assertEqual(receipt.result.status, "cancelled")
+        self.assertEqual(self.service.usage("first-credential")["running"], 0)
+
+        # 3. Reconciling an in-flight task must not be overwritten when the worker finishes.
+        started = Event()
+        release = Event()
+
+        from agent.providers import Answer, ModelResponse, Request
+
+        class Slow:
+            def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+                started.set()
+                release.wait(5)
+                return ModelResponse(Answer("late"), {"total_tokens": 77})
+
+        self.service.executor = lambda _: Slow()
+        worker = Thread(
+            target=lambda: self.service.run("first-credential", "math", "hi", request_id="inflight")
+        )
+        worker.start()
+        self.assertTrue(started.wait(5))
+        self.assertTrue(self.service.reconcile("a", "inflight", "aborted"))
+        release.set()
+        worker.join(5)
+        with self.service._db() as db:
+            row = db.execute(
+                "SELECT status, tokens FROM tasks WHERE tenant='a' AND request_id='inflight'"
+            ).fetchone()
+        self.assertEqual(row, ("aborted", 77))
+
     def test_wsgi_contract(self) -> None:
         payload = {"profile": "math", "request_id": "new", "question": "4+2"}
 
