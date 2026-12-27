@@ -2,14 +2,17 @@
 
 import errno
 import fnmatch
+import io
 import os
 import re
 import secrets
 import stat
 import time
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from .observability import LOG, safe
 from .storage import has_secret
@@ -24,10 +27,16 @@ from .tools import (
 )
 
 MAX_READ_BYTES = 128 * 1024
+MAX_DOCX_BYTES = 5 * 1024 * 1024
+MAX_DOCX_XML_BYTES = 10 * 1024 * 1024
+MAX_DOCX_ENTRIES = 200
 MAX_WRITE_BYTES = 128 * 1024
 MAX_SEARCH_FILES = 200
 MAX_LIST_DEPTH = 4
 MAX_LIST_ENTRIES = 200
+_DOCX_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_DOCTYPE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_HEADING_STYLE_RE = re.compile(r"(?:heading|заголовок)\s*([1-6])$", re.IGNORECASE)
 
 _BLOCKED_DIRS = frozenset({"__pycache__", "node_modules", "venv"})
 _BLOCKED_FILENAMES = frozenset(
@@ -52,6 +61,8 @@ _BINARY_SKIP_SUFFIXES = frozenset(
     {
         ".xlsx",
         ".xls",
+        ".docx",
+        ".doc",
         ".pdf",
         ".png",
         ".jpg",
@@ -178,6 +189,78 @@ def _format_size(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.1f} KB"
     return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _docx_para_text(para: ET.Element) -> str:
+    parts: list[str] = []
+    for node in para.iter():
+        tag = node.tag
+        if tag == f"{{{_DOCX_NS}}}t" and node.text:
+            parts.append(node.text)
+        elif tag == f"{{{_DOCX_NS}}}tab":
+            parts.append("\t")
+        elif tag in (f"{{{_DOCX_NS}}}br", f"{{{_DOCX_NS}}}cr"):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _parse_docx(raw: bytes) -> str:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw), "r")
+    except zipfile.BadZipFile:
+        raise ValueError("invalid_docx") from None
+    with zf:
+        if len(zf.infolist()) > MAX_DOCX_ENTRIES:
+            raise RejectedArguments
+        try:
+            info = zf.getinfo("word/document.xml")
+        except KeyError:
+            raise ValueError("invalid_docx") from None
+        if info.file_size > MAX_DOCX_XML_BYTES:
+            raise RejectedArguments
+        with zf.open(info, "r") as handle:
+            data = handle.read(MAX_DOCX_XML_BYTES + 1)
+        if len(data) > MAX_DOCX_XML_BYTES or _DOCTYPE_RE.search(data):
+            raise RejectedArguments
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise ValueError("invalid_docx") from None
+    body = root.find(f"{{{_DOCX_NS}}}body")
+    if body is None:
+        return ""
+    out: list[str] = []
+    for child in body:
+        if child.tag == f"{{{_DOCX_NS}}}p":
+            text = _docx_para_text(child)
+            if not text:
+                continue
+            pstyle = child.find(f"{{{_DOCX_NS}}}pPr/{{{_DOCX_NS}}}pStyle")
+            val = pstyle.attrib.get(f"{{{_DOCX_NS}}}val", "") if pstyle is not None else ""
+            if match := _HEADING_STYLE_RE.search(val):
+                out.append(f"{'#' * int(match.group(1))} {text}")
+            else:
+                out.append(text)
+        elif child.tag == f"{{{_DOCX_NS}}}tbl":
+            rows: list[list[str]] = []
+            for tr in child.findall(f"{{{_DOCX_NS}}}tr"):
+                cells = [
+                    " ".join(_docx_para_text(p) for p in tc.findall(f"{{{_DOCX_NS}}}p")).strip()
+                    for tc in tr.findall(f"{{{_DOCX_NS}}}tc")
+                ]
+                if any(cells):
+                    rows.append([c.replace("|", "\\|").replace("\n", " ") for c in cells])
+            if rows:
+                width = max(len(r) for r in rows)
+                norm = [r + [""] * (width - len(r)) for r in rows]
+                out.append("| " + " | ".join(norm[0]) + " |")
+                out.append("| " + " | ".join("---" for _ in range(width)) + " |")
+                for row in norm[1:]:
+                    out.append("| " + " | ".join(row) + " |")
+    joined = "\n\n".join(out)
+    if has_secret(joined):
+        raise RejectedArguments
+    return joined
 
 
 def _extract_headings(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -538,8 +621,13 @@ class Workspace:
         section = text_arg(args, "section", "").strip()
         if end_line is not None and end_line < start_line:
             raise InvalidArguments
+        is_docx = Path(raw_path.strip().casefold()).suffix == ".docx"
         try:
-            rel, text = self.read_text(raw_path, max_bytes=MAX_READ_BYTES)
+            if is_docx:
+                rel, raw_bytes = self.open_read_bytes(raw_path, max_bytes=MAX_DOCX_BYTES)
+                text = _parse_docx(raw_bytes)
+            else:
+                rel, text = self.read_text(raw_path, max_bytes=MAX_READ_BYTES)
         except InvalidArguments:
             raise
         except IsADirectoryError:
@@ -548,10 +636,17 @@ class Workspace:
             return "Файл не найден. Проверьте список через file_list."
         except ValueError as exc:
             if str(exc) == "file_too_large":
+                limit_label = (
+                    f"{MAX_DOCX_BYTES // (1024 * 1024)} МБ"
+                    if is_docx
+                    else f"{MAX_READ_BYTES // 1024} КБ"
+                )
                 return (
-                    f"Файл превышает лимит {MAX_READ_BYTES // 1024} КБ. "
+                    f"Файл превышает лимит {limit_label}. "
                     "Для таблиц используйте table_read или table_aggregate."
                 )
+            if str(exc) == "invalid_docx":
+                return "Не удалось прочитать файл .docx (повреждён или неподдерживаемая структура)."
             return "Файл бинарный или не в UTF-8. Для .xlsx используйте table_read."
         lines = text.splitlines()
         total = len(lines)
@@ -575,8 +670,8 @@ class Workspace:
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line)]
         body = "\n".join(numbered)
         header = f"Файл: {rel} (строки {start_line}–{final_end} из {total})"
-        # If reading a long Markdown file that will be truncated, append a compact TOC.
-        if rel.casefold().endswith(".md") and len(body) > self.max_result_chars - 500:
+        # If reading a long Markdown/DOCX file that will be truncated, append a compact TOC.
+        if rel.casefold().endswith((".md", ".docx")) and len(body) > self.max_result_chars - 500:
             headings = _extract_headings(lines)
             if headings:
                 toc = "Заголовки:\n" + "\n".join(
@@ -726,8 +821,8 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_read",
-                    "Прочитать текстовый или Markdown-файл (можно указать start_line/end_line "
-                    "или section по заголовку Markdown).",
+                    "Прочитать текстовый, Markdown или Word (.docx) файл (можно указать "
+                    "start_line/end_line или section по заголовку).",
                     {
                         "path": Parameter(description="Относительный путь к файлу"),
                         "start_line": Parameter("int", "Начальная строка (с 1)", required=False),

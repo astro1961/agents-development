@@ -467,3 +467,66 @@ class FilesAndTablesTests(unittest.TestCase):
             {"path": "no_nl.csv", "filter_col": "A", "filter_op": "gt"}, 5
         )
         self.assertIn("Укажите filter_value", hint)
+
+    def test_docx_reader_headings_tables_and_security(self) -> None:
+        def make_docx(doc_xml: bytes) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("word/document.xml", doc_xml)
+            return buf.getvalue()
+
+        ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        valid_xml = (
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<w:document xmlns:w="{ns}"><w:body>'
+            f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Обзор</w:t></w:r></w:p>'
+            f"<w:p><w:r><w:t>Основной абзац документа.</w:t></w:r></w:p>"
+            f'<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Таблица</w:t></w:r></w:p>'
+            f"<w:tbl>"
+            f"<w:tr><w:tc><w:p><w:r><w:t>Отдел</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>Сумма</w:t></w:r></w:p></w:tc></w:tr>"
+            f"<w:tr><w:tc><w:p><w:r><w:t>QA</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>1200</w:t></w:r></w:p></w:tc></w:tr>"
+            f"</w:tbl>"
+            f"</w:body></w:document>"
+        ).encode()
+        (self.root / "spec.docx").write_bytes(make_docx(valid_xml))
+
+        full = self.ws.file_read({"path": "spec.docx"}, 5)
+        self.assertIn("# Обзор", full)
+        self.assertIn("Основной абзац документа.", full)
+        self.assertIn("| QA | 1200 |", full)
+
+        # Heading extraction allows section= lookup inside .docx too!
+        sec = self.ws.file_read({"path": "spec.docx", "section": "Таблица"}, 5)
+        self.assertIn("| QA | 1200 |", sec)
+        self.assertNotIn("Основной абзац", sec)
+
+        # XXE, secret inside .docx, and zip-bomb must be rejected.
+        xxe_xml = b'<!DOCTYPE doc [<!ENTITY x "y">]><w:document/>'
+        (self.root / "xxe.docx").write_bytes(make_docx(xxe_xml))
+        with self.assertRaises(RejectedArguments):
+            self.ws.file_read({"path": "xxe.docx"}, 5)
+
+        secret_xml = (
+            f'<?xml version="1.0"?><w:document xmlns:w="{ns}"><w:body>'
+            f"<w:p><w:r><w:t>api_key=nvapi-1234567890abcdef</w:t></w:r></w:p>"
+            f"</w:body></w:document>"
+        ).encode()
+        (self.root / "secret.docx").write_bytes(make_docx(secret_xml))
+        with self.assertRaises(RejectedArguments):
+            self.ws.file_read({"path": "secret.docx"}, 5)
+
+        bomb_xml = (
+            f'<?xml version="1.0"?><w:document xmlns:w="{ns}"><w:body>'
+            + " " * (11 * 1024 * 1024)
+            + "</w:body></w:document>"
+        ).encode()
+        (self.root / "bomb.docx").write_bytes(make_docx(bomb_xml))
+        with self.assertRaises(RejectedArguments):
+            self.ws.file_read({"path": "bomb.docx"}, 5)
+
+        (self.root / "broken.docx").write_bytes(b"not a zip")
+        self.assertIn(
+            "Не удалось прочитать файл .docx", self.ws.file_read({"path": "broken.docx"}, 5)
+        )

@@ -4,7 +4,7 @@
 
 Приложение — компактный терминальный и CLI-агент на Python 3.11+ с единственной runtime-зависимостью (`prompt-toolkit`). Архитектура разделяет **реестр моделей** ([agent/models.toml](agent/models.toml)) и **единую конфигурацию агента** ([agent/agent.toml](agent/agent.toml)):
 
-- `make chat` (`python3 -m agent chat`) запускает универсального ассистента с файлами, Markdown, таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), задачами, веб-поиском Tavily, памятью Markdown, навыками, точным калькулятором, архивом диалогов и рендером Markdown в терминале.
+- `make chat` (`python3 -m agent chat` или `agent chat` после `uv tool install -e .`) запускает универсального ассистента с файлами, Markdown, документами `.docx`, таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), задачами, веб-поиском Tavily, памятью Markdown, навыками, точным калькулятором, архивом диалогов и рендером Markdown в терминале.
 - Модели (`nvidia`, `alibaba`, `cloudflare`, `local`) переключаются единым флагом `--model <имя>` или внутри чата через `/model <имя>` без смены `profile_id` — память, задачи и архив диалогов остаются в одном каталоге профиля `agent`.
 - `make demo` (`python3 -m agent chat --demo`) и однократный `python3 -m agent '12 × 7'` работают офлайн без сети и ключей.
 
@@ -62,13 +62,13 @@ flowchart TD
 | `models.toml`, `agent.toml` | Реестр моделей (только транспорт и параметры генерации) и единая конфигурация агента (инструкции, `toolsets`, `confirm_tools`, `limits`) |
 | `config.py` | Загрузка и строгая валидация `models.toml` и профиля агента, `apply_model()`, `demo_profile()` |
 | `__main__.py`, `cli.py` | Точка входа CLI (`agent` и `agent chat`), `--model`, `--workspace`, `--profile`, `--json`, ограничение stdin и очистка вывода |
-| `chat.py`, `markdown.py` | Терминальный чат (`_ChatView`, `_ChatApp`, `Stats`), отделённое поле ввода (`Alt+Enter`), подтверждения через `PromptSession`, переключение `/model`, живой вывод `· мысли:`, рендер Markdown поверх `safe()` |
+| `chat.py`, `markdown.py` | Терминальный чат (`_ChatView`, `_ChatApp`, `Stats`), компактный баннер, отделённое поле ввода (`Alt+Enter`, приватная файловая история `history.jsonl` `0600`), наглядные превью/diff при подтверждении (`PromptSession`), `/model`, `/think on\|off`, живой таймер ожидания, рендер Markdown поверх `safe()` |
 | `core.py`, `budget.py` | Ограниченный синхронный цикл задачи, атомарная резервация шагов/вызовов/токенов, защита `mutating`-вызовов от повтора до подтверждения |
 | `providers.py`, `llm.py`, `credentials.py` | Протокол модели, общий HTTP/1.1 keep-alive + SSE клиент Chat Completions (NVIDIA, Alibaba, Cloudflare Workers AI, Ollama), привязка ключей к хостам и `O_DIRECTORY\|O_NOFOLLOW` чтение `AGENT_ENV_DIR` |
 | `harness.py`, `runtime.py`, `capabilities.py` | Композиция разрешённых групп (`basic`, `web`, `memory`, `skills`, `files`, `tasks`), сессия, единая маршрутизация локальных `/`-команд |
 | `hooks.py`, `policies.py` | Цепочка хуков: `DateHook`, `LanguageHook` (ответ на языке вопроса + 1 мягкий повтор), `Isolation`, `WebPolicy`, `MemoryHook`, `SkillHook`, `FilesHook`, `TasksHook`, `ApprovalHook`, `Telemetry` |
 | `tools.py`, `demo.py` | Типизированный реестр `ToolSpec`/`Parameter`/`canonical_call`, безопасный AST/рекурсивный калькулятор `Decimal` (дроби, скобки, степени, проценты) без `eval` и офлайн `DemoProvider` |
-| `files.py`, `tables.py` | Песочница рабочей папки (`O_DIRECTORY\|O_NOFOLLOW`, `st_nlink==1`, запрет скрытых/секретных путей, `has_secret`, `<file_data>`, CRLF `file_patch`) и таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, read-only `.xlsx` (stdlib, защита от zip-bomb/XXE), `Decimal`-агрегация и нейтрализация CSV-формул |
+| `files.py`, `tables.py` | Песочница рабочей папки (`O_DIRECTORY\|O_NOFOLLOW`, `st_nlink==1`, запрет скрытых/секретных путей, `has_secret`, `<file_data>`, CRLF `file_patch`, read-only `.docx` на stdlib с защитой от zip-bomb/XXE) и таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, read-only `.xlsx` (stdlib), `Decimal`-агрегация и нейтрализация CSV-формул |
 | `tasks.py` | Приватный чек-лист профиля `tasks.md` (`0600`, `locked()`, `<tasks_data>`, автоподхват ручных `- [ ] ...`), команды `/tasks`/`/task` и инструменты `task_*` |
 | `web.py` | Подпроцесс `tavily-search` в минимальном окружении с лимитом потока 4 МБ, IDNA/IPv6-проверка `public_url()`, RFC 1123 `site:`, выбор фрагментов `excerpt()`, нумерация и проверка ссылок `[1]` |
 | `memory.py`, `skills.py`, `builtin_skills/` | Приватная память профиля (`SOUL.md`/`USER.md`/`MEMORY.md` + заметки `<memory_notes>`), предложения с дословной цитатой и загрузка навыков `SKILL.md` |
