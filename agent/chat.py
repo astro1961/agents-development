@@ -28,6 +28,7 @@ from .hooks import Deny, Hook, TaskContext
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG
+from .observability import safe as safe
 from .providers import Observation, Provider, Request
 from .recovery import Recovery
 from .runtime import open_session
@@ -90,10 +91,6 @@ class Stats:
         base = f" {m:02}:{s:02}   ctx {ctx}   Σ {total}{partial}   {self.last / 1000:.2f}s"
         detail = f"   ↑{self.incoming} ↓{self.outgoing}" if self.measured else ""
         return base + detail if len(base + detail) < shutil.get_terminal_size().columns else base
-
-
-def safe(text: str) -> str:
-    return "".join(c for c in text if c.isprintable() or c in "\n\t")
 
 
 def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
@@ -366,18 +363,17 @@ def chat_loop(
                         f"  Рассуждения по данным API · символов: {stats.reasoning_chars or '—'}"
                         f" · токенов: {stats.reasoning_tokens or '—'}"
                     )
-        elif (
-            line.startswith("/")
-            and not (recovery and command == "/continue")
-            and not any(
-                line.startswith(cmd + " ")
-                for cap in session.capabilities.values()
-                for cmd in cap.task_commands
-            )
+        elif not (recovery and command == "/continue") and (
+            denied := session.rejected_command(line)
         ):
-            for name, desc in commands.items():
-                print(f"  {name:8}  {desc}")
-            print("  Ctrl+C — отмена  ·  Ctrl+D — выход  ·  Tab — дополнение")
+            if line.startswith("/"):
+                if command.casefold() != "/help":
+                    print(denied)
+                for name, desc in commands.items():
+                    print(f"  {name:8}  {desc}")
+                print("  Ctrl+C — отмена  ·  Ctrl+D — выход  ·  Tab — дополнение")
+            else:
+                print(denied)
         else:
             writing = False
             measured = stats.measured

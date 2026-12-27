@@ -14,7 +14,7 @@ from .budget import Budget
 from .config import DEFAULT_PROFILE, Profile, load_profile
 from .core import Result, run_task
 from .hooks import Hook, TaskContext
-from .observability import LOG
+from .observability import LOG, safe
 from .providers import Provider, ProviderFailure, Request, Turn
 from .routing import Router, choose
 from .runtime import open_session, provider_for
@@ -351,7 +351,7 @@ def study_main(argv: Sequence[str]) -> int:
                         f"{len(outcome.stages)} этапов · {outcome.duration_ms} мс",
                     )
                     if outcome.answer:
-                        print(outcome.answer)
+                        print(safe(outcome.answer))
                 if (
                     any(
                         result.status

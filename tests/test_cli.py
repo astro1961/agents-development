@@ -122,3 +122,65 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["status"], err), (1, "log_error", ""))
         self.assertNotIn("private", out)
         self.assertEqual(self.invoke("--json", "1+1")[0], 0)
+
+    def test_unavailable_local_commands_never_reach_provider(self) -> None:
+        with patch("agent.cli.provider_for") as provider:
+            for command in (
+                "/remember личная заметка",
+                "/edit M1 текст",
+                "/private",
+                "/typo",
+                "/search",
+                "/search погода",
+                "/delegate analyst 2*3",
+                "запомни секретный факт",
+                "запомни: ещё факт",
+            ):
+                with self.subTest(command=command):
+                    code, out, err = self.invoke("--json", command)
+                    self.assertEqual(
+                        (code, json.loads(out)["status"], err), (1, "command_error", "")
+                    )
+            provider.assert_not_called()
+        from agent.config import DEFAULT_PROFILE
+
+        chat_out = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO("запомни личное\n/remember личное\n/exit\n")),
+            patch("agent.chat.run_task") as run_chat,
+            redirect_stdout(chat_out),
+        ):
+            self.assertEqual(main(["chat", "--profile", str(DEFAULT_PROFILE)]), 0)
+        run_chat.assert_not_called()
+        self.assertIn("Память отключена", chat_out.getvalue())
+        self.assertIn("Команда недоступна", chat_out.getvalue())
+
+    def test_allowed_task_commands_pass_through_to_provider(self) -> None:
+        bundle = Path(__file__).resolve().parent.parent / "harnesses/assistant"
+        with patch.dict(os.environ, {"AGENT_HOME": str(Path.cwd() / "home")}):
+            code, out, _ = self.invoke("--json", "--profile", str(bundle), "/delegate analyst 12*7")
+        self.assertEqual((code, json.loads(out)["status"]), (0, "ok"))
+        self.assertEqual(json.loads(out)["answer"], "84")
+
+    def test_terminal_output_strips_control_chars_while_json_preserves(self) -> None:
+        dirty = "ok\r\x1b[31mred"
+        with patch("agent.cli.run_task") as mocked:
+            from agent.core import Result
+
+            mocked.return_value = Result("ok", dirty, 1, 0, 0)
+            code, out, _ = self.invoke("1+1")
+            self.assertEqual((code, out), (0, "ok[31mred\n"))
+            code_j, out_j, _ = self.invoke("--json", "1+1")
+            self.assertEqual((code_j, json.loads(out_j)["answer"]), (0, dirty))
+        study_out = io.StringIO()
+        with (
+            patch("agent.study.Study.run") as study_run,
+            redirect_stdout(study_out),
+        ):
+            from agent.study import Outcome
+
+            study_run.return_value = Outcome("ok", dirty, [], 1)
+            self.assertEqual(main(["study", "1+1"]), 0)
+        self.assertIn("ok[31mred", study_out.getvalue())
+        self.assertNotIn("\r", study_out.getvalue())
+        self.assertNotIn("\x1b", study_out.getvalue())

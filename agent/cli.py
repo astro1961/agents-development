@@ -13,7 +13,7 @@ from .config import DEFAULT_PROFILE, load_profile
 from .core import Result, run_task
 from .harness import Session
 from .memory import MemoryErrorLocal
-from .observability import LOG, logging_session
+from .observability import LOG, logging_session, safe
 from .providers import ProviderFailure
 from .runtime import open_session, provider_for
 
@@ -26,6 +26,7 @@ _ERRORS = {
     "auth_error": "Провайдер отклонил ключ или доступ к модели.",
     "rate_limit": "Достигнут лимит запросов к модели.",
     "usage_error": "Проверьте аргументы запуска через --help.",
+    "command_error": "Команда недоступна в этом профиле и не передана модели.",
     "config_error": "Проверьте профиль TOML и AGENT_LOG_LEVEL.",
     "log_error": "Не удалось открыть локальный журнал.",
     "input_error": "Не удалось прочитать задачу.",
@@ -102,6 +103,9 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
         return Result("memory_error", None, 0, 0, 0)
     if local is not None:
         return Result("ok", local, 0, 0, 0)
+    if session.rejected_command(task):
+        LOG.warning("command_denied")
+        return Result("command_error", None, 0, 0, 0)
     try:
         provider = provider_for(session.profile)
     except ProviderFailure as exc:
@@ -142,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if json_mode:
         print(json.dumps(asdict(result), ensure_ascii=False))
     elif result.answer is not None:
-        print(result.answer)
+        print(safe(result.answer))
     else:
         print(_ERRORS[result.status], file=sys.stderr)
     if result.status == "cancelled":

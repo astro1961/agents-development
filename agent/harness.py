@@ -127,6 +127,27 @@ class Session:
     def begin(self, question: str) -> ToolCall | None:
         return self.hooks.on_task_start(TaskContext(question))
 
+    def allows_task_command(self, line: str) -> bool:
+        text = line.strip()
+        return any(
+            text.startswith(cmd + " ") and bool(text[len(cmd) :].strip())
+            for cap in self.capabilities.values()
+            for cmd in cap.task_commands
+        )
+
+    def rejected_command(self, line: str) -> str | None:
+        text = line.strip()
+        if not text:
+            return None
+        head = text.partition(" ")[0].casefold().rstrip(":,")
+        if text.startswith("/"):
+            if self.allows_task_command(text):
+                return None
+            return "Команда недоступна в этом профиле и не передана модели."
+        if head == "запомни":
+            return "Память отключена в этом профиле. Запись не отправлена модели."
+        return None
+
     def local(self, line: str) -> str | None:
         """Handle explicit local actions without sending a prompt to a provider."""
         command, _, arg = line.strip().partition(" ")

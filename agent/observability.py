@@ -23,6 +23,10 @@ def public_status(value: str) -> str:
     return value if value in _STATUSES else "error"
 
 
+def safe(text: str) -> str:
+    return "".join(c for c in text if c.isprintable() or c in "\n\t")
+
+
 LOG_PATH = Path(".logs/agent.jsonl")
 LOG = logging.getLogger("agent")
 LOG.propagate = False
