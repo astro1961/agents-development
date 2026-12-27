@@ -59,6 +59,8 @@ flowchart TD
     Context --> Hooks
     Hooks -->|AGENT_TRACE=1| Trace["trace.TraceHook"] --> Run["runs/id/trajectory.json"]
     Hooks -->|after_tool| Chat
+    Eval["make eval · изолированные сценарии"] --> Runtime
+    Eval --> Engine
     CLI --> Engine["core.run_task"]
     Engine -->|Контекст и права| Session
     Session --> Registry["tools.Registry"]
