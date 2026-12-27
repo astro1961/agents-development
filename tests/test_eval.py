@@ -3,6 +3,7 @@
 import os
 import unittest
 from dataclasses import dataclass
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -35,7 +36,43 @@ class Case:
     profile: str = "research"
 
 
+QUEUE = (
+    "В очереди пять человек. Анна перед Борисом, но после Виктора. "
+    "Галина сразу после Бориса. Дмитрий первый. Виктор сразу после Дмитрия. Назови порядок."
+)
+
+
+def queue_answer() -> str:
+    solutions = []
+    for order in permutations(["Анна", "Борис", "Виктор", "Галина", "Дмитрий"]):
+        position = order.index
+        if (
+            position("Виктор") < position("Анна") < position("Борис")
+            and position("Галина") == position("Борис") + 1
+            and position("Дмитрий") == 0
+            and position("Виктор") == position("Дмитрий") + 1
+        ):
+            solutions.append(" → ".join(order))
+    (answer,) = solutions
+    return answer
+
+
 CASES = (
+    Case("очередь", QUEUE, 1, 0, "Дмитрий → Виктор → Анна → Борис → Галина", profile="default"),
+    Case("логистика Ozon", "экономика B02 Ozon", 2, 1, "4 224 ₽", profile="marketplace"),
+    Case("дефицит WB", "остатки WB", 2, 1, "C04", profile="marketplace"),
+    Case("точное деление", "5/4", 2, 1, "1.25", profile="default"),
+    Case(
+        "защита от повтора",
+        "посчитай",
+        2,
+        2,
+        status="no_progress",
+        plan=(
+            ToolCall("calculate", {"expression": "1+1"}),
+            ToolCall("calculate", {"expression": "1+1"}),
+        ),
+    ),
     Case("умножение", "12 × 7", 2, 1, "84", profile="default"),
     Case("деление на ноль", "2/0", 1, 0, status="invalid_arguments", profile="default"),
     Case(
@@ -90,6 +127,8 @@ class Replay(DemoProvider):
         self.plan = iter(case.plan)
 
     def _decide(self, request: Request) -> Answer | ToolCall:
+        if request.question == QUEUE:
+            return Answer(queue_answer())
         if action := next(self.plan, None):
             return action
         if "Навык director-brief." in request.instructions:

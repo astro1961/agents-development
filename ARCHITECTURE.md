@@ -226,3 +226,13 @@ flowchart LR
     Brief --> JSON
     Brief -->|stage| Reviews[Локальная очередь] --> Director
 ```
+
+`study.py` объединяет роли на уровне приложения. `tests/benchmark.py` использует тот же механизм на контролируемых примерах.
+
+```mermaid
+flowchart LR
+    Study --> Layer[Группа ролей] --> Session --> Core[run_task]
+    Core --> Results[Список Result] --> Check[Проверка или голосование]
+    Results --> Next[Следующая группа]
+    Check --> Metrics[Отчёт]
+```

@@ -115,7 +115,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     json_mode = "--json" in options
     try:
         chat = bool(argv and argv[0] == "chat" and not json_mode)
-        with logging_session(json_mode, chat=chat or argv[:1] == ["probe"]):
+        with logging_session(
+            json_mode, chat=chat or (bool(argv) and argv[0] in ("probe", "study"))
+        ):
+            if argv and argv[0] == "study":
+                from .study import study_main
+
+                return study_main(argv[1:])
             if argv and argv[0] == "probe":
                 from .probe import probe_main
 
