@@ -111,6 +111,10 @@ class ImproveTests(unittest.TestCase):
             "subagents/a.toml",
             "/system.md",
             "memory/../system.md",
+            "memory/SOUL.md",
+            "memory/USER.md",
+            "memory/MEMORY.md",
+            "memory/soul.md",
         ):
             with self.assertRaises(ValueError):
                 Patch(path, "text")

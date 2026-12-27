@@ -238,3 +238,78 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((code, json.loads(data)["result"]["answer"]), (200, "6"))
         self.assertEqual(request(payload)[0], 409)
         self.assertEqual(json.loads(request({}, usage=True)[1])["usage"]["requests"], 1)
+
+        # Pre-auth checks must run before reading wsgi.input or revealing routes.
+        unread = Mock()
+        unread.read.side_effect = AssertionError("wsgi.input must not be read before auth")
+        for auth_header, path in (
+            ("Bearer ", "/v1/tasks"),
+            ("Bearer bad", "/v1/tasks"),
+            ("Bearer bad", "/v1/nonexistent"),
+        ):
+            start = Mock()
+            self.api(
+                {
+                    "PATH_INFO": path,
+                    "REQUEST_METHOD": "POST",
+                    "HTTP_AUTHORIZATION": auth_header,
+                    "CONTENT_LENGTH": "10",
+                    "CONTENT_TYPE": "application/json",
+                    "wsgi.input": unread,
+                },
+                start,
+            )
+            self.assertEqual(int(start.call_args.args[0][:3]), 401)
+        unread.read.assert_not_called()
+
+        # RFC-strict Content-Length, Transfer-Encoding, Content-Type, and lone surrogates.
+        ok_body = json.dumps({"profile": "math", "request_id": "ok-ct", "question": "1+1"}).encode()
+        start = Mock()
+        self.api(
+            {
+                "PATH_INFO": "/v1/tasks",
+                "REQUEST_METHOD": "POST",
+                "HTTP_AUTHORIZATION": "Bearer first-credential",
+                "CONTENT_LENGTH": str(len(ok_body)),
+                "CONTENT_TYPE": "Application/JSON; charset=utf-8",
+                "wsgi.input": io.BytesIO(ok_body),
+            },
+            start,
+        )
+        self.assertEqual(int(start.call_args.args[0][:3]), 200)
+        for bad_env in (
+            {"CONTENT_LENGTH": "1_0", "CONTENT_TYPE": "application/json"},
+            {"CONTENT_LENGTH": "+10", "CONTENT_TYPE": "application/json"},
+            {"CONTENT_LENGTH": "10", "CONTENT_TYPE": None},
+            {
+                "CONTENT_LENGTH": str(len(ok_body)),
+                "CONTENT_TYPE": "application/json",
+                "HTTP_TRANSFER_ENCODING": "",
+            },
+        ):
+            start = Mock()
+            self.api(
+                {
+                    "PATH_INFO": "/v1/tasks",
+                    "REQUEST_METHOD": "POST",
+                    "HTTP_AUTHORIZATION": "Bearer first-credential",
+                    "wsgi.input": io.BytesIO(ok_body),
+                    **bad_env,
+                },
+                start,
+            )
+            self.assertEqual(int(start.call_args.args[0][:3]), 400)
+        surrogate = b'{"profile":"math","request_id":"surr","question":"\\ud800"}'
+        start = Mock()
+        self.api(
+            {
+                "PATH_INFO": "/v1/tasks",
+                "REQUEST_METHOD": "POST",
+                "HTTP_AUTHORIZATION": "Bearer first-credential",
+                "CONTENT_LENGTH": str(len(surrogate)),
+                "CONTENT_TYPE": "application/json",
+                "wsgi.input": io.BytesIO(surrogate),
+            },
+            start,
+        )
+        self.assertEqual(int(start.call_args.args[0][:3]), 400)

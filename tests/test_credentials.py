@@ -93,3 +93,21 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(
             credential("https://custom.example.org/v1", "CUSTOM_SERVER_KEY"), "custom-secret"
         )
+        os.environ["TAVILY_API_KEY"] = "tvly-secret"
+        os.environ["AWS_SECRET_ACCESS_KEY"] = "aws-secret"
+        os.environ["GITHUB_TOKEN"] = "gh-secret"
+        for blocked in ("TAVILY_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "HOME"):
+            self.assertEqual(credential("https://untrusted.invalid/v1", blocked), "", blocked)
+        # Symlinked ~/.hermes directory and hardlinked key files must be refused.
+        os.environ.pop("NVIDIA_API_KEY", None)
+        os.environ.pop("AGENT_ENV_DIR", None)
+        real_hermes = self.root / "real_hermes"
+        real_hermes.mkdir()
+        (real_hermes / ".env").write_text("NVIDIA_API_KEY=from-link\n")
+        (self.root / ".hermes").symlink_to(real_hermes)
+        self.assertEqual(api_key(), "")
+        os.environ.pop("ALIBABA_API_KEY", None)
+        hard = self.directory / "alibaba_hard"
+        os.link(self.directory / "alibaba", hard)
+        os.environ["AGENT_ENV_DIR"] = str(self.directory)
+        self.assertEqual(credential(ALIBABA, "ALIBABA_API_KEY"), "")

@@ -123,8 +123,15 @@ class SkillTests(unittest.TestCase):
         (self.folder / "linked").symlink_to(target)
         (self.folder / "linked-file").mkdir()
         (self.folder / "linked-file" / "SKILL.md").symlink_to(target / "SKILL.md")
+        self.write("bidi", DOC.format(name="bidi") + "\u202eскрыто")
+        self.write("block", "---\nname: block\ndescription: |\n  hidden\n---\nТело")
+        self.write("manyrefs", DOC.format(name="manyrefs"))
+        refs_dir = self.folder / "manyrefs" / "references"
+        refs_dir.mkdir()
+        for i in range(5):
+            (refs_dir / f"r{i}.md").write_text(f"ref {i}")
         result = self.session.local("/skills") or ""
-        self.assertIn("Пропущено: 9", result)
+        self.assertIn("Пропущено: 12", result)
         self.assertNotIn("Расчёт остатков", result)
         self.assertNotIn("synthetic", result)
         with self.assertRaises(MemoryErrorLocal):

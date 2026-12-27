@@ -135,6 +135,9 @@ class CliTests(unittest.TestCase):
                 "/delegate analyst 2*3",
                 "запомни секретный факт",
                 "запомни: ещё факт",
+                "запомни\tсекретный факт",
+                "запомни\nсекретный факт",
+                "запомни\u00a0секретный факт",
             ):
                 with self.subTest(command=command):
                     code, out, err = self.invoke("--json", command)

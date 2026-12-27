@@ -14,14 +14,36 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
-from .storage import SECRET
+from .storage import has_secret
 from .tools import Arguments, RejectedArguments, Tool, ToolFailure, ToolSpec, text_arg
+
+_IPV6_EMBEDDED = (
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+_BLOCKED_SUFFIXES = (".localhost", ".internal", ".local", ".home.arpa")
 
 
 @dataclass(frozen=True)
 class Source:
     title: str
     url: str
+
+
+def _valid_ipv6(address: ipaddress.IPv6Address) -> bool:
+    if not address.is_global or address.is_multicast:
+        return False
+    if any(address in net for net in _IPV6_EMBEDDED):
+        return False
+    for embedded in (address.ipv4_mapped, address.sixtofour):
+        if embedded is not None and (not embedded.is_global or embedded.is_multicast):
+            return False
+    if address.teredo is not None:
+        if any(not ip.is_global or ip.is_multicast for ip in address.teredo):
+            return False
+    return True
 
 
 def public_url(value: str) -> str:
@@ -33,33 +55,43 @@ def public_url(value: str) -> str:
         return ""
     try:
         parts = urlsplit(value)
-        host = (parts.hostname or "").rstrip(".")
+        raw_host = parts.hostname or ""
+        expected_port = 443 if parts.scheme == "https" else 80
         if (
             parts.scheme not in {"https", "http"}
             or parts.username is not None
-            or parts.port not in (None, 80, 443)
-            or not host
-            or "%" in host
-            or host.endswith((".localhost", ".internal", ".local"))
+            or parts.port not in (None, expected_port)
+            or not raw_host
+            or "%" in raw_host
             or re.search(r"(?i)(token|password|signature|api[_-]?key|secret)=", parts.query)
         ):
             return ""
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            if (
-                "." not in host
-                or ":" in host
-                or re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*", host)
-            ):
+        if ":" in raw_host:
+            if not raw_host.isascii():
                 return ""
+            address = ipaddress.IPv6Address(raw_host)
+            if not _valid_ipv6(address):
+                return ""
+            netloc = f"[{address}]"
         else:
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
-            if not address.is_global or address.is_multicast:
+            host = raw_host.encode("idna").decode("ascii").rstrip(".").lower()
+            if not host or host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
                 return ""
-        return urlunsplit(parts._replace(fragment=""))
-    except ValueError:
+            try:
+                v4 = ipaddress.IPv4Address(host)
+            except ValueError:
+                if "." not in host or re.fullmatch(
+                    r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*", host
+                ):
+                    return ""
+            else:
+                if not v4.is_global or v4.is_multicast:
+                    return ""
+            netloc = host
+        if parts.port is not None:
+            netloc = f"{netloc}:{parts.port}"
+        return urlunsplit(parts._replace(netloc=netloc, fragment=""))
+    except (ValueError, UnicodeError):
         return ""
 
 
@@ -72,8 +104,8 @@ def _same_page(original: str, returned: str) -> bool:
     return (
         (left.scheme == right.scheme or (left.scheme, right.scheme) == ("http", "https"))
         and all(p.port in (None, 443 if p.scheme == "https" else 80) for p in (left, right))
-        and (left.hostname or "").removeprefix("www.")
-        == (right.hostname or "").removeprefix("www.")
+        and (left.hostname or "").rstrip(".").removeprefix("www.")
+        == (right.hostname or "").rstrip(".").removeprefix("www.")
         and left.path.removesuffix("/") == right.path.removesuffix("/")
         and left.query == right.query
     )
@@ -106,7 +138,10 @@ def excerpt(value: object, question: str, limit: int) -> str:
     return " […] ".join(sections[i] for i in sorted(chosen))[:limit]
 
 
-_SITE = re.compile(r"(?i)(?:^|\s)site:([a-z0-9.-]+\.[a-z]{2,})(?=\s|$)")
+_SITE = re.compile(
+    r"(?i)(?:^|\s)site:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,})(?=\s|$)"
+)
 _MAX_TAVILY_BYTES = 4_000_000
 _TAVILY_ENV = (
     "PATH",
@@ -156,7 +191,7 @@ def _tavily(
     deadline = start + timeout
     flags = ["--extract"] if extract else ["--no-answer", "-n", "5"]
     if domain:
-        flags.extend(["--include-domains", domain])
+        flags.append(f"--include-domains={domain}")
     LOG.info("web_extract_started" if extract else "web_search_started")
     try:
         if timeout <= 0:
@@ -267,11 +302,11 @@ class Web:
 
     def search(self, args: Arguments, timeout: float) -> str:
         query = text_arg(args, "query").strip()
-        if len(query) > 512 or not query.isprintable() or SECRET.search(query):
+        if len(query) > 512 or not query.isprintable() or has_secret(query):
             raise RejectedArguments
         self.searches += 1
         site = _SITE.search(self.question) or _SITE.search(query)
-        domain = site[1].lower() if site else ""
+        domain = site[1].lower() if site and len(site[1]) <= 253 else ""
         raw = _tavily(_SITE.sub(" ", query).strip() or query, timeout, extract=False, domain=domain)
         chunks = []
         used = set()
@@ -331,13 +366,15 @@ class Web:
         if not self.used:
             prose = re.sub(r"(?i)https?://[^\s<>]+", " ", prose)
         ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
+        multi = re.search(r"(?<!\w)\[\d+\s*[,;–—\-\s]\s*\d+", prose)
         if not self.used:
-            return None if ids else text
+            return None if (ids or multi) else text
         if (
             not ids
+            or multi
             or any(i not in self.sources for i in ids)
             or re.search(r"(?i)https?://|www\.|\]\(", text)
-            or re.search(r"(?<!\w)\[\d+\s*[,–-]", prose)
+            or re.search(r"(?<!\w)\[\d+\s*[,;–—-]", prose)
         ):
             return None
         self.cited = tuple(ids)

@@ -34,15 +34,31 @@ class API:
         if not isinstance(auth, str) or not auth.startswith("Bearer ") or len(auth) > 4096:
             raise ServiceError("unauthorized")
         credential = auth[7:]
+        if not credential:
+            raise ServiceError("unauthorized")
+        # Authenticate before routing or reading body to block pre-auth DoS and route oracle.
+        self.service.verify(credential)
         route = (env.get("REQUEST_METHOD"), env.get("PATH_INFO"))
         if route == ("GET", "/v1/usage"):
             return {"version": VERSION, "usage": self.service.usage(credential)}
         if route != ("POST", "/v1/tasks"):
             raise ServiceError("not_found")
-        if env.get("CONTENT_TYPE", "").partition(";")[0].strip() != "application/json":
+        content_type = env.get("CONTENT_TYPE")
+        if (
+            not isinstance(content_type, str)
+            or content_type.partition(";")[0].strip().lower() != "application/json"
+        ):
             raise ServiceError("bad_request")
-        length = int(env.get("CONTENT_LENGTH") or 0)
-        if not 0 < length <= 262144 or env.get("HTTP_TRANSFER_ENCODING"):
+        raw_length = env.get("CONTENT_LENGTH")
+        if (
+            not isinstance(raw_length, str)
+            or not raw_length.isascii()
+            or not raw_length.isdigit()
+            or "HTTP_TRANSFER_ENCODING" in env
+        ):
+            raise ServiceError("bad_request")
+        length = int(raw_length)
+        if not 0 < length <= 262144:
             raise ServiceError("bad_request")
         data_bytes = env["wsgi.input"].read(length)
         if len(data_bytes) != length:
@@ -51,7 +67,10 @@ class API:
         if (
             not isinstance(data, dict)
             or set(data) != {"profile", "question", "request_id"}
-            or any(not isinstance(v, str) for v in data.values())
+            or any(
+                not isinstance(v, str) or any(0xD800 <= ord(c) <= 0xDFFF for c in v)
+                for v in data.values()
+            )
         ):
             raise ServiceError("bad_request")
         return asdict(self.service.run(credential, **data))

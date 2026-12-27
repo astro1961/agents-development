@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -34,13 +35,29 @@ LOG.addHandler(logging.NullHandler())
 
 
 def _private_file(path: str, flags: int) -> int:
-    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("log_error")
         os.fchmod(fd, 0o600)
     except OSError:
         os.close(fd)
         raise
     return fd
+
+
+def _harden_log_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError("log_error")
+    path.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 class PrivateLog(RotatingFileHandler):
@@ -89,9 +106,7 @@ def logging_session(json_mode: bool, *, chat: bool = False) -> Iterator[None]:
     level = os.environ.get("AGENT_LOG_LEVEL", "info").upper()
     if level not in {"DEBUG", "INFO", "WARN", "ERROR"}:
         raise ValueError("AGENT_LOG_LEVEL")
-    LOG_PATH.parent.mkdir(mode=0o700, exist_ok=True)
-    if LOG_PATH.parent.is_symlink():
-        raise OSError("log_error")
+    _harden_log_dir(LOG_PATH.parent)
     file = PrivateLog(LOG_PATH, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
     handlers: list[logging.Handler] = [file]
     if not json_mode:
@@ -110,7 +125,10 @@ def logging_session(json_mode: bool, *, chat: bool = False) -> Iterator[None]:
         try:
             yield
         finally:
-            LOG.info("shutdown")
+            try:
+                LOG.info("shutdown")
+            except OSError:
+                pass
     finally:
         for handler in handlers:
             LOG.removeHandler(handler)

@@ -78,6 +78,13 @@ else:
             self.assertLess(time.monotonic() - start, 2)
 
     def test_reject_links_and_untrusted_commands(self) -> None:
+        self.install('print(\'{"decision":"allow"}\')')
+        hard = self.host / "hard"
+        os.link(self.program, hard)
+        with self.assertRaises(ValueError), open_session(load_profile(self.bundle)):
+            pass
+        hard.unlink()
+        self.program.unlink()
         (self.host / "guard").symlink_to(sys.executable)
         with self.assertRaises(ValueError), open_session(load_profile(self.bundle)):
             pass

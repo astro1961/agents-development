@@ -1,5 +1,6 @@
 """Bounded private Markdown storage shared by profile components."""
 
+import errno
 import fcntl
 import os
 import re
@@ -11,21 +12,43 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+_SECRET_NEEDLES = (
+    "bearer",
+    "password",
+    "пароль",
+    "secret",
+    "token",
+    "токен",
+    "api",
+    "sk-",
+    "nvapi-",
+    "tvly-",
+    "-----begin ",
+)
 SECRET = re.compile(
     r"(?im)"
-    r"(?:\b|_)(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
+    r"(?:(?<!\w)|_)(?:"
+    r"(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
     r"""['"]?[ \t]*(?:=[ \t]*['"]?[^\s'"]|:[ \t]*['"][^\s'"])"""
-    r"|(?:\b|_)(?:password|пароль|secret|api[_ -]?key|ключ api)"
-    r"[ \t]*:[ \t]*(?:[^\s]+(?=[ \t]*$)"
-    r"|[^\s]*(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])[^\s]*|\d{8,})"
-    r"|(?:\b|_)(?:token|токен)"
-    r"[ \t]*:[ \t]*(?:[a-zA-Z0-9_+/=.-]{4,}(?=[ \t]*$)"
-    r"|[^\s]*(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])[^\s]*|\d{8,})"
-    r"|\bauthorization[ \t]*:[ \t]*bearer[ \t]+\S+"
-    r"|\bbearer[ \t]+(?!(?:authentication|authorization|tokens?|auth|scheme)\b)"
-    r"(?:[a-z0-9._~+/-]*[\d._~+/-][a-z0-9._~+/-]*|[a-z0-9]{12,}|[a-z0-9]{5,}(?=[ \t]*$))"
-    r"|(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8,}|-----BEGIN [^\n]*PRIVATE KEY"
+    r"|(?:password|пароль|secret|api[_ -]?key|ключ api)"
+    r"[ \t]*:[ \t]*(?:\S{64}|\S{1,64}(?=[ \t]*$)"
+    r"|\S{0,64}(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])|\d{8})"
+    r"|(?:token|токен)"
+    r"[ \t]*:[ \t]*(?:\S{64}|[a-zA-Z0-9_+/=.-]{4,64}(?=[ \t]*$)"
+    r"|\S{0,64}(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])|\d{8})"
+    r"|authorization[ \t]*:[ \t]*bearer[ \t]+\S+"
+    r"|bearer[ \t]+(?!(?:authentication|authorization|tokens?|auth|scheme)\b)"
+    r"(?:[a-z0-9._~+/-]{0,64}[\d._~+/-]|[a-z0-9]{12}|[a-z0-9]{5,64}(?=[ \t]*$))"
+    r")"
+    r"|(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8}|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY"
 )
+
+
+def has_secret(text: str) -> bool:
+    folded = text.casefold()
+    if not any(needle in folded for needle in _SECRET_NEEDLES):
+        return False
+    return SECRET.search(text) is not None
 
 
 class MemoryErrorLocal(ValueError):
@@ -33,22 +56,27 @@ class MemoryErrorLocal(ValueError):
 
 
 def read_md(path: Path, limit: int) -> str:
-    if path.is_symlink():
-        raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.")
-    if not path.exists():
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return ""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.") from None
+        raise
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise MemoryErrorLocal("Нужен обычный файл Markdown.")
         data = handle.read(limit + 1)
-        if len(data) > limit or SECRET.search(data):
+        if len(data) > limit or has_secret(data):
             raise MemoryErrorLocal("Проверьте размер и содержимое файла профиля.")
         return data
 
 
 def write_md(path: Path, content: str) -> None:
+    if path.parent.is_symlink():
+        raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.")
     fd, temp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -64,8 +92,18 @@ def private_dir(path: Path) -> Path:
     if path.is_symlink():
         raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if stat.S_IMODE(path.stat().st_mode) != 0o700:
-        path.chmod(0o700)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     return path
 
 
@@ -86,25 +124,27 @@ def profile_path(profile_id: str) -> Path:
     root = _home.get() or Path(os.environ.get("AGENT_HOME") or state / "agents-development")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", profile_id):
         raise MemoryErrorLocal("Неверное имя профиля.")
-    if root.is_symlink() or (root / "profiles").is_symlink():
-        raise MemoryErrorLocal("Каталог профиля не должен быть ссылкой.")
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    (root / "profiles").mkdir(exist_ok=True, mode=0o700)
+    private_dir(root)
+    private_dir(root / "profiles")
     return private_dir(root / "profiles" / profile_id)
 
 
 @contextmanager
-def locked(path: Path) -> Iterator[None]:
+def locked(path: Path, *, timeout: float = 2.0) -> Iterator[None]:
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for attempt in range(3):
+        deadline = time.monotonic() + max(0.0, timeout)
+        delay = 0.005
+        while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if attempt == 2:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise
-                time.sleep(0.01)
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.05)
         yield
     finally:
         os.close(fd)

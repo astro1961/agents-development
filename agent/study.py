@@ -14,12 +14,13 @@ from uuid import uuid4
 from .budget import Budget
 from .config import DEFAULT_PROFILE, Profile, load_profile
 from .core import Result, run_task
-from .hooks import Hook, TaskContext
+from .hooks import Allow, Deny, Hook, TaskContext, Verdict
 from .observability import LOG, safe
 from .providers import Provider, ProviderFailure, Request, Turn
 from .routing import Router, choose
 from .runtime import open_session, provider_for
 from .storage import isolated_home, private_dir, profile_path, read_md, write_md
+from .tools import ToolCall
 
 STRATEGIES = (
     "direct",
@@ -50,8 +51,17 @@ class Role(Hook):
         self.job = job
         self.disable_tools = disable_tools
 
+    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
+        return Deny() if self.disable_tools else Allow()
+
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
+        if self.job.inputs:
+            ctx.flags.add("private_context")
+        if self.disable_tools:
+            ctx.final_only = True
         if not self.job.role:
+            if self.disable_tools:
+                return replace(request, tools=(), final_only=True)
             return request
         extra = (
             " Все необходимые вычисления уже приведены во входных вариантах. "
@@ -75,6 +85,7 @@ class Role(Hook):
             instructions=instructions,
             history=history,
             tools=() if self.disable_tools else request.tools,
+            final_only=True if self.disable_tools else request.final_only,
             require_history=bool(self.job.inputs),
         )
 
@@ -222,13 +233,19 @@ class Study:
                 notes = layer(
                     [
                         Job(
-                            f"Выдели факты из фрагмента {i + 1} с его номером", question, (part,), i
+                            f"Выдели факты из фрагмента {i + 1} с его номером",
+                            question,
+                            (part,),
+                            i,
+                            synthesize=True,
                         )
                         for i, part in enumerate(parts)
                     ]
                 )
                 answer = single(
-                    "Свяжи факты по порядку, убери повторы, укажи номера фрагментов", notes
+                    "Свяжи факты по порядку, убери повторы, укажи номера фрагментов",
+                    notes,
+                    synthesize=True,
                 )
             else:
                 roles = ("", "", "") if strategy == "vote" else ROLES

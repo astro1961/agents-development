@@ -217,3 +217,46 @@ class Archive:
             return
         self._saved = data
         LOG.info("archive_saved", extra={"rows": len(self.turns)})
+
+    def rewrite(self, turns: list[Turn]) -> None:
+        """Rewrite or remove the active archive file in place after forgetting entries."""
+        if not self.enabled:
+            return
+        if not self.id:
+            self.turns = list(turns)
+            self._cut = 0
+            return
+        path = self.path / f"{self.id}.md"
+        try:
+            with locked(self.path):
+                if read_md(path, _MAX_CHARS) != self._saved:
+                    raise MemoryErrorLocal("Файл изменён в другой сессии.")
+                if not turns:
+                    path.unlink(missing_ok=True)
+                    self.reset()
+                    LOG.info("archive_saved", extra={"rows": 0})
+                    return
+                cut = min(self._cut, len(turns) - 1)
+                data = f"# Диалог\n\nСжато вручную до пары {cut}"
+                data += (
+                    "".join(
+                        f"\n\n## Вопрос\n\n{_block(t.question)}\n\n## Ответ\n\n{_block(t.answer)}"
+                        for t in turns
+                    )
+                    + "\n"
+                )
+                if len(data) > _MAX_CHARS or len(turns) > _MAX_TURNS:
+                    raise MemoryErrorLocal("Достигнут предел файла.")
+                if SECRET.search(data):
+                    raise MemoryErrorLocal("Обнаружен возможный секрет.")
+                write_md(path, data)
+        except (OSError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, MemoryErrorLocal) else "Ошибка записи."
+            self.reset(private=True)
+            self.warning = f"{reason} Изменения не сохранены. До /new или /resume запись отключена."
+            LOG.warning("archive_write_failed")
+            return
+        self.turns = list(turns)
+        self._cut = cut
+        self._saved = data
+        LOG.info("archive_saved", extra={"rows": len(self.turns)})

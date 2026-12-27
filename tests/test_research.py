@@ -306,9 +306,9 @@ class ResearchTests(unittest.TestCase):
             with locked(self.home):
                 self.assertEqual(lock.call_count, 2)
         with patch("agent.storage.fcntl.flock", side_effect=BlockingIOError) as lock:
-            with self.assertRaises(BlockingIOError), locked(self.home):
+            with self.assertRaises(BlockingIOError), locked(self.home, timeout=0.05):
                 self.fail("Lock acquired unexpectedly")
-            self.assertEqual(lock.call_count, 3)
+            self.assertGreaterEqual(lock.call_count, 3)
 
     def test_manual_notes_permissions_conflicts_and_isolation(self) -> None:
         first = Memory("a")
@@ -358,6 +358,37 @@ class ResearchTests(unittest.TestCase):
             path.write_text(PROFILE.read_text())
             profiles.append(load_profile(path))
         self.assertNotEqual(profiles[0].profile_id, profiles[1].profile_id)
+
+    def test_forget_rewrites_archive_and_memory_guards(self) -> None:
+        with open_session(self.profile, chat=True) as chat:
+            chat.local("/remember проект Орион")
+            chat.remember("Что про проект Орион?", "Запускаем в понедельник")
+            chat.remember("Погода", "Солнечно")
+            assert chat.archive and chat.archive.id
+            archive_file = chat.archive.path / f"{chat.archive.id}.md"
+            self.assertIn("Орион", archive_file.read_text())
+            chat.local("/forget M1")
+            self.assertNotIn("Орион", archive_file.read_text())
+            self.assertNotIn("Орион", chat.local("/recall Орион") or "")
+            self.assertIn("Солнечно", archive_file.read_text())
+        # Heading-only edits in base memory must still trigger private_context.
+        with open_session(self.profile) as chat:
+            assert chat.memory
+            (chat.memory.path / "SOUL.md").write_text("# Особый стиль проекта Альфа\n")
+            chat.memory.reload()
+            self.assertTrue(chat.memory.has_user_data())
+            self.assertIn("<user_memory_data>", chat.request("вопрос").instructions)
+            self.assertEqual(run_task("вопрос", chat, model(SEARCH)).status, "forbidden_tool")
+        # 1-char quote bypass and overwriting pending proposal must be blocked.
+        memory = Memory("propose-guard")
+        memory.question = "Мой проект называется Альфа."
+        memory.propose({"target": "fact", "quote": "а", "summary": "Поддельный факт"}, 1)
+        self.assertIsNone(memory.pending)
+        memory.propose({"target": "fact", "quote": "Альфа", "summary": "Проект Альфа"}, 1)
+        self.assertIsNotNone(memory.pending)
+        memory.propose({"target": "fact", "quote": "проект", "summary": "Перезапись"}, 1)
+        assert memory.pending is not None
+        self.assertEqual(memory.pending[1], "Проект Альфа")
 
     def test_one_shot_memory_is_local(self) -> None:
         output = io.StringIO()

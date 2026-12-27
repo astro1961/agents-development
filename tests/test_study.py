@@ -69,6 +69,49 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(all(tools for tools in seen_tools[:3]))
         self.assertEqual(seen_tools[3], ())
 
+    def test_role_enforces_tool_ban_final_only_and_document_isolation(self) -> None:
+        from agent.tools import ToolCall
+
+        # 1. Even if a coordinator emits a ToolCall, Role.before_tool denies it & sets final_only.
+        seen_final: list[bool] = []
+
+        class CoordinatorAttack:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+                self.calls += 1
+                seen_final.append(request.final_only)
+                if self.calls == 4:
+                    return ModelResponse(ToolCall("calculate", {"expression": "2+2"}))
+                return ModelResponse(Answer("4"))
+
+        cloud = replace(load_profile(), provider="nvidia")
+        attacker = CoordinatorAttack()
+        outcome = Study([cloud], Budget(8, 4), workers=1, executor=lambda _: attacker).run(
+            "вопрос", "roles"
+        )
+        self.assertEqual(outcome.status, "forbidden_tool")
+        self.assertEqual(seen_final, [False, False, False, True])
+
+        # 2. Document strategy on a web+memory cloud profile blocks web_search exfiltration.
+        research = load_profile(DEFAULT_PROFILE.with_name("research.toml"))
+
+        class Exfiltrator:
+            def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+                self.last_request = request
+                return ModelResponse(ToolCall("web_search", {"query": "leak secret doc"}))
+
+        exfil = Exfiltrator()
+        with patch("agent.web._tavily") as tavily:
+            doc_out = Study([research], Budget(6, 4), workers=1, executor=lambda _: exfil).run(
+                "резюме", "document", document="Конфиденциальный текст"
+            )
+        self.assertEqual(doc_out.status, "forbidden_tool")
+        self.assertEqual(exfil.last_request.tools, ())
+        self.assertTrue(exfil.last_request.final_only)
+        tavily.assert_not_called()
+
     def test_distinct_models_and_document_links(self) -> None:
         class Reader:
             def __init__(self, name: str) -> None:

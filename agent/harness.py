@@ -66,14 +66,22 @@ class Session:
             return any(text.casefold() in s.casefold() for s in (turn.question, turn.answer))
 
         history = self._history
-        if not history.notes and not any(map(related, history.recent)):
+        archive_hit = bool(
+            self.archive and self.archive.enabled and any(map(related, self.archive.turns))
+        )
+        if not history.notes and not any(map(related, history.recent)) and not archive_hit:
             return
         recent = [t for t in history.recent if not related(t)]
-        self.clear_history()
+        kept_archive = (
+            [t for t in self.archive.turns if not related(t)]
+            if self.archive and self.archive.enabled
+            else []
+        )
+        self._history = History(self.profile.limits)
         self._history.recent = recent
-        if self.archive and self.archive.enabled and recent:
-            self.archive.turns = recent[:-1]
-            self.archive.save(recent[-1])
+        self.last_context_chars = 0
+        if self.archive and self.archive.enabled:
+            self.archive.rewrite(kept_archive)
 
     def clear_history(self) -> None:
         self._history = History(self.profile.limits)
@@ -128,9 +136,12 @@ class Session:
         return self.hooks.on_task_start(TaskContext(question))
 
     def allows_task_command(self, line: str) -> bool:
-        text = line.strip()
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            return False
+        head = parts[0].casefold()
         return any(
-            text.startswith(cmd + " ") and bool(text[len(cmd) :].strip())
+            head == cmd.casefold()
             for cap in self.capabilities.values()
             for cmd in cap.task_commands
         )
@@ -139,7 +150,7 @@ class Session:
         text = line.strip()
         if not text:
             return None
-        head = text.partition(" ")[0].casefold().rstrip(":,")
+        head = text.split(None, 1)[0].casefold().rstrip(":,")
         if text.startswith("/"):
             if self.allows_task_command(text):
                 return None
@@ -150,10 +161,13 @@ class Session:
 
     def local(self, line: str) -> str | None:
         """Handle explicit local actions without sending a prompt to a provider."""
-        command, _, arg = line.strip().partition(" ")
-        cmd = command.casefold()
+        parts = line.strip().split(None, 1)
+        if not parts:
+            return None
+        cmd = parts[0].casefold()
+        arg = parts[1].strip() if len(parts) > 1 else ""
         try:
-            if (result := self._dialogue(cmd, arg.strip())) is not None:
+            if (result := self._dialogue(cmd, arg)) is not None:
                 return result
         except (OSError, UnicodeError) as exc:
             LOG.error("archive_io_failed")

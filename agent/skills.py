@@ -20,13 +20,25 @@ class Skill:
     body: str
 
 
+_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
+
+
+def _safe_markdown(text: str) -> bool:
+    return all(c.isprintable() or c in "\n\t" for c in text)
+
+
 def _parse(folder: Path) -> Skill:
     """Only top-level name and description have meaning to the host."""
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError
-    text = read_md(folder / "SKILL.md", 4500)
+    text = read_md(folder / "SKILL.md", 4500).replace("\r\n", "\n").replace("\r", "\n")
     header, sep, body = text.partition("\n---\n")
-    if not header.startswith("---\n") or not sep or not 0 < len(body.strip()) <= 4000:
+    if (
+        not header.startswith("---\n")
+        or not sep
+        or not 0 < len(body.strip()) <= 4000
+        or not _safe_markdown(body)
+    ):
         raise ValueError
     fields: dict[str, str] = {}
     for line in header.splitlines()[1:]:
@@ -38,7 +50,7 @@ def _parse(folder: Path) -> Skill:
             raise ValueError
         if key not in {"name", "description"}:
             continue
-        if not value or key in fields:
+        if not value or value in _BLOCK_SCALARS or key in fields:
             raise ValueError
         if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
             value = value[1:-1].strip()
@@ -58,10 +70,15 @@ def _parse(folder: Path) -> Skill:
     if refs.is_symlink():
         raise ValueError
     parts = [body.strip()]
-    for ref in sorted(refs.glob("*.md"))[:4]:
-        text = read_md(ref, 2000).strip()
-        if text:
-            parts.append(text)
+    ref_files = sorted(refs.glob("*.md")) if refs.is_dir() else []
+    if len(ref_files) > 4:
+        raise ValueError
+    for ref in ref_files:
+        ref_text = read_md(ref, 2000).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if ref_text:
+            if not _safe_markdown(ref_text):
+                raise ValueError
+            parts.append(ref_text)
     return Skill(name, desc, "\n\n".join(parts))
 
 

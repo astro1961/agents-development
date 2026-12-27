@@ -23,16 +23,41 @@ if TYPE_CHECKING:
     from .core import Result
 
 
+def _executable_by_me(info: os.stat_result) -> bool:
+    uid = os.getuid()
+    if info.st_uid == uid:
+        return bool(info.st_mode & stat.S_IXUSR)
+    if info.st_gid == os.getgid() or info.st_gid in os.getgroups():
+        return bool(info.st_mode & stat.S_IXGRP)
+    return bool(info.st_mode & stat.S_IXOTH)
+
+
 def _trusted(path: Path, *, folder: bool = False) -> None:
-    info = path.lstat()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if folder else os.O_NONBLOCK)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("Untrusted hook") from exc
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
     kind = stat.S_ISDIR if folder else stat.S_ISREG
     if (
         not kind(info.st_mode)
+        or (not folder and info.st_nlink != 1)
         or info.st_uid not in (0, os.getuid())
         or info.st_mode & 0o022
-        or not os.access(path, os.X_OK)
+        or not _executable_by_me(info)
     ):
         raise ValueError("Untrusted hook")
+
+
+def _trusted_ancestors(folder: Path) -> None:
+    for ancestor in folder.resolve().parents:
+        info = ancestor.lstat()
+        if info.st_mode & 0o022 and not (info.st_mode & stat.S_ISVTX):
+            raise ValueError("Untrusted hook ancestor")
 
 
 def _exchange(program: Path, event: dict[str, object], timeout: float) -> object:
@@ -142,13 +167,11 @@ def external_hooks(profile: Profile) -> tuple[ExternalHook, ...]:
     if set(data) != {"hooks"} or not isinstance(rows, list) or not 1 <= len(rows) <= 8:
         raise ValueError("Invalid hooks.toml")
     folder = Path(os.environ.get("AGENT_HOOKS_DIR", ""))
-    if (
-        not folder.is_absolute()
-        or profile.bundle in folder.resolve().parents
-        or folder.resolve() == profile.bundle
-    ):
+    bundle = profile.bundle.resolve()
+    if not folder.is_absolute() or bundle in folder.resolve().parents or folder.resolve() == bundle:
         raise ValueError("Set a separate trusted hooks directory")
     _trusted(folder, folder=True)
+    _trusted_ancestors(folder)
     entries = []
     for row in rows:
         if not isinstance(row, dict) or row.keys() - {"name", "event", "tools", "timeout_ms"}:

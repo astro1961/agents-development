@@ -14,13 +14,14 @@ from .observability import LOG
 from .probe import Probe, Run, diff_runs
 from .providers import Answer, ProviderFailure, Request
 from .runtime import provider_for
-from .storage import SECRET, private_dir, read_md, write_md
+from .storage import has_secret, private_dir, read_md, write_md
 from .tools import ToolCall
 
 _ALLOWED = re.compile(
     r"(?:system|guardrails|tool_guidance/[A-Za-z0-9_-]+|memory/[\w-]+|"
     r"skills/[a-z0-9-]+/(?:SKILL|references/[\w-]+))\.md"
 )
+_RESERVED_MEMORY = frozenset({"memory/soul.md", "memory/user.md", "memory/memory.md"})
 _FIXED = re.compile(r"(?:harness|hooks|subagents/[a-z0-9-]+)\.toml")
 DEMO_TASK = "Вычисли сумму и произведение чисел 12 и 7."
 DEMO_BUNDLE = Path(__file__).resolve().parents[1] / "harnesses/assistant"
@@ -35,9 +36,10 @@ class Patch:
         if (
             not isinstance(self.file, str)
             or not _ALLOWED.fullmatch(self.file)
+            or self.file.casefold() in _RESERVED_MEMORY
             or not isinstance(self.text, str)
             or not 0 < len(self.text.strip()) <= 1500
-            or SECRET.search(self.text)
+            or has_secret(self.text)
             or any(not c.isprintable() and c not in "\n\t" for c in self.text)
         ):
             raise ValueError("Invalid Markdown patch")

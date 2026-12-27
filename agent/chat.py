@@ -302,12 +302,14 @@ def chat_loop(
         if not line:
             continue
         try:
-            command, _, arg = line.partition(" ")
-            if recovery and command == "/pending":
+            parts = line.split(None, 1)
+            command = parts[0] if parts else ""
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if recovery and command.casefold() == "/pending":
                 print(recovery.listing())
                 continue
-            if recovery and command == "/discard":
-                print(recovery.restore(arg.strip(), discard=True))
+            if recovery and command.casefold() == "/discard":
+                print(recovery.restore(arg, discard=True))
                 continue
             local = session.local(line)
         except OSError:

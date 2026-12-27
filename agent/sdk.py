@@ -175,6 +175,9 @@ class AgentService:
             raise ServiceError("unauthorized")
         return principal
 
+    def verify(self, credential: str) -> Grant:
+        return self._grant(credential)
+
     def usage(self, credential: str) -> dict[str, int]:
         user = self._grant(credential)
         with self._db() as db:

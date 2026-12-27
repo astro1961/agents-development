@@ -4,19 +4,20 @@ from pathlib import Path
 
 from .observability import LOG
 from .search import search_files
-from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
 from .storage import MemoryErrorLocal as MemoryErrorLocal
+from .storage import has_secret, locked, private_dir, profile_path, read_md, write_md
 from .tools import Arguments, InvalidArguments, Parameter, Tool, ToolSpec, text_arg
 
 _FILES = {"U": "USER.md", "M": "MEMORY.md"}
 _HEADERS = {"U": "# Предпочтения пользователя", "M": "# Факты и решения"}
+_SOUL_HEADER = "# Стиль общения"
 
 
 def _check(text: str) -> str:
     text = text.strip()
     if not text or len(text) > 500 or not text.isprintable():
         raise MemoryErrorLocal("Нужна одна строка длиной до 500 символов.")
-    if SECRET.search(text):
+    if has_secret(text):
         raise MemoryErrorLocal("Не сохраняю возможный секрет.")
     return text
 
@@ -60,10 +61,15 @@ class Memory:
     def context(self) -> str:
         return "\n".join([self.soul, *self.files.values()])
 
+    def data_context(self) -> str:
+        return "\n".join(self.files.values()).strip()
+
     def has_user_data(self) -> bool:
-        if self.entries():
+        if self.soul.strip() not in ("", _SOUL_HEADER):
             return True
-        return any(line.strip() and not line.startswith("#") for line in self.soul.splitlines())
+        return any(
+            content.strip() not in ("", _HEADERS[key]) for key, content in self.files.items()
+        )
 
     def entries(self) -> dict[str, tuple[str, int, str]]:
         result = {}
@@ -107,18 +113,25 @@ class Memory:
 
     def command(self, line: str) -> str | None:
         """Called for user input only, never for model replies or tool observations."""
-        cmd, _, rest = line.strip().partition(" ")
-        cmd = cmd.casefold().rstrip(":,")
+        parts = line.strip().split(None, 1)
+        if not parts:
+            return None
+        cmd = parts[0].casefold().rstrip(":,")
+        rest = parts[1].strip() if len(parts) > 1 else ""
         if cmd == "/memory":
             self.reload()
             return self.listing()
         if cmd in ("/remember", "запомни"):
             self.pending = None
-            area, _, message = rest.strip().partition(" ")
+            sub = rest.split(None, 1)
+            area = sub[0] if sub else ""
+            message = sub[1].strip() if len(sub) > 1 else ""
             key = {"user": "U", "fact": "M"}.get(area.casefold())
             return self._change(key or "M", message if key else rest)
         if cmd in ("/edit", "/forget"):
-            ident, _, text = rest.strip().partition(" ")
+            sub = rest.split(None, 1)
+            ident = sub[0] if sub else ""
+            text = sub[1].strip() if len(sub) > 1 else ""
             entry = self.entries().get(ident.upper())
             if not entry or (cmd == "/forget" and text):
                 raise MemoryErrorLocal("Укажите номер записи из /memory, например M1.")
@@ -131,16 +144,21 @@ class Memory:
             if not self.pending:
                 return "Нет предложения для подтверждения."
             key, proposal, _ = self.pending
-            self.pending = None
             if cmd == "/reject":
+                self.pending = None
                 return "Предложение отклонено."
-            return self._change(key, proposal)
+            result = self._change(key, proposal)
+            self.pending = None
+            return result
         return None
 
     def propose(self, args: Arguments, timeout: float) -> str:
+        if self.pending is not None:
+            return "Уже есть ожидающее предложение. Дождись подтверждения пользователя."
         key = {"user": "U", "fact": "M"}.get(text_arg(args, "target"))
         quote = text_arg(args, "quote").strip()
-        if not key or quote not in self.question:
+        question = self.question.strip()
+        if not key or quote not in self.question or (len(quote) < 4 and quote != question):
             return "Пропущено. Нужна точная цитата текущего сообщения пользователя."
         try:
             quote = _check(quote)
@@ -185,6 +203,7 @@ class Memory:
                             description="Краткая запись по цитате без домыслов", required=False
                         ),
                     },
+                    mutating=True,
                 ),
                 self.propose,
             ),

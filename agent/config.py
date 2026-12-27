@@ -46,7 +46,7 @@ class Model:
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip() or not self.name.isprintable():
             raise ValueError("name")
-        if type(self.max_tokens) is not int or self.max_tokens < 1:
+        if type(self.max_tokens) is not int or not 1 <= self.max_tokens <= 200_000:
             raise ValueError("max_tokens")
         if self.temperature is not None and (
             type(self.temperature) not in (int, float) or not 0 <= self.temperature <= 2
@@ -68,6 +68,20 @@ class Model:
             raise ValueError("api_key_env")
 
 
+_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
+    "max_steps": (1, 100),
+    "max_tool_calls": (0, 100),
+    "timeout_seconds": (1, 3600),
+    "max_result_chars": (1, 500_000),
+    "history_turns": (0, 100),
+    "history_chars": (0, 500_000),
+    "argument_retries": (0, 10),
+    "context_chars": (1, 2_000_000),
+    "learning_steps": (1, 100),
+    "max_total_tokens": (0, 10_000_000),
+}
+
+
 @dataclass(frozen=True)
 class Limits:
     max_steps: int = 4
@@ -84,19 +98,8 @@ class Limits:
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            minimum = (
-                1
-                if field.name
-                in {
-                    "max_steps",
-                    "timeout_seconds",
-                    "max_result_chars",
-                    "context_chars",
-                    "learning_steps",
-                }
-                else 0
-            )
-            if type(value) is not int or value < minimum:
+            minimum, maximum = _LIMIT_BOUNDS[field.name]
+            if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(field.name)
         if 0 < self.history_chars < 512:
             raise ValueError("history_chars")
@@ -146,8 +149,10 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         rules = read_md(bundle / "guardrails.md", 8000).strip()
         data["instructions"] = (system + "\n\n" + rules).strip()
     else:
-        with path.open("rb") as file:
-            data = tomllib.load(file)
+        raw = read_md(path, 32000)
+        if not raw:
+            raise ValueError("Invalid profile")
+        data = tomllib.loads(raw)
     provider = data.get("provider", "demo")
     instructions = data.get("instructions")
     names = data.get("tools")
