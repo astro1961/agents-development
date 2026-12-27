@@ -78,6 +78,7 @@ class Limits:
     history_chars: int = 0
     argument_retries: int = 0
     context_chars: int = 64000
+    learning_steps: int = 3
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -85,7 +86,13 @@ class Limits:
             minimum = (
                 1
                 if field.name
-                in {"max_steps", "timeout_seconds", "max_result_chars", "context_chars"}
+                in {
+                    "max_steps",
+                    "timeout_seconds",
+                    "max_result_chars",
+                    "context_chars",
+                    "learning_steps",
+                }
                 else 0
             )
             if type(value) is not int or value < minimum:

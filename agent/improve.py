@@ -2,6 +2,7 @@
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -188,6 +189,14 @@ def improve(
         "provider_error",
     }:
         return runs, {}
+    from .learning import Reflector
+
+    reflector = Reflector(exp.profile)
+    if editor and not lessons:
+        try:
+            lessons = reflector.relevant(exp.question, base)
+        except (OSError, ValueError, sqlite3.Error):
+            LOG.warning("experience_read_failed")
     proposals = draft or (
         propose(exp, base, editor, lessons) if editor else {"inv": INV, "dom": DOM}
     )
@@ -229,5 +238,9 @@ def improve(
         if not improved(base, final):
             return runs, {}
         compose(combined, exp.path / "Hprime" / "bundle", [])
+        try:
+            reflector.save(runs, eligible)
+        except (OSError, ValueError):
+            LOG.warning("experience_write_failed")
         LOG.info("composition_verified", extra={"rows": len(eligible)})
         return runs, eligible

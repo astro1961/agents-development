@@ -70,6 +70,8 @@ def run_task(
             ctx.responses[-1].finish_reason if ctx.responses else None,
             sum(r.reasoning_chars for r in ctx.responses),
         )
+        if session.archive and not session.archive.enabled:
+            ctx.flags.add("private")
         session.hooks.on_task_end(ctx, result)
         return result
 

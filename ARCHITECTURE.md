@@ -188,3 +188,12 @@ flowchart LR
     Replay -->|Подтверждено| Export[Hprime/bundle]
     Replay -->|Нет выигрыша| Baseline[Оставить H0]
 ```
+
+`learning.py` отделяет черновики от библиотеки подтверждённых фрагментов.
+
+```mermaid
+flowchart LR
+    LearningHook --> Staging -->|/probe| Probe
+    Probe --> Reflector --> Experience[EXPERIENCE.md и fragments]
+    Experience --> FTS5 --> Editor
+```

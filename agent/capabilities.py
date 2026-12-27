@@ -176,7 +176,14 @@ class Marketplace(Capability):
         return self._tools
 
 
+def _learning(profile: Profile, stack: ExitStack) -> Capability:
+    from .learning import Learning
+
+    return Learning(profile)
+
+
 BUILTINS: dict[str, Factory] = {
+    "learning": _learning,
     "basic": lambda profile, stack: Basic(),
     "web": WebCapability,
     "memory": MemoryCapability,
