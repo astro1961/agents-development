@@ -30,8 +30,20 @@ class Budget:
             reserved = 0
             if self.token_cap:
                 # shortcut: conservative byte estimate, use the model tokenizer when available.
-                estimate = len(json.dumps(payload(request), ensure_ascii=False).encode())
-                available = self.token_cap - self.charged - estimate
+                body = payload(request)
+                estimate = len(json.dumps(body, ensure_ascii=False).encode())
+                remaining = self.token_cap - self.charged
+                if request.history and estimate >= remaining:
+                    # Two JSON brackets cost as much as the separator after a pair.
+                    messages = body["messages"]
+                    costs = [
+                        len(json.dumps(messages[i : i + 2], ensure_ascii=False).encode())
+                        for i in range(1, 2 * len(request.history), 2)
+                    ]
+                    fixed = estimate - sum(costs)
+                    request, used = request.select_history(remaining - fixed - 1, costs)
+                    estimate = fixed + used
+                available = remaining - estimate
                 if available < 1:
                     raise ProviderFailure("budget_limit")
                 output = min(available, request.model.max_tokens)

@@ -1,6 +1,7 @@
 """Provider boundary. No transport or vendor-specific formats in the engine."""
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -36,6 +37,32 @@ class Request:
         default=None, repr=False, compare=False
     )
 
+    require_history: bool = False
+
+    def select_history(self, capacity: int, costs: list[int]) -> tuple["Request", int]:
+        """Preserve chronology. Prefer term overlap, then recent complete turns."""
+        if sum(costs) <= capacity:
+            return self, sum(costs)
+        if self.require_history:
+            raise ProviderFailure("context_limit")
+
+        def words(text: str) -> set[str]:
+            return set(re.findall(r"[^\W_]{3,}|[0-9]+", text.casefold()))
+
+        query = words(self.question)
+
+        def score(i: int) -> tuple[int, int]:
+            turn = self.history[i]
+            return len(query & words(turn.question + " " + turn.answer)), i
+
+        selected = []
+        used = 0
+        for i in sorted(range(len(costs)), key=score, reverse=True):
+            if used + costs[i] <= capacity:
+                selected.append(i)
+                used += costs[i]
+        return replace(self, history=tuple(self.history[i] for i in sorted(selected))), used
+
     def fit_context(self, limit: int) -> tuple["Request", int]:
         """Count model input characters after hooks. Drop only whole history pairs."""
         size = len(self.instructions) + len(self.question)
@@ -48,13 +75,9 @@ class Request:
             size += len(json.dumps(dict(call.arguments), ensure_ascii=False))
         if size > limit:
             raise ProviderFailure("context_limit")
-        for index in range(len(self.history) - 1, -1, -1):
-            pair = self.history[index]
-            length = len(pair.question) + len(pair.answer)
-            if size + length > limit:
-                return replace(self, history=self.history[index + 1 :]), size
-            size += length
-        return self, size
+        costs = [len(pair.question) + len(pair.answer) for pair in self.history]
+        fitted, used = self.select_history(limit - size, costs)
+        return fitted, size + used
 
 
 @dataclass(frozen=True)

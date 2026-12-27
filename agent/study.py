@@ -44,9 +44,8 @@ class Job:
 
 
 class Role(Hook):
-    def __init__(self, job: Job, limit: int) -> None:
+    def __init__(self, job: Job) -> None:
         self.job = job
-        self.limit = limit
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
         if not self.job.role:
@@ -61,10 +60,12 @@ class Role(Hook):
         if self.job.inputs:
             prior = Turn("Материалы для проверки", json.dumps(self.job.inputs, ensure_ascii=False))
             history = (prior, *history)
-        updated = replace(request, instructions=instructions, history=history)
-        if self.job.inputs and updated.fit_context(self.limit)[0].history != history:
-            raise ProviderFailure("context_limit")
-        return updated
+        return replace(
+            request,
+            instructions=instructions,
+            history=history,
+            require_history=bool(self.job.inputs),
+        )
 
 
 @dataclass
@@ -144,7 +145,7 @@ class Study:
             with (
                 TemporaryDirectory() as home,
                 isolated_home(Path(home)),
-                open_session(profile, hooks=[Role(job, profile.limits.context_chars)]) as session,
+                open_session(profile, hooks=[Role(job)]) as session,
             ):
                 result = run_task(job.question, session, self.executor(profile), budget=self.budget)
             return index, result
