@@ -54,7 +54,7 @@ flowchart TD
     DemoDB --> Reports["Reports одной компании"]
     Reports -->|Разрешённые отчёты| Registry
     Chat --> Engine
-    Nvidia -->|SSE| Chat
+    Compatible -->|SSE| Chat
     Context -->|Метрики решений| Chat
     Engine --> Context["TaskContext · бюджет и наблюдения"]
     Context --> Hooks
@@ -68,7 +68,8 @@ flowchart TD
     Engine -->|Request| Provider["providers.Provider"]
     Provider -->|ModelResponse| Engine
     Provider -.-> Demo["demo.DemoProvider"]
-    Provider -.-> Nvidia["nvidia.NVIDIAProvider"] --> NIM["NVIDIA NIM Chat Completions"]
+    Provider -.-> Compatible["OpenAICompatibleProvider"] --> API["Сервер Chat Completions"]
+    Compatible --> Nvidia["NVIDIAProvider"] --> NIM["NVIDIA NIM"]
     Engine -->|Проверенный вызов| Tool["tools.Tool"]
     Tool -->|Результат| Engine
     Engine -->|Result| CLI
@@ -82,7 +83,7 @@ flowchart TD
 | `__main__.py`, `cli.py` | Точка входа, журналирование запуска, выбор профиля, создание сессии и вывод результата |
 | `config.py`, `default.toml` | Загрузка одиночного TOML или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений и лимитов |
 | `chat.py` | Цикл prompt_toolkit, сессия, команды, безопасный вывод текста и статистика в памяти |
-| `nvidia.py`, `nvidia.toml` | Облачный профиль, настройки генерации, сборка пакетных вызовов из JSON и SSE, учёт токенов и причины остановки |
+| `nvidia.py`, `nvidia.toml`, `local.toml` | [Общий клиент Chat Completions](docs/adr/0012-compatible.md), настройки генерации, сборка пакетных вызовов из JSON и SSE, учёт токенов и причины остановки |
 | `harness.py` | Одна сессия на профиль, изолированная история завершённых задач и сборка запроса |
 | `skills.py`, `builtin_skills/` | Каталог SKILL.md и подключение инструкции к задаче по [ADR-0007](docs/adr/0007-skills.md) |
 | `conversation.py` | Архив диалога, восстановление и ограничение истории для модели |

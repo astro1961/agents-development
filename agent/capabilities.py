@@ -90,8 +90,8 @@ class MemoryCapability(Capability):
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
         self.memory = Memory(profile.profile_id, profile.folder("memory"))
-        if profile.provider == "nvidia":
-            self.hints += ("Профиль и загруженные заметки входят в запрос к NVIDIA.",)
+        if profile.provider != "demo":
+            self.hints += ("Профиль и загруженные заметки входят в запрос к модели.",)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.memory.tools()
@@ -167,7 +167,7 @@ class Marketplace(Capability):
         self.demo_query = local_query
         self.hints = (HINT,)
         if (
-            profile.provider == "nvidia"
+            profile.provider != "demo"
             and {"get_loss_makers", "get_unit_economics"} <= profile.tools
         ):
             self.hints += ("Спросите «Какой товар убыточен на Ozon за неделю? Разбери расходы».",)

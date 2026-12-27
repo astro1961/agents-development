@@ -1,0 +1,13 @@
+provider = "openai_compatible"
+instructions = "Отвечай кратко по-русски. Для арифметики используй calculate."
+tools = ["calculate"]
+
+[model]
+base_url = "http://127.0.0.1:11434/v1"
+name = "qwen3:4b"
+thinking = "auto"
+max_tokens = 2048
+
+[limits]
+timeout_seconds = 90
+argument_retries = 1

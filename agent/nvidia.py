@@ -1,12 +1,13 @@
-"""NVIDIA NIM Chat Completions adapter."""
+"""OpenAI-compatible Chat Completions transport and NVIDIA NIM defaults."""
 
 import json
+import os
 import time
 from collections.abc import Callable
-from http.client import HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from typing import Any
 
-from .config import DEFAULT_MODEL
+from .config import DEFAULT_MODEL, Model, endpoint
 from .observability import LOG
 from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
@@ -55,8 +56,13 @@ def payload(request: Request) -> dict[str, Any]:
         if request.final_only and model.final_thinking is not None
         else model.thinking
     )
-    if thinking is not None:
-        body["chat_template_kwargs"] = {"enable_thinking": thinking}
+    if thinking is not None and thinking != "auto":
+        if model.base_url is None:
+            body["chat_template_kwargs"] = {"enable_thinking": thinking not in (False, "off")}
+        else:
+            body["reasoning_effort"] = (
+                "none" if thinking in (False, "off") else "medium" if thinking is True else thinking
+            )
     if request.tools:
         body["tools"] = [
             {
@@ -110,7 +116,7 @@ def decode(raw: bytes, *, reasoning_chars: int = 0) -> ModelResponse:
         reason = choice["finish_reason"]
         reasoning_chars += _reasoning_size(message)
         if counts:
-            LOG.info("nvidia_usage", extra=counts)
+            LOG.info("model_usage", extra=counts)
         if reason == "length":
             return ModelResponse(None, counts, reason, reasoning_chars)
         calls = message.get("tool_calls")
@@ -199,30 +205,36 @@ def read_stream(
         raise ProviderFailure("invalid_response") from None
 
 
-class NVIDIAProvider:
+class OpenAICompatibleProvider:
     def __init__(
         self,
-        key: str,
+        base_url: str,
+        key: str = "",
         *,
         emit: Callable[[str], None] | None = None,
     ) -> None:
+        self.url = endpoint(base_url)
         self._key = key
         self.emit = emit
 
     def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         start = time.monotonic()
-        conn = HTTPSConnection("integrate.api.nvidia.com", timeout=timeout)
+        transport = HTTPSConnection if self.url.scheme == "https" else HTTPConnection
+        conn = transport(self.url.netloc, timeout=timeout)
+        headers = {"Content-Type": "application/json"}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
         status = 0
-        LOG.info("nvidia_request")
+        LOG.info("model_request")
         try:
             body = payload(request)
             if self.emit:
                 body.update(stream=True, stream_options={"include_usage": True})
             conn.request(
                 "POST",
-                "/v1/chat/completions",
+                self.url.path.rstrip("/") + "/chat/completions",
                 json.dumps(body).encode(),
-                {"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
+                headers,
             )
             response = conn.getresponse()
             status = response.status
@@ -243,6 +255,22 @@ class NVIDIAProvider:
         finally:
             conn.close()
             LOG.info(
-                "nvidia_finished",
+                "model_finished",
                 extra={"status": status, "duration_ms": int((time.monotonic() - start) * 1000)},
             )
+
+
+class NVIDIAProvider(OpenAICompatibleProvider):
+    def __init__(self, key: str, *, emit: Callable[[str], None] | None = None) -> None:
+        super().__init__("https://integrate.api.nvidia.com/v1", key, emit=emit)
+
+
+def compatible_provider(
+    model: Model, *, emit: Callable[[str], None] | None = None
+) -> OpenAICompatibleProvider | None:
+    if not model.base_url:
+        raise ValueError("Missing base_url")
+    key = os.environ.get(model.api_key_env, "").strip() if model.api_key_env else ""
+    if model.api_key_env and not key:
+        return None
+    return OpenAICompatibleProvider(model.base_url, key, emit=emit)

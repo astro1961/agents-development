@@ -40,7 +40,7 @@ class Session:
         features: list[Hook] = []
         if os.environ.get("AGENT_TRACE") == "1":
             features.append(TraceHook(profile.profile_id, self.tools))
-        if profile.provider == "nvidia":
+        if profile.provider != "demo":
             features.append(DateHook())
         for capability in self.capabilities.values():
             features.extend(capability.hooks())

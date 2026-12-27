@@ -28,7 +28,7 @@ from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
 from .memory import MemoryErrorLocal
-from .nvidia import NVIDIAProvider
+from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG
 from .providers import Observation, Provider, Request
 from .runtime import open_session
@@ -128,7 +128,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
 
 def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -> int:
     profile = session.profile
-    cloud = profile.provider == "nvidia"
+    cloud = profile.provider != "demo"
     model = profile.model.name if cloud else "DemoProvider"
     commands = COMMANDS.copy()
     for capability in session.capabilities.values():
@@ -210,12 +210,19 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
 
     provider: Provider = DemoProvider()
     if cloud:
-        key = api_key()
-        if not key:
+        transforms = any(type(h).after_model is not Hook.after_model for h in session.hooks.entries)
+        stream = None if transforms else emit
+        remote: Provider | None
+        if profile.provider == "nvidia":
+            key = api_key()
+            remote = NVIDIAProvider(key, emit=stream) if key else None
+        else:
+            remote = compatible_provider(profile.model, emit=stream)
+        if remote is None:
+            LOG.warning("missing_key")
             print(errors["missing_key"], file=sys.stderr)
             return 1
-        transforms = any(type(h).after_model is not Hook.after_model for h in session.hooks.entries)
-        provider = NVIDIAProvider(key, emit=None if transforms else emit)
+        provider = remote
     tty = sys.stdin.isatty() and sys.stdout.isatty()
 
     def editor() -> PromptSession[str] | None:
@@ -262,7 +269,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
     if profile.limits.history_chars:
         print("  Контекст · /context   /compact")
     if cloud:
-        print("  Сообщения и результаты инструментов отправляются NVIDIA.")
+        target = profile.model.base_url or "NVIDIA"
+        print(f"  Сообщения и результаты инструментов отправляются {target}.")
     while True:
         try:
             if demo and (not tty or step == 0):

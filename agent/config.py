@@ -5,6 +5,7 @@ import re
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
+from urllib.parse import SplitResult, urlsplit
 
 from .storage import read_md
 
@@ -12,13 +13,35 @@ DEFAULT_PROFILE = Path(__file__).with_name("default.toml")
 DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
+def endpoint(base_url: str) -> SplitResult:
+    if (
+        not isinstance(base_url, str)
+        or not base_url.isascii()
+        or not base_url.isprintable()
+        or re.search(r"[\s\\?#]", base_url)
+    ):
+        raise ValueError("base_url")
+    url = urlsplit(base_url)
+    if (
+        not url.hostname
+        or url.username is not None
+        or url.port == 0
+        or url.scheme not in ("http", "https")
+        or (url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"))
+    ):
+        raise ValueError("base_url")
+    return url
+
+
 @dataclass(frozen=True)
 class Model:
     name: str = DEFAULT_MODEL
     max_tokens: int = 2048
     temperature: float | None = None
-    thinking: bool | None = None
-    final_thinking: bool | None = None
+    thinking: str | bool | None = None
+    final_thinking: str | bool | None = None
+    base_url: str | None = None
+    api_key_env: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip() or not self.name.isprintable():
@@ -29,8 +52,20 @@ class Model:
             type(self.temperature) not in (int, float) or not 0 <= self.temperature <= 2
         ):
             raise ValueError("temperature")
-        if any(v is not None and type(v) is not bool for v in (self.thinking, self.final_thinking)):
-            raise ValueError("thinking")
+        for level in (self.thinking, self.final_thinking):
+            if (
+                level is not None
+                and type(level) is not bool
+                and level not in ("auto", "off", "low", "medium", "high")
+            ):
+                raise ValueError("thinking")
+        if self.base_url is not None:
+            endpoint(self.base_url)
+        if self.api_key_env is not None and (
+            not isinstance(self.api_key_env, str)
+            or not re.fullmatch("[A-Za-z_][A-Za-z_0-9]*", self.api_key_env)
+        ):
+            raise ValueError("api_key_env")
 
 
 @dataclass(frozen=True)
@@ -128,7 +163,9 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         or not isinstance(groups, list)
         or any(not isinstance(g, str) or not g for g in groups)
         or len(set(groups)) != len(groups)
-        or provider not in ("demo", "nvidia")
+        or provider not in ("demo", "nvidia", "openai_compatible")
+        or (provider == "openai_compatible" and not {"base_url", "name"} <= model.keys())
+        or (provider != "openai_compatible" and {"base_url", "api_key_env"} & model.keys())
         or not isinstance(instructions, str)
         or not instructions.strip()
         or not isinstance(names, list)

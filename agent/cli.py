@@ -15,7 +15,7 @@ from .core import Result, run_task
 from .demo import DemoProvider
 from .harness import Session
 from .memory import MemoryErrorLocal
-from .nvidia import NVIDIAProvider
+from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG, logging_session
 from .providers import Provider
 from .runtime import open_session
@@ -24,9 +24,9 @@ _ERRORS = {
     "web_unavailable": "Поиск недоступен. Проверьте tavily-search и доступ к Tavily.",
     "invalid_citations": "Не получилось проверить ссылки в ответе. Повторите запрос.",
     "memory_error": "Проверьте команду памяти, содержимое файлов и права доступа.",
-    "missing_key": "Задайте NVIDIA_API_KEY в окружении.",
-    "auth_error": "NVIDIA отклонила ключ или доступ к модели.",
-    "rate_limit": "Достигнут лимит запросов NVIDIA.",
+    "missing_key": "Задайте ключ модели в окружении (NVIDIA_API_KEY или model.api_key_env).",
+    "auth_error": "Провайдер отклонил ключ или доступ к модели.",
+    "rate_limit": "Достигнут лимит запросов к модели.",
     "usage_error": "Проверьте аргументы запуска через --help.",
     "config_error": "Проверьте профиль TOML и AGENT_LOG_LEVEL.",
     "log_error": "Не удалось открыть локальный журнал.",
@@ -109,6 +109,12 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
             LOG.warning("missing_key")
             return Result("missing_key", None, 0, 0, 0)
         provider = NVIDIAProvider(key)
+    elif session.profile.provider == "openai_compatible":
+        remote = compatible_provider(session.profile.model)
+        if remote is None:
+            LOG.warning("missing_key")
+            return Result("missing_key", None, 0, 0, 0)
+        provider = remote
     return run_task(task, session, provider)
 
 
