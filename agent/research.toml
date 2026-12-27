@@ -38,3 +38,4 @@ timeout_seconds = 120
 max_result_chars = 5500
 history_turns = 4
 history_chars = 12000
+context_chars = 64000

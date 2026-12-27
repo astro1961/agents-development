@@ -1,7 +1,8 @@
 """Provider boundary. No transport or vendor-specific formats in the engine."""
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from .config import Model
@@ -34,6 +35,26 @@ class Request:
     demo_query: Callable[[str], "Answer | ToolCall"] | None = field(
         default=None, repr=False, compare=False
     )
+
+    def fit_context(self, limit: int) -> tuple["Request", int]:
+        """Count model input characters after hooks. Drop only whole history pairs."""
+        size = len(self.instructions) + len(self.question)
+        for tool in self.tools:
+            size += len(tool.name) + len(tool.description)
+            size += len(json.dumps(tool.schema(), ensure_ascii=False))
+        for item in self.observations:
+            call = item.call
+            size += len(call.name) + len(call.call_id or "") + len(item.result)
+            size += len(json.dumps(dict(call.arguments), ensure_ascii=False))
+        if size > limit:
+            raise ProviderFailure("context_limit")
+        for index in range(len(self.history) - 1, -1, -1):
+            pair = self.history[index]
+            length = len(pair.question) + len(pair.answer)
+            if size + length > limit:
+                return replace(self, history=self.history[index + 1 :]), size
+            size += length
+        return self, size
 
 
 @dataclass(frozen=True)

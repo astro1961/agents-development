@@ -29,6 +29,7 @@ class Session:
         self._registry = registry
         self._tools = registry.allowed(profile.tools)
         self._history = History(profile.limits)
+        self.last_context_chars = 0
         self.archive = archive
         self.capabilities = dict(capabilities or {})
         # Preserve the Python accessors used by clients of the original three toolsets.
@@ -62,6 +63,7 @@ class Session:
 
     def clear_history(self) -> None:
         self._history = History(self.profile.limits)
+        self.last_context_chars = 0
         if self.archive:
             self.archive.reset(private=not self.archive.enabled)
 
@@ -69,6 +71,7 @@ class Session:
         for capability in self.capabilities.values():
             capability.reset()
         self._history = History(self.profile.limits)
+        self.last_context_chars = 0
         if self.archive:
             self.archive.reset(private=private)
         self.hooks.on_session_reset()
@@ -98,6 +101,7 @@ class Session:
             for capability in self.capabilities.values():
                 capability.reset()
             self._history = self.archive.resume(arg, self.profile.limits)
+            self.last_context_chars = 0
             self.hooks.on_session_reset()
             last = self.archive.turns[-1]
             return (
@@ -129,6 +133,8 @@ class Session:
             info = (
                 f"Диалогов: {self.history_size}/{self.profile.limits.history_turns}"
                 f" · инструментов: {len(self.tools)}"
+                f"\nПоследний запрос: {self.last_context_chars}/"
+                f"{self.profile.limits.context_chars} симв."
             )
             if limit := self.profile.limits.history_chars:
                 info += (
@@ -171,7 +177,11 @@ class Session:
                 (cap.demo_query for cap in self.capabilities.values() if cap.demo_query), None
             ),
         )
-        return self.hooks.before_model(ctx, request)
+        ready = self.hooks.before_model(ctx, request)
+        fitted, self.last_context_chars = ready.fit_context(self.profile.limits.context_chars)
+        if len(fitted.history) < len(ready.history):
+            LOG.info("context_trimmed", extra={"rows": len(ready.history) - len(fitted.history)})
+        return fitted
 
     def authorize(self, name: str) -> None:
         self._registry.authorize(name, self.profile.tools)
