@@ -40,6 +40,10 @@ class StudyTests(unittest.TestCase):
     def test_no_consensus_and_verifier(self) -> None:
         self.assertIsNone(consensus(["yes", "no", "unknown"]))
         self.assertEqual(consensus([" A ", "a", "b"]), " A ")
+        self.assertEqual(
+            consensus(["У Кати **33** яблока.", "У Кати 33 яблока", "Ответ 42"]),
+            "У Кати **33** яблока.",
+        )
         output = Study([load_profile()], Budget(15, 8)).run(
             "2+3", "tree", verify=lambda a: a == "5"
         )
@@ -47,6 +51,23 @@ class StudyTests(unittest.TestCase):
         failed = Study([load_profile()], Budget(15, 8)).run("2+3", "graph", verify=lambda a: False)
         self.assertEqual(failed.status, "verification_failed")
         self.assertIsNone(failed.answer)
+
+    def test_roles_coordinator_disables_tools_for_non_demo_profiles(self) -> None:
+        seen_tools: list[tuple[str, ...]] = []
+
+        class Stub:
+            def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+                seen_tools.append(tuple(t.name for t in request.tools))
+                return ModelResponse(Answer("33"))
+
+        cloud_profile = replace(load_profile(), provider="nvidia")
+        outcome = Study([cloud_profile], Budget(8, 4), workers=1, executor=lambda _: Stub()).run(
+            "вопрос", "roles"
+        )
+        self.assertEqual((outcome.status, outcome.answer), ("ok", "33"))
+        self.assertEqual(len(seen_tools), 4)
+        self.assertTrue(all(tools for tools in seen_tools[:3]))
+        self.assertEqual(seen_tools[3], ())
 
     def test_distinct_models_and_document_links(self) -> None:
         class Reader:
