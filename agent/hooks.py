@@ -14,6 +14,15 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class Attempt:
+    step: int
+    started_ms: int
+    call: ToolCall | None
+    status: str = ""
+    duration_ms: int = 0
+
+
+@dataclass
 class TaskContext:
     question: str
     started: float = field(default_factory=time.monotonic)
@@ -27,6 +36,17 @@ class TaskContext:
     final_only: bool = False
     flags: set[str] = field(default_factory=set)
     declined: set[str] = field(default_factory=set)
+    attempts: list[Attempt] | None = None
+
+    def start_attempt(self, call: ToolCall | None = None) -> None:
+        if self.attempts is not None:
+            self.attempts.append(Attempt(self.step, self.duration_ms, call))
+
+    def end_attempt(self, status: str = "ok") -> None:
+        if self.attempts:
+            attempt = self.attempts[-1]
+            attempt.status = status
+            attempt.duration_ms = self.duration_ms - attempt.started_ms
 
     @property
     def remaining_s(self) -> float:

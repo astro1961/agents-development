@@ -50,6 +50,7 @@ class EventFormatter(logging.Formatter):
         }
         for key in (
             "status",
+            "trace_id",
             "steps",
             "tool_calls",
             "duration_ms",

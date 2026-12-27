@@ -1,5 +1,6 @@
 """Bind profile permissions, memory and current task evidence to one session."""
 
+import os
 from collections.abc import Mapping, Sequence
 
 from .capabilities import Capability
@@ -11,6 +12,7 @@ from .policies import ApprovalHook, DateHook, Telemetry
 from .providers import Observation, Request, Turn
 from .storage import MemoryErrorLocal
 from .tools import Registry, Tool, ToolCall, ToolSpec
+from .trace import TraceHook
 
 
 class Session:
@@ -36,6 +38,8 @@ class Session:
         if profile.confirm_tools - profile.tools:
             raise ValueError("Unknown tool for approval")
         features: list[Hook] = []
+        if os.environ.get("AGENT_TRACE") == "1":
+            features.append(TraceHook(profile.profile_id, self.tools))
         if profile.provider == "nvidia":
             features.append(DateHook())
         for capability in self.capabilities.values():

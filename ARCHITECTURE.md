@@ -57,6 +57,7 @@ flowchart TD
     Context -->|Метрики решений| Chat
     Engine --> Context["TaskContext · бюджет и наблюдения"]
     Context --> Hooks
+    Hooks -->|AGENT_TRACE=1| Trace["trace.TraceHook"] --> Run["runs/id/trajectory.json"]
     Hooks -->|after_tool| Chat
     CLI --> Engine["core.run_task"]
     Engine -->|Контекст и права| Session
@@ -96,6 +97,7 @@ flowchart TD
 | `research.toml` | Наборы web и memory, калькулятор и лимиты исследования |
 | `marketplace/store.py`, `marketplace/sample.py` | Контракт снимка, две учебные витрины, SQLite и выборки по компании |
 | `marketplace/analytics.py`, `marketplace/tools.py` | Оборот, маржинальная прибыль, расходы по артикулам, запасы и привязка отчётов к реестру |
+| `trace.py` | Отбор безопасных метаданных попыток и сохранение траектории задачи в каталоге профиля |
 | `observability.py` | Формат событий, права и ротация журнала приложения |
 
 ## Как проходит запрос «вакансии Python»

@@ -81,6 +81,7 @@ def run_task(
 
     def invoke(call: ToolCall, group: int | None) -> bool:
         nonlocal phase
+        ctx.start_attempt(call)
         phase = "tool"
         try:
             session.authorize(call.name)
@@ -97,12 +98,14 @@ def run_task(
         if isinstance(verdict, Deny):
             if verdict.terminal:
                 raise ToolFailure("forbidden_tool")
+            ctx.end_attempt("declined")
             ctx.declined.add(call.name)
             ctx.observations += (
                 Observation(call, verdict.reason[: limits.max_result_chars], group, error=True),
             )
             return False
         if isinstance(verdict, FinishTools):
+            ctx.end_attempt("synthesize")
             return True
         phase = "tool"
         tool = session.resolve(call)
@@ -133,6 +136,7 @@ def run_task(
             raise ToolFailure("result_too_large")
         if observation in ctx.observations:
             raise ToolFailure("no_progress")
+        ctx.end_attempt("cached" if ctx.cached else "ok")
         ctx.observations += (observation,)
         return False
 
@@ -151,6 +155,7 @@ def run_task(
                 phase = "provider"
                 timeout = remaining()
                 ctx.step += 1
+                ctx.start_attempt()
                 LOG.debug("provider_call", extra={"steps": ctx.step})
                 response = provider.complete(request, timeout=timeout)
                 if not isinstance(response, ModelResponse):
@@ -173,6 +178,7 @@ def run_task(
                 phase = "hook"
                 decision = session.hooks.after_model(ctx, raw, last=ctx.step == limits.max_steps)
                 remaining()
+                ctx.end_attempt("retry" if decision is None else "ok")
                 if decision is None:
                     continue
                 reply = decision
@@ -207,6 +213,7 @@ def run_task(
                         or ctx.tool_calls >= limits.max_tool_calls
                     ):
                         return finish("invalid_arguments")
+                    ctx.end_attempt("invalid_arguments")
                     repairs += 1
                     LOG.warning("tool_arguments_retry")
                     hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
