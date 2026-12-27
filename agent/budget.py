@@ -26,11 +26,13 @@ class Budget:
         with self._lock:
             self._stopped = self._stopped or status
 
-    def model(self, request: Request, limit: int = 0) -> tuple[Request, int]:
+    def model(
+        self, request: Request, limit: int = 0, *, step_reserved: bool = False
+    ) -> tuple[Request, int]:
         with self._lock:
             if self._stopped:
                 raise ProviderFailure(self._stopped)
-            if not self.steps:
+            if not step_reserved and not self.steps:
                 raise ProviderFailure("budget_limit")
             if limit:
                 self.token_cap = min(self.token_cap or limit, limit)
@@ -57,7 +59,8 @@ class Budget:
                 request = replace(request, model=replace(request.model, max_tokens=output))
                 reserved = estimate + output
                 self.charged += reserved
-            self.steps -= 1
+            if not step_reserved:
+                self.steps -= 1
             return request, reserved
 
     def settle(self, reserved: int, usage: dict[str, int]) -> None:
@@ -67,6 +70,27 @@ class Budget:
         if type(total) is int and total > 0:
             with self._lock:
                 self.charged += total - reserved
+
+    def reserve_batch(self, count: int, *, need_step: bool = True) -> None:
+        with self._lock:
+            if self._stopped:
+                raise ProviderFailure(self._stopped)
+            if count < 0:
+                raise ValueError("Invalid batch count")
+            if (need_step and self.steps < 1) or self.calls < count:
+                raise ProviderFailure("budget_limit")
+            self.calls -= count
+            if need_step:
+                self.steps -= 1
+
+    def refund_tools(self, count: int) -> None:
+        if count > 0:
+            with self._lock:
+                self.calls += count
+
+    def refund_step(self) -> None:
+        with self._lock:
+            self.steps += 1
 
     def reserve_tool(self) -> None:
         with self._lock:

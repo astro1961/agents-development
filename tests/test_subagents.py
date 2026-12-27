@@ -31,7 +31,9 @@ class DelegateTests(unittest.TestCase):
             self.assertEqual(result.answer, "84")
             self.assertEqual(session.history_size, 1)
             limited = run_task(question, session, DemoProvider(), budget=Budget(2, 2))
-            self.assertEqual((limited.status, limited.steps), ("budget_limit", 2))
+            self.assertEqual(
+                (limited.status, limited.steps, limited.tool_calls), ("budget_limit", 1, 1)
+            )
             self.assertEqual(
                 run_task(question, session, DemoProvider(), budget=Budget(5, 1)).status,
                 "budget_limit",

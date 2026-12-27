@@ -61,9 +61,15 @@ class ToolSpec:
     name: str
     description: str
     parameters: Mapping[str, Parameter]
+    mutating: bool
 
     def __init__(
-        self, name: str, description: str, parameters: Mapping[str, Parameter] | tuple[str, ...]
+        self,
+        name: str,
+        description: str,
+        parameters: Mapping[str, Parameter] | tuple[str, ...],
+        *,
+        mutating: bool = False,
     ) -> None:
         # A tuple of names remains shorthand for required strings.
         fields = (
@@ -71,14 +77,19 @@ class ToolSpec:
             if isinstance(parameters, tuple)
             else dict(parameters)
         )
-        if len(fields) != len(parameters) or any(
-            not isinstance(k, str) or not k.strip() or not isinstance(p, Parameter)
-            for k, p in fields.items()
+        if (
+            len(fields) != len(parameters)
+            or type(mutating) is not bool
+            or any(
+                not isinstance(k, str) or not k.strip() or not isinstance(p, Parameter)
+                for k, p in fields.items()
+            )
         ):
             raise ValueError("Invalid tool schema")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "parameters", MappingProxyType(fields))
+        object.__setattr__(self, "mutating", mutating)
 
     def schema(self) -> dict[str, object]:
         return {

@@ -63,6 +63,8 @@ def run_task(
     execution = Execution(session, ctx, provider, budget)
     repairs = 0
     phase = "hook"
+    step_reserved = False
+    reserved_calls = 0
 
     def remaining() -> float:
         seconds = ctx.remaining_s
@@ -104,7 +106,7 @@ def run_task(
             ctx.deadline += time.monotonic() - start
 
     def invoke(call: ToolCall, group: int | None) -> bool:
-        nonlocal phase
+        nonlocal phase, reserved_calls
         ctx.start_attempt(call)
         phase = "tool"
         try:
@@ -140,17 +142,21 @@ def run_task(
             remaining()
         else:
             phase = "tool"
+            if tool.spec.mutating and any(
+                not obs.error and obs.call == call for obs in ctx.observations
+            ):
+                raise ToolFailure("no_progress")
             LOG.debug("tool_call", extra={"tool_calls": ctx.tool_calls + 1})
             timeout = remaining()
             if ctx.tool_calls >= limits.max_tool_calls:
                 raise ToolFailure("tool_limit")
-            budget.reserve_tool()
+            reserved_calls -= 1
             ctx.tool_calls += 1
             token = active.set(execution)
             try:
                 text = tool.execute(call.arguments, timeout)
             except InvalidArguments:
-                budget.refund_tool()
+                reserved_calls += 1
                 ctx.tool_calls -= 1
                 raise
             finally:
@@ -185,7 +191,10 @@ def run_task(
                 request = session.request(ctx)
                 phase = "provider"
                 timeout = remaining()
-                request, reserved = budget.model(request, limits.max_total_tokens)
+                request, reserved = budget.model(
+                    request, limits.max_total_tokens, step_reserved=step_reserved
+                )
+                step_reserved = False
                 ctx.step += 1
                 ctx.start_attempt()
                 LOG.debug("provider_call", extra={"steps": ctx.step})
@@ -241,28 +250,35 @@ def run_task(
                 return finish("step_limit")
             if len(batch) > limits.max_tool_calls - ctx.tool_calls:
                 return finish("tool_limit")
+            budget.reserve_batch(len(batch), need_step=True)
+            reserved_calls = len(batch)
+            step_reserved = True
             group = ctx.step if len(batch) > 1 else None
-            for call in batch:
-                try:
-                    if invoke(call, group):
-                        ctx.final_only = True
-                        break
-                except InvalidArguments as exc:
-                    if (
-                        phase != "tool"
-                        or isinstance(exc, RejectedArguments)
-                        or repairs >= limits.argument_retries
-                        or ctx.total_steps + 1 >= limits.max_steps
-                        or ctx.tool_calls >= limits.max_tool_calls
-                    ):
-                        return finish("invalid_arguments")
-                    ctx.end_attempt("invalid_arguments")
-                    repairs += 1
-                    LOG.warning("tool_arguments_retry")
-                    hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
-                    ctx.observations += (
-                        Observation(call, hint[: limits.max_result_chars], group, error=True),
-                    )
+            try:
+                for call in batch:
+                    try:
+                        if invoke(call, group):
+                            ctx.final_only = True
+                            break
+                    except InvalidArguments as exc:
+                        if (
+                            phase != "tool"
+                            or isinstance(exc, RejectedArguments)
+                            or repairs >= limits.argument_retries
+                            or ctx.total_steps + 1 >= limits.max_steps
+                            or ctx.tool_calls >= limits.max_tool_calls
+                        ):
+                            return finish("invalid_arguments")
+                        ctx.end_attempt("invalid_arguments")
+                        repairs += 1
+                        LOG.warning("tool_arguments_retry")
+                        hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                        ctx.observations += (
+                            Observation(call, hint[: limits.max_result_chars], group, error=True),
+                        )
+            finally:
+                budget.refund_tools(reserved_calls)
+                reserved_calls = 0
     except (ProviderFailure, ToolFailure) as exc:
         return finish(public_status(exc.status))
     except InvalidArguments:
@@ -275,4 +291,8 @@ def run_task(
         # Third-party exceptions can contain credentials or request bodies.
         LOG.error("call_failed", extra={"status": phase + "_error"})
         return finish(phase + "_error")
+    finally:
+        budget.refund_tools(reserved_calls)
+        if step_reserved:
+            budget.refund_step()
     return finish("step_limit")

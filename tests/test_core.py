@@ -5,14 +5,14 @@ from agent.config import Limits, Profile, load_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider, demo_registry
 from agent.harness import Session
-from agent.providers import Answer, ModelResponse, Request, Turn
+from agent.providers import Answer, Decision, ModelResponse, Request, Turn
 from agent.tools import Registry, Tool, ToolCall, ToolSpec
 
 CALL = ToolCall("lookup", {"query": "example"})
 
 
 class Script:
-    def __init__(self, *replies: Answer | ToolCall) -> None:
+    def __init__(self, *replies: Decision) -> None:
         self.replies = iter(replies)
         self.requests: list[Request] = []
         self.timeouts: list[float] = []
@@ -95,6 +95,34 @@ class EngineTests(unittest.TestCase):
                 result = run_task("x", session, Script(CALL))
                 self.assertEqual((result.status, result.steps, result.tool_calls), (expected, 1, 0))
         self.execute.assert_not_called()
+
+    def test_shared_budget_atomically_reserves_step_and_full_batch(self) -> None:
+        from agent.budget import Budget
+        from agent.providers import ToolBatch
+
+        # Shared budget has only 1 step -> step 1 runs model, tool call blocked before execute.
+        low_steps = Budget(steps=1, calls=4)
+        res = run_task("x", self.session, Script(CALL), budget=low_steps)
+        self.assertEqual((res.status, res.steps, res.tool_calls), ("budget_limit", 1, 0))
+        self.assertEqual((low_steps.steps, low_steps.calls), (0, 4))
+        self.execute.assert_not_called()
+
+        # Shared budget has only 1 call slot, batch has 2 calls -> 0 executions, slot preserved.
+        other = ToolCall("lookup", {"query": "other"})
+        low_calls = Budget(steps=4, calls=1)
+        res_batch = run_task("x", self.session, Script(ToolBatch((CALL, other))), budget=low_calls)
+        self.assertEqual((res_batch.status, res_batch.tool_calls), ("budget_limit", 0))
+        self.assertEqual((low_calls.steps, low_calls.calls), (3, 1))
+        self.execute.assert_not_called()
+
+    def test_mutating_tool_blocks_duplicate_call_before_second_execute(self) -> None:
+        writer = Mock(return_value="created")
+        tool = Tool(ToolSpec("write", "Create item", ("id",), mutating=True), writer)
+        session = Session(Profile("test", frozenset({"write"}), Limits()), Registry(tool))
+        call = ToolCall("write", {"id": "op-1"})
+        res = run_task("x", session, Script(call, call, Answer("ok")))
+        self.assertEqual((res.status, res.tool_calls), ("no_progress", 1))
+        writer.assert_called_once()
 
     def test_repeated_result_stops_loop_but_changed_result_can_continue(self) -> None:
         result = run_task("x", self.session, Script(CALL, CALL))
