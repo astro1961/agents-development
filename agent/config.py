@@ -117,6 +117,7 @@ class Profile:
     model: Model = Model()
     confirm_tools: frozenset[str] = frozenset()
     bundle: Path | None = None
+    workspace: Path | None = None
 
     def folder(self, name: str) -> Path | None:
         if not self.bundle:

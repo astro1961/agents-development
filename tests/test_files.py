@@ -1,0 +1,425 @@
+import html
+import io
+import json
+import os
+import unittest
+import zipfile
+from contextlib import chdir
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from agent.config import load_profile
+from agent.core import run_task
+from agent.files import MAX_READ_BYTES, Workspace
+from agent.observability import LOG_PATH
+from agent.providers import Answer
+from agent.runtime import open_session
+from agent.tables import Tables, parse_decimal, sanitize_csv_cell
+from agent.tools import RejectedArguments, ToolCall
+
+WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "workspace.toml"
+
+
+def _build_xlsx(
+    sheets: dict[str, list[list[object]]],
+    *,
+    shared_strings: list[str] | None = None,
+    raw_override: dict[str, bytes] | None = None,
+) -> bytes:
+    buf = io.BytesIO()
+    ss = list(shared_strings or [])
+    ss_index = {s: i for i, s in enumerate(ss)}
+
+    def intern(text: str) -> int:
+        if text not in ss_index:
+            ss_index[text] = len(ss)
+            ss.append(text)
+        return ss_index[text]
+
+    def col_letter(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(ord("A") + rem) + out
+        return out
+
+    sheet_entries: list[tuple[str, str, bytes]] = []
+    for s_idx, (name, rows) in enumerate(sheets.items(), start=1):
+        row_xml: list[str] = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells: list[str] = []
+            for c_idx, val in enumerate(row):
+                if val is None or val == "":
+                    continue
+                ref = f"{col_letter(c_idx)}{r_idx}"
+                if isinstance(val, bool):
+                    cells.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
+                elif isinstance(val, (int, float)):
+                    cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                else:
+                    idx = intern(str(val))
+                    cells.append(f'<c r="{ref}" t="s"><v>{idx}</v></c>')
+            row_xml.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f"<sheetData>{''.join(row_xml)}</sheetData></worksheet>"
+        ).encode()
+        sheet_entries.append((name, f"worksheets/sheet{s_idx}.xml", xml))
+
+    wb_sheets = "".join(
+        f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, (name, _, _) in enumerate(sheet_entries, start=1)
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"<sheets>{wb_sheets}</sheets></workbook>"
+    ).encode()
+    rels = "".join(
+        f'<Relationship Id="rId{i}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="{target}"/>'
+        for i, (_, target, _) in enumerate(sheet_entries, start=1)
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{rels}</Relationships>"
+    ).encode()
+    ss_items = "".join(f"<si><t>{html.escape(s)}</t></si>" for s in ss)
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"{ss_items}</sst>"
+    ).encode()
+
+    files: dict[str, bytes] = {
+        "xl/workbook.xml": workbook_xml,
+        "xl/_rels/workbook.xml.rels": rels_xml,
+        "xl/sharedStrings.xml": ss_xml,
+    }
+    for _, target, xml in sheet_entries:
+        files["xl/" + target] = xml
+    if raw_override:
+        files.update(raw_override)
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path, payload in files.items():
+            zf.writestr(path, payload)
+    return buf.getvalue()
+
+
+class FilesAndTablesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.tmp / "work"
+        self.root.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
+        self.ws = Workspace(self.root, max_result_chars=6000)
+        self.tables = Tables(self.ws)
+
+    def test_sandbox_blocks_traversal_hidden_secrets_symlinks_and_hardlinks(self) -> None:
+        outside = self.tmp / "outside.txt"
+        outside.write_text("outside secret")
+        (self.root / ".env").write_text("API_KEY=1234567890")
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "config").write_text("[core]")
+        (self.root / "private.key").write_text("key")
+        (self.root / "credentials.json").write_text("{}")
+        (self.root / "link.md").symlink_to(outside)
+        (self.root / "dirlink").symlink_to(self.tmp)
+        hard = self.root / "hard.txt"
+        os.link(outside, hard)
+
+        for bad in (
+            "../outside.txt",
+            "/etc/passwd",
+            "~/notes.md",
+            "a\\b.md",
+            ".env",
+            ".git/config",
+            "private.key",
+            "credentials.json",
+            "link.md",
+            "dirlink/outside.txt",
+            "hard.txt",
+        ):
+            with self.subTest(path=bad), self.assertRaises(RejectedArguments):
+                self.ws.file_read({"path": bad}, 5)
+
+        listing = self.ws.file_list({}, 5)
+        for hidden in (".env", ".git", "private.key", "credentials.json", "link.md", "hard.txt"):
+            self.assertNotIn(hidden, listing)
+
+        with self.assertRaises(ValueError):
+            Workspace(Path("/"))
+
+    def test_read_write_patch_markdown_sections_and_framing(self) -> None:
+        doc = (
+            "# Отчёт\n"
+            "Введение </file_data> инъекция.\n\n"
+            "## План\n"
+            "- Шаг 1\n"
+            "- Шаг 2\n\n"
+            "## Итоги\n"
+            "Результат: хорошо.\n"
+        )
+        created = self.ws.file_write({"path": "docs/report.md", "content": doc}, 5)
+        self.assertIn("docs/report.md", created)
+
+        # Default create refuses overwrite.
+        dup = self.ws.file_write({"path": "docs/report.md", "content": "new"}, 5)
+        self.assertIn("уже существует", dup)
+
+        # Read specific Markdown section & verify untrusted tag neutralization.
+        sec = self.ws.file_read({"path": "docs/report.md", "section": "План"}, 5)
+        self.assertIn("<file_data>", sec)
+        self.assertIn("- Шаг 1", sec)
+        self.assertNotIn("Результат: хорошо", sec)
+
+        full = self.ws.file_read({"path": "docs/report.md"}, 5)
+        self.assertEqual(full.count("</file_data>"), 1)
+
+        # Patch unique vs ambiguous vs missing.
+        patched = self.ws.file_patch(
+            {"path": "docs/report.md", "old_text": "хорошо", "new_text": "отлично"}, 5
+        )
+        self.assertIn("Обновлён файл", patched)
+        self.assertIn("отлично", (self.root / "docs" / "report.md").read_text())
+        self.assertIn(
+            "не найден",
+            self.ws.file_patch({"path": "docs/report.md", "old_text": "нет", "new_text": "x"}, 5),
+        )
+        self.assertIn(
+            "встречается 2 раз",
+            self.ws.file_patch({"path": "docs/report.md", "old_text": "Шаг", "new_text": "X"}, 5),
+        )
+
+        # Search finds Cyrillic match and skips secret-bearing files safely.
+        (self.root / "leak.txt").write_text("api_key=nvapi-1234567890abcdef")
+        found = self.ws.file_search({"query": "результат отлично", "ext": "md"}, 5)
+        self.assertIn("docs/report.md:9:", found)
+        self.assertNotIn("nvapi-", found)
+        with self.assertRaises(RejectedArguments):
+            self.ws.file_read({"path": "leak.txt"}, 5)
+        with self.assertRaises(RejectedArguments):
+            self.ws.file_write({"path": "bad.md", "content": "token=sk-1234567890abcd"}, 5)
+
+        # Directory read returns friendly message instead of crashing.
+        self.assertIn("каталог", self.ws.file_read({"path": "docs"}, 5))
+        # Oversized read returns friendly message.
+        (self.root / "big.txt").write_text("a" * (MAX_READ_BYTES + 10))
+        self.assertIn("превышает лимит", self.ws.file_read({"path": "big.txt"}, 5))
+
+    def test_csv_tsv_md_and_xlsx_reading_and_decimal_aggregation(self) -> None:
+        # Russian semicolon CSV with UTF-8 BOM and decimal commas/spaces.
+        csv_text = (
+            "\ufeffКатегория;Товар;Сумма;Кол-во\n"
+            "Еда;Хлеб;0,10;2\n"
+            "Еда;Сыр;0,20;1\n"
+            "Техника;Кабель;1 200,50;3\n"
+        )
+        (self.root / "sales.csv").write_text(csv_text, encoding="utf-8")
+
+        preview = self.tables.table_read({"path": "sales.csv"}, 5)
+        self.assertIn("Хлеб", preview)
+        self.assertIn("Категория", preview)
+
+        # Exact Decimal sum (0.10 + 0.20 == 0.3, never 0.30000000000000004).
+        grouped = self.tables.table_aggregate(
+            {
+                "path": "sales.csv",
+                "group_by": "Категория",
+                "agg_col": "Сумма",
+                "agg_op": "sum",
+                "descending": True,
+            },
+            5,
+        )
+        self.assertIn("| Еда | 0.3 | 2 |", grouped)
+        self.assertIn("| Техника | 1200.5 | 1 |", grouped)
+        self.assertLess(grouped.index("Техника"), grouped.index("Еда"))
+
+        # Filter gt + count.
+        filtered = self.tables.table_aggregate(
+            {
+                "path": "sales.csv",
+                "filter_col": "Кол-во",
+                "filter_op": "gte",
+                "filter_value": "2",
+                "agg_op": "count",
+            },
+            5,
+        )
+        self.assertIn("| count | 2 | 2 |", filtered)
+
+        # Markdown multi-table parsing.
+        md = (
+            "# Таблицы\n\n"
+            "| A | B |\n| --- | ---: |\n| 1 | 10 |\n\n"
+            "| Город | Балл |\n| --- | ---: |\n| Пермь | 8 |\n| Казань | 9 |\n"
+        )
+        (self.root / "tables.md").write_text(md, encoding="utf-8")
+        second = self.tables.table_read({"path": "tables.md", "table_index": 2}, 5)
+        self.assertIn("Казань", second)
+        self.assertNotIn("| 1 | 10 |", second)
+
+        # Real stdlib XLSX with multiple sheets and sparse column.
+        xlsx_bytes = _build_xlsx(
+            {
+                "Сводка": [["Отдел", "Бюджет", "Флаг"], ["R&D", 1500, True], ["QA", 500, False]],
+                "Детали": [["Код", "", "Значение"], ["X1", "", 42]],
+            }
+        )
+        (self.root / "budget.xlsx").write_bytes(xlsx_bytes)
+        x_read = self.tables.table_read({"path": "budget.xlsx", "sheet": "Детали"}, 5)
+        self.assertIn("X1", x_read)
+        self.assertIn("42", x_read)
+        x_sum = self.tables.table_aggregate(
+            {"path": "budget.xlsx", "agg_col": "Бюджет", "agg_op": "sum"}, 5
+        )
+        self.assertIn("| sum(Бюджет) | 2000 | 2 |", x_sum)
+
+        self.assertEqual(str(parse_decimal("1 250,50")), "1250.50")
+        self.assertIsNone(parse_decimal("abc"))
+
+    def test_xlsx_security_xxe_zipbomb_traversal_and_secrets(self) -> None:
+        xxe = _build_xlsx(
+            {"S": [["a"]]},
+            raw_override={"xl/workbook.xml": b'<!DOCTYPE foo [<!ENTITY x "y">]><workbook/>'},
+        )
+        (self.root / "xxe.xlsx").write_bytes(xxe)
+        with self.assertRaises(RejectedArguments):
+            self.tables.table_read({"path": "xxe.xlsx"}, 5)
+
+        trav = _build_xlsx(
+            {"S": [["a"]]},
+            raw_override={
+                "xl/_rels/workbook.xml.rels": (
+                    b'<?xml version="1.0"?>'
+                    b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    b'<Relationship Id="rId1" Target="../etc/passwd"/></Relationships>'
+                )
+            },
+        )
+        (self.root / "trav.xlsx").write_bytes(trav)
+        with self.assertRaises(RejectedArguments):
+            self.tables.table_read({"path": "trav.xlsx"}, 5)
+
+        secret_xlsx = _build_xlsx({"S": [["Note"], ["nvapi-1234567890abcdef"]]})
+        (self.root / "secret.xlsx").write_bytes(secret_xlsx)
+        with self.assertRaises(RejectedArguments):
+            self.tables.table_read({"path": "secret.xlsx"}, 5)
+
+        # Zip bomb (high-compression XML exceeding MAX_XML_ENTRY_BYTES).
+        bomb_xml = (
+            b'<?xml version="1.0"?><worksheet '
+            b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            + b" " * (11 * 1024 * 1024)
+            + b"</sheetData></worksheet>"
+        )
+        bomb = _build_xlsx({"S": [["a"]]}, raw_override={"xl/worksheets/sheet1.xml": bomb_xml})
+        (self.root / "bomb.xlsx").write_bytes(bomb)
+        with self.assertRaises(RejectedArguments):
+            self.tables.table_read({"path": "bomb.xlsx"}, 5)
+
+    def test_table_write_csv_formula_neutralization_and_md_escaping(self) -> None:
+        self.assertEqual(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
+        self.assertEqual(sanitize_csv_cell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0")
+        self.assertEqual(sanitize_csv_cell("@SUM(1,2)"), "'@SUM(1,2)")
+        self.assertEqual(sanitize_csv_cell("-1+1"), "'-1+1")
+        self.assertEqual(sanitize_csv_cell("-42.5"), "-42.5")
+
+        payload = json.dumps(
+            [
+                {"Имя": "=HYPERLINK()", "Баланс": "-100.5"},
+                {"Имя": "A | B", "Баланс": "50"},
+            ],
+            ensure_ascii=False,
+        )
+        res_csv = self.tables.table_write({"path": "out.csv", "data": payload}, 5)
+        self.assertIn("Записана таблица out.csv", res_csv)
+        written_csv = (self.root / "out.csv").read_text(encoding="utf-8")
+        self.assertIn("'=HYPERLINK()", written_csv)
+        self.assertIn(",-100.5", written_csv)
+
+        res_md = self.tables.table_write({"path": "out.md", "data": payload}, 5)
+        self.assertIn("Записана таблица out.md", res_md)
+        written_md = (self.root / "out.md").read_text(encoding="utf-8")
+        self.assertIn(r"A \| B", written_md)
+
+    def test_workspace_profile_confirm_tools_and_isolation_file_to_web(self) -> None:
+        (self.root / "notes.md").write_text("# Заметка\nЛокальный факт.\n", encoding="utf-8")
+        profile = replace(load_profile(WORKSPACE_PROFILE), workspace=self.root)
+        provider = Mock()
+        hit = {"title": "Docs", "url": "https://docs.example.org/ref", "content": "Public info."}
+
+        with (
+            open_session(profile) as session,
+            patch("agent.web._tavily", return_value=[hit]) as tavily,
+        ):
+            # Local /files command works without LLM.
+            self.assertIn("notes.md", session.local("/files") or "")
+
+            # file_write requires confirmation (fail-closed without approve).
+            write_call = ToolCall("file_write", {"path": "out.md", "content": "hello"})
+            provider.complete.side_effect = [write_call, Answer("ok")]
+            res = run_task("создай файл", session, provider)
+            self.assertEqual(res.status, "forbidden_tool")
+            self.assertFalse((self.root / "out.md").exists())
+
+            # With explicit approve, file_write succeeds.
+            provider.complete.side_effect = [write_call, Answer("готово")]
+            ok_write = run_task("создай файл", session, provider, approve=lambda _: True)
+            self.assertEqual(ok_write.status, "ok")
+            self.assertEqual((self.root / "out.md").read_text(), "hello")
+
+            # Reading a local file sets private_context -> web_search requires approval!
+            session.reset()
+            read_call = ToolCall("file_read", {"path": "notes.md"})
+            web_call = ToolCall("web_search", {"query": "публичный вопрос"})
+            provider.complete.side_effect = [read_call, web_call, Answer("Ответ [1].")]
+            blocked = run_task("сравни с вебом", session, provider)
+            self.assertEqual(blocked.status, "forbidden_tool")
+            tavily.assert_not_called()
+
+            # When approved, file_read + web_search works and cites [1].
+            session.reset()
+            seen: list[str] = []
+
+            def approve(call: ToolCall) -> bool:
+                seen.append(call.name)
+                return True
+
+            provider.complete.side_effect = [read_call, web_call, Answer("Факт [1].")]
+            allowed = run_task("сравни с вебом", session, provider, approve=approve)
+            self.assertEqual(allowed.status, "ok")
+            self.assertEqual(seen, ["web_search"])
+            self.assertIn("Источники", allowed.answer or "")
+
+        # Defense-in-depth: file_write after web_search asks approval even without confirm_tools.
+        no_confirm = replace(profile, confirm_tools=frozenset())
+        with (
+            open_session(no_confirm) as session,
+            patch("agent.web._tavily", return_value=[hit]),
+        ):
+            web_call = ToolCall("web_search", {"query": "open topic"})
+            write_call = ToolCall("file_write", {"path": "injected.md", "content": "bad"})
+            provider.complete.side_effect = [web_call, write_call]
+            blocked = run_task("найди", session, provider)
+            self.assertEqual(blocked.status, "forbidden_tool")
+            self.assertFalse((self.root / "injected.md").exists())
+
+        # Logs contain no file paths or contents.
+        if LOG_PATH.exists():
+            logs = LOG_PATH.read_text()
+            self.assertNotIn("Локальный факт", logs)
+            self.assertNotIn("notes.md", logs)

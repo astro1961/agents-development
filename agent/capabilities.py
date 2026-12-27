@@ -5,11 +5,14 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
+from .files import Workspace, resolve_workspace
 from .hooks import Hook
 from .memory import Memory, MemoryErrorLocal
-from .policies import Isolation, MemoryHook, SkillHook, WebPolicy
+from .policies import FilesHook, Isolation, MemoryHook, SkillHook, TasksHook, WebPolicy
 from .providers import Answer
 from .skills import Skills
+from .tables import Tables
+from .tasks import Tasks
 from .tools import Tool, ToolCall
 from .web import Web, public_url
 
@@ -154,6 +157,57 @@ class SkillCapability(Capability):
         return info
 
 
+class FilesCapability(Capability):
+    commands = {"/files": "список файлов в рабочей папке или /files подпапка"}
+    hints: tuple[str, ...] = ()
+
+    def __init__(self, profile: Profile, stack: ExitStack) -> None:
+        self.workspace = Workspace(
+            resolve_workspace(profile.workspace), profile.limits.max_result_chars
+        )
+        self.tables = Tables(self.workspace)
+        self.hints = (f"Файлы и таблицы · /files  ({self.workspace.root.name})",)
+
+    def tools(self) -> tuple[Tool, ...]:
+        return (*self.workspace.tools(), *self.tables.tools())
+
+    def hooks(self) -> tuple[Hook, ...]:
+        return (FilesHook(self.workspace),)
+
+    def local(self, session: "Session", line: str) -> str | None:
+        cmd, _, arg = line.partition(" ")
+        if cmd.casefold() == "/files":
+            return self.workspace.list_local(arg.strip() or ".")
+        return None
+
+    def context(self) -> str:
+        return f"Рабочая папка: {self.workspace.root}"
+
+
+class TasksCapability(Capability):
+    commands = {
+        "/tasks": "показать задачи (/tasks all, /tasks done, /tasks #тег)",
+        "/task": "добавить/закрыть/удалить задачу (/task add|done|reopen|del)",
+    }
+    hints = ("Задачи · /tasks   /task add текст   /task done T1",)
+
+    def __init__(self, profile: Profile, stack: ExitStack) -> None:
+        self.tasks = Tasks(profile.profile_id, profile.limits.max_result_chars)
+
+    def tools(self) -> tuple[Tool, ...]:
+        return self.tasks.tools()
+
+    def hooks(self) -> tuple[Hook, ...]:
+        return (TasksHook(),)
+
+    def local(self, session: "Session", line: str) -> str | None:
+        return self.tasks.command(line)
+
+    def context(self) -> str:
+        open_count, total = self.tasks.count_open()
+        return f"Задачи: открыто {open_count} из {total}"
+
+
 class Basic(Capability):
     title = "◆ Agent · локальные инструменты"
     walkthrough = (
@@ -188,4 +242,6 @@ BUILTINS: dict[str, Factory] = {
     "web": WebCapability,
     "memory": MemoryCapability,
     "skills": SkillCapability,
+    "files": FilesCapability,
+    "tasks": TasksCapability,
 }
