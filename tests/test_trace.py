@@ -59,7 +59,11 @@ class TraceTests(unittest.TestCase):
             ),
             Answer("private_answer"),
         ]
-        with open_session(profile) as session:
+        # A random trace UUID may itself contain the numeric privacy marker.
+        with (
+            patch("agent.trace.uuid4", return_value=Mock(hex="b" * 32)),
+            open_session(profile) as session,
+        ):
             result = run_task("private_question", session, provider)
         self.assertEqual(result.status, "ok")
         raw = next(self.runs.glob("*/trajectory.json")).read_text()
