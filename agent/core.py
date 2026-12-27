@@ -8,7 +8,7 @@ from types import MappingProxyType
 from .budget import Budget
 from .harness import Session
 from .hooks import Approval, Cached, Deny, FinishTools, TaskContext
-from .observability import LOG
+from .observability import LOG, public_status
 from .providers import (
     Answer,
     Decision,
@@ -254,7 +254,7 @@ def run_task(
                         Observation(call, hint[: limits.max_result_chars], group, error=True),
                     )
     except (ProviderFailure, ToolFailure) as exc:
-        return finish(exc.status)
+        return finish(public_status(exc.status))
     except InvalidArguments:
         return finish("invalid_arguments")
     except TimeoutError:

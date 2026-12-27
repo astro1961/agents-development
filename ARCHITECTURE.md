@@ -29,6 +29,11 @@ flowchart TD
     CLI -->|chat| Chat["chat.chat_main"]
     Chat --> Runtime["runtime.open_session"]
     CLI --> Runtime
+    WSGI["api.API · HTTP v1"] --> SDK["sdk.AgentService"]
+    SDK --> Auth["Проверка Grant на хосте"]
+    SDK --> Audit["SQLite · квоты и аудит"]
+    SDK -->|Каталог клиента и профиль| Runtime
+    SDK --> Engine
     Runtime --> Session["harness.Session"]
     Runtime --> Groups["capabilities.Capability · фабрики профиля"]
     Groups -->|Хуки| Hooks

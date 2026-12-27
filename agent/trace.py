@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from .hooks import Attempt, Hook, TaskContext
-from .observability import LOG
+from .observability import LOG, public_status
 from .providers import ToolBatch
 from .storage import SECRET, MemoryErrorLocal, private_dir, profile_path, write_md
 from .tools import ToolCall, ToolSpec
@@ -14,21 +14,11 @@ from .tools import ToolCall, ToolSpec
 if TYPE_CHECKING:
     from .core import Result
 
-_STATUSES = frozenset(
-    "ok retry declined synthesize cached invalid_arguments invalid_citations web_unavailable "
-    "auth_error rate_limit unknown_tool forbidden_tool hook_error step_limit tool_limit "
-    "result_too_large timeout cancelled no_progress tool_error provider_error invalid_response "
-    "output_limit context_limit budget_limit".split()
-)
 _TOKENS = {"prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"}
 
 
 def _counts(usage: dict[str, int]) -> dict[str, int]:
     return {k: v for k, v in usage.items() if k in _TOKENS and type(v) is int and v >= 0}
-
-
-def _status(value: str) -> str:
-    return value if value in _STATUSES else "error"
 
 
 class TraceHook(Hook):
@@ -58,7 +48,7 @@ class TraceHook(Hook):
             "step": attempt.step,
             "started_ms": attempt.started_ms,
             "duration_ms": attempt.duration_ms,
-            "status": _status(attempt.status),
+            "status": public_status(attempt.status),
             "event": "tool" if attempt.call else "model",
         }
         if attempt.call:
@@ -87,7 +77,7 @@ class TraceHook(Hook):
         self.last = {
             "version": 1,
             "id": trace_id,
-            "status": _status(result.status),
+            "status": public_status(result.status),
             "steps": result.steps,
             "tool_calls": result.tool_calls,
             "duration_ms": result.duration_ms,
@@ -97,7 +87,7 @@ class TraceHook(Hook):
                 {
                     "steps": child.steps,
                     "tool_calls": child.tool_calls,
-                    "status": _status(child.status),
+                    "status": public_status(child.status),
                     "usage": _counts(child.usage),
                     "duration_ms": child.duration_ms,
                 }

@@ -1,0 +1,146 @@
+import io
+import json
+import os
+import sqlite3
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, closing
+from pathlib import Path
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from unittest.mock import Mock, patch
+
+from agent.api import API
+from agent.config import Profile, load_profile
+from agent.demo import DemoProvider
+from agent.observability import LOG_PATH
+from agent.providers import ProviderFailure
+from agent.sdk import AgentService, Grant, Quota, ServiceError
+from agent.storage import profile_path
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.root / "default")))
+        self.clients = {
+            "first-credential": Grant("a", "user1", frozenset({"math"})),
+            "second-credential": Grant("b", "user2", frozenset({"math"})),
+        }
+        self.service = self.enterContext(
+            AgentService(
+                self.root,
+                authenticate=self.clients.get,
+                profiles={"math": load_profile(), "blocked": load_profile()},
+                quotas={t: Quota(3, 20, 20, 60000) for t in ("a", "b")},
+            )
+        )
+        self.api = API(self.service)
+
+    def test_access_control_idempotence_and_audit(self) -> None:
+        for credential, name in [("wrong", "math"), ("first-credential", "blocked")]:
+            with self.assertRaises(ServiceError):
+                self.service.run(credential, name, "x")
+        for rid in ("../bad", "sk-synthetic000", ""):
+            with self.assertRaises(ServiceError):
+                self.service.run("first-credential", "math", "x", request_id=rid)
+        result = self.service.run("first-credential", "math", "679*54", request_id="r1")
+        self.assertEqual(result.result.answer, "36666")
+        with self.assertRaisesRegex(ServiceError, "duplicate_request"):
+            self.service.run("first-credential", "math", "changed", request_id="r1")
+        self.service.run("second-credential", "math", "4+2", request_id="r1")
+        usage = self.service.usage("first-credential")
+        self.assertEqual((usage["requests"], usage["steps"], usage["calls"]), (1, 2, 1))
+        database = self.service.root / "audit.sqlite3"
+        self.assertEqual(S_IMODE(database.stat().st_mode), 0o600)
+        with closing(sqlite3.connect(database)) as db:
+            records = str(db.execute("select * from tasks").fetchall()) + LOG_PATH.read_text()
+        for marker in ("credential", "679*54", "36666"):
+            self.assertNotIn(marker, records)
+        self.clients.clear()
+        with self.assertRaises(ServiceError):
+            self.service.usage("first-credential")
+
+    def test_concurrent_isolation_and_duplicate_protection(self) -> None:
+        barrier = Barrier(2)
+
+        def factory(profile: Profile) -> DemoProvider:
+            folder = profile_path(profile.profile_id)
+            barrier.wait(timeout=3)
+            (folder / "seen").write_text("marker")
+            return DemoProvider()
+
+        self.service.executor = factory
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rows = list(pool.map(lambda k: self.service.run(k, "math", "4+2"), self.clients))
+        self.assertEqual([r.result.status for r in rows], ["ok", "ok"])
+        for tenant in ("a", "b"):
+            self.assertTrue(
+                (self.service.root / "tenants" / tenant / "math/profiles/default/seen").exists()
+            )
+        self.assertFalse((self.root / "default").exists())
+        self.service.executor = lambda _: DemoProvider()
+
+        def invoke(key: str) -> str:
+            try:
+                return self.service.run(key, "math", "4+2", request_id="duplicate").result.status
+            except ServiceError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(
+                sorted(pool.map(invoke, ["first-credential"] * 2)), ["duplicate_request", "ok"]
+            )
+
+    def test_daily_limit_survives_reopen(self) -> None:
+        for _ in range(3):
+            self.service.run("first-credential", "math", "hi")
+        with AgentService(
+            self.root,
+            authenticate=self.clients.get,
+            profiles={"math": load_profile()},
+            quotas={"a": Quota(3, 20, 20, 60000)},
+        ) as other:
+            with self.assertRaisesRegex(ServiceError, "quota_exceeded"):
+                other.run("first-credential", "math", "hi")
+
+    def test_provider_failure_is_sanitized_and_charged(self) -> None:
+        provider = Mock()
+        provider.complete.side_effect = ProviderFailure("private-provider-data")
+        self.service.executor = lambda _: provider
+        result = self.service.run("first-credential", "math", "hi")
+        self.assertEqual(result.result.status, "error")
+        self.assertNotIn("private-provider-data", LOG_PATH.read_text())
+        self.assertNotIn(
+            b"private-provider-data", (self.service.root / "audit.sqlite3").read_bytes()
+        )
+        self.assertEqual(self.service.usage("first-credential")["failed"], 1)
+        self.assertGreater(self.service.usage("first-credential")["tokens"], 0)
+
+    def test_wsgi_contract(self) -> None:
+        payload = {"profile": "math", "request_id": "new", "question": "4+2"}
+
+        def request(
+            body: dict[str, str], key: str = "first-credential", usage: bool = False
+        ) -> tuple[int, str]:
+            raw = json.dumps(body).encode()
+            start = Mock()
+            env = {
+                "PATH_INFO": "/v1/usage" if usage else "/v1/tasks",
+                "REQUEST_METHOD": "GET" if usage else "POST",
+                "HTTP_AUTHORIZATION": "Bearer " + key,
+                "CONTENT_LENGTH": str(len(raw)),
+                "CONTENT_TYPE": "application/json",
+                "wsgi.input": io.BytesIO(raw),
+            }
+            data = b"".join(self.api(env, start))
+            return int(start.call_args.args[0][:3]), data.decode()
+
+        self.assertEqual(request(payload, "bad")[0], 401)
+        self.assertEqual(request({**payload, "tenant": "b"})[0], 400)
+        code, data = request(payload)
+        self.assertEqual((code, json.loads(data)["result"]["answer"]), (200, "6"))
+        self.assertEqual(request(payload)[0], 409)
+        self.assertEqual(json.loads(request({}, usage=True)[1])["usage"]["requests"], 1)

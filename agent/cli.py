@@ -18,6 +18,7 @@ from .providers import ProviderFailure
 from .runtime import open_session, provider_for
 
 _ERRORS = {
+    "error": "Ошибка расширения агента.",
     "web_unavailable": "Поиск недоступен. Проверьте tavily-search и доступ к Tavily.",
     "invalid_citations": "Не получилось проверить ссылки в ответе. Повторите запрос.",
     "memory_error": "Проверьте команду памяти, содержимое файлов и права доступа.",
