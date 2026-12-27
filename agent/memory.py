@@ -1,12 +1,11 @@
 """Private Markdown per profile. Only the local command handler can persist changes."""
 
-from collections.abc import Mapping
 from pathlib import Path
 
 from .observability import LOG
 from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
 from .storage import MemoryErrorLocal as MemoryErrorLocal
-from .tools import InvalidArguments, Tool, ToolSpec
+from .tools import Arguments, InvalidArguments, Parameter, Tool, ToolSpec, text_arg
 
 _FILES = {"U": "USER.md", "M": "MEMORY.md"}
 _HEADERS = {"U": "# Предпочтения пользователя", "M": "# Факты и решения"}
@@ -132,9 +131,9 @@ class Memory:
             return self._change(key, proposal)
         return None
 
-    def propose(self, args: Mapping[str, str], timeout: float) -> str:
-        key = {"user": "U", "fact": "M"}.get(args["target"])
-        quote = args["quote"].strip()
+    def propose(self, args: Arguments, timeout: float) -> str:
+        key = {"user": "U", "fact": "M"}.get(text_arg(args, "target"))
+        quote = text_arg(args, "quote").strip()
         if not key or quote not in self.question:
             return "Пропущено. Нужна точная цитата текущего сообщения пользователя."
         try:
@@ -152,8 +151,8 @@ class Memory:
         key, text = self.pending
         return f"Запомнить в {_FILES[key]} «{text}»?   /accept или /reject"
 
-    def search(self, args: Mapping[str, str], timeout: float) -> str:
-        term = args["query"].strip().casefold()
+    def search(self, args: Arguments, timeout: float) -> str:
+        term = text_arg(args, "query").strip().casefold()
         if not term or len(term) > 100 or self.notes.is_symlink():
             raise InvalidArguments
         results = []
@@ -172,7 +171,10 @@ class Memory:
                     "memory_propose",
                     "Предложи сохранить точную цитату из текущего "
                     "вопроса. target: user (предпочтение) или fact (факт).",
-                    ("target", "quote"),
+                    {
+                        "target": Parameter("enum", "Раздел памяти", choices=("user", "fact")),
+                        "quote": Parameter(description="Дословная цитата из запроса"),
+                    },
                 ),
                 self.propose,
             ),

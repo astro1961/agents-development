@@ -2,11 +2,10 @@
 
 import operator
 import re
-from collections.abc import Mapping
 from decimal import Decimal
 
 from .providers import Answer, ModelResponse, Provider, Request
-from .tools import InvalidArguments, Registry, Tool, ToolCall, ToolSpec
+from .tools import Arguments, InvalidArguments, Registry, Tool, ToolCall, ToolSpec, text_arg
 
 _EXPRESSION = re.compile(r"(-?[0-9]{1,9})\s*([+*/×-])\s*(-?[0-9]{1,9})")
 _OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
@@ -17,8 +16,8 @@ _JOBS = (
 )
 
 
-def calculate(args: Mapping[str, str], timeout: float) -> str:
-    match = _EXPRESSION.fullmatch(args["expression"])
+def calculate(args: Arguments, timeout: float) -> str:
+    match = _EXPRESSION.fullmatch(text_arg(args, "expression"))
     if not match:
         raise InvalidArguments
     left, op, right = match.groups()
@@ -28,8 +27,8 @@ def calculate(args: Mapping[str, str], timeout: float) -> str:
     return format(result, "f")
 
 
-def search_demo_jobs(args: Mapping[str, str], timeout: float) -> str:
-    query = args["query"].strip().casefold()
+def search_demo_jobs(args: Arguments, timeout: float) -> str:
+    query = text_arg(args, "query").strip().casefold()
     matches = [job for job in _JOBS if query in job.casefold()]
     return "Учебные вакансии (вымышленные)\n" + ("\n".join(matches) or "Совпадений нет.")
 

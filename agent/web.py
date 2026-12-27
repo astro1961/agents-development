@@ -5,13 +5,12 @@ import json
 import re
 import subprocess
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
 from .storage import SECRET
-from .tools import RejectedArguments, Tool, ToolFailure, ToolSpec
+from .tools import Arguments, RejectedArguments, Tool, ToolFailure, ToolSpec, text_arg
 
 
 @dataclass(frozen=True)
@@ -193,8 +192,8 @@ class Web:
         self.sources[key] = Source(title or urlsplit(url).netloc, url)
         return key
 
-    def search(self, args: Mapping[str, str], timeout: float) -> str:
-        query = args["query"].strip()
+    def search(self, args: Arguments, timeout: float) -> str:
+        query = text_arg(args, "query").strip()
         if len(query) > 512 or not query.isprintable() or SECRET.search(query):
             raise RejectedArguments
         self.searches += 1
@@ -223,8 +222,8 @@ class Web:
             size += len(text) + 2
         return "\n\n".join(chunks) or "Нет подходящих источников."
 
-    def extract(self, args: Mapping[str, str], timeout: float) -> str:
-        ref = args["source"].strip()
+    def extract(self, args: Arguments, timeout: float) -> str:
+        ref = text_arg(args, "source").strip()
         marker = re.fullmatch(r"\[(\d+)\]", ref)
         source = self.sources.get(marker[1] if marker else ref)
         url = source.url if source else public_url(ref)

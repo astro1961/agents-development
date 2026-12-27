@@ -189,7 +189,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             writing = False
         name = call.name
         if name == "skill_load":
-            name += " " + safe(call.arguments["name"])
+            name += " " + safe(str(call.arguments["name"]))
         print(f"  ✓ {name}  {millis:.1f} ms", flush=True)
 
     def approve(call: ToolCall) -> bool | Deny:
@@ -313,7 +313,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print(model)
         elif line == "/tools":
             for spec in session.tools:
-                print(f"  {spec.name}({', '.join(spec.parameters)})  ·  {spec.description}")
+                names = [k if p.required else k + "?" for k, p in spec.parameters.items()]
+                print(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
         elif line == "/stats":
             print(stats.line())
             print(

@@ -3,14 +3,14 @@
 import re
 import sqlite3
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from ..observability import LOG
 from ..providers import Answer
-from ..tools import InvalidArguments, Tool, ToolCall, ToolSpec
+from ..tools import Arguments, InvalidArguments, Parameter, Tool, ToolCall, ToolSpec, text_arg
 from .analytics import PLATFORMS, Reports
 from .sample import SHOPS
 from .store import initialize, sync
@@ -40,27 +40,24 @@ HINT = "«Люмен» · учебные данные WB и Ozon. Попробу
 
 
 def report_tool(name: str, reports: Reports) -> Tool:
-    description = REPORTS[name] + ". platform: all (обе площадки вместе), wb или ozon."
-    params = ["platform"]
+    params = {"platform": Parameter("enum", "Площадка, all для обеих", choices=tuple(PLATFORMS))}
     if name in PERIOD:
-        params.append("days")
-        description += " days: строка от 1 до 14, по вчера включительно. По умолчанию 7."
+        params["days"] = Parameter("int", "От 1 до 14 полных дней, по умолчанию 7", required=False)
     if name == "get_unit_economics":
-        params.append("sku")
-        description += " sku: артикул продавца из отчёта, например B02."
-    spec = ToolSpec(name, description, tuple(params))
+        params["sku"] = Parameter(description="Артикул продавца из отчёта, например B02")
+    spec = ToolSpec(name, REPORTS[name], params)
 
-    def execute(args: Mapping[str, str], timeout: float) -> str:
-        platform = args["platform"].strip().casefold()
-        days = args.get("days", "1")
-        if platform not in PLATFORMS or not re.fullmatch(r"[1-9]|1[0-4]", days):
+    def execute(args: Arguments, timeout: float) -> str:
+        platform = text_arg(args, "platform")
+        days = args.get("days", 7 if name in PERIOD else 1)
+        if platform not in PLATFORMS or type(days) is not int or not 1 <= days <= 14:
             raise InvalidArguments
-        sku = args.get("sku", "").strip().upper()
+        sku = text_arg(args, "sku").strip().upper()
         if name == "get_unit_economics" and not re.fullmatch(r"[A-Z0-9_-]{1,32}", sku):
             raise InvalidArguments
         start = time.monotonic()
         try:
-            result = reports.render(name, platform, int(days), sku)
+            result = reports.render(name, platform, days, sku)
         except (sqlite3.Error, ValueError):
             LOG.error("market_report_failed")
             raise
@@ -120,7 +117,7 @@ def local_query(text: str) -> Answer | ToolCall:
         "озон": "ozon",
         "all": "all",
     }
-    args = {"platform": "all"}
+    args: dict[str, str | int] = {"platform": "all"}
     if words and words[0] in aliases:
         args["platform"] = aliases[words.pop(0)]
     if name == "get_unit_economics":
@@ -137,7 +134,7 @@ def local_query(text: str) -> Answer | ToolCall:
             period = "7"
         match = re.fullmatch(r"(?:за )?([0-9]+)(?: д(?:ень|ня|ней))?", period)
         if match:
-            args["days"] = match[1]
+            args["days"] = int(match[1]) if re.fullmatch(r"[1-9][0-9]?", match[1]) else 0
             period = ""
     if name and not period:
         return ToolCall(name, args)

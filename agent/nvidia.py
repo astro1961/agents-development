@@ -64,12 +64,7 @@ def payload(request: Request) -> dict[str, Any]:
                 "function": {
                     "name": spec.name,
                     "description": spec.description,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {key: {"type": "string"} for key in spec.parameters},
-                        "required": list(spec.parameters),
-                        "additionalProperties": False,
-                    },
+                    "parameters": spec.schema(),
                 },
             }
             for spec in request.tools

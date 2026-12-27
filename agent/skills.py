@@ -1,13 +1,12 @@
 """Profile-scoped SKILL.md instructions. No executable hooks or tool grants."""
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from .observability import LOG
 from .storage import MemoryErrorLocal, private_dir, profile_path, read_md
-from .tools import RejectedArguments, Tool, ToolSpec
+from .tools import Arguments, RejectedArguments, Tool, ToolSpec, text_arg
 
 _BUILTIN = Path(__file__).with_name("builtin_skills")
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -147,8 +146,8 @@ class Skills:
             )
         return ""
 
-    def _load(self, args: Mapping[str, str], timeout: float) -> str:
-        skill = self.entries.get(args["name"])
+    def _load(self, args: Arguments, timeout: float) -> str:
+        skill = self.entries.get(text_arg(args, "name"))
         if not self.can_load or not skill:
             raise RejectedArguments
         self.selected = skill
