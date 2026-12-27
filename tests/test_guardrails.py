@@ -25,8 +25,11 @@ class Guardrails(unittest.TestCase):
     def test_ordinary_words_in_archive_memory_and_skills(self) -> None:
         self.session.remember("Что такое токен?", "Token, пароль, API key и secret.")
         self.session.remember("Токен: единица текста в LLM", "Bearer authentication")
+        self.session.remember("Токен: слово", "Токен: 1 единица текста. Bearer is a scheme.")
+        self.session.remember("Следующая реплика", "Архив остаётся активным")
+        self.assertTrue(self.session.archive and self.session.archive.enabled)
         self.session.local("/resume")
-        self.assertEqual(self.session.history_size, 2)
+        self.assertEqual(self.session.history_size, 4)
         self.session.local("/remember Напомни сменить пароль")
         self.assertIn("сменить пароль", self.session.local("/memory") or "")
         path = self.root / "skills" / "usage"
@@ -105,21 +108,25 @@ class Guardrails(unittest.TestCase):
             if ok:
                 self.assertIn(public_url(target), web.links())
 
-    def test_only_web_evidence_in_synthesis(self) -> None:
+    def test_only_web_and_verified_calculations_in_synthesis(self) -> None:
         model = Mock()
         model.complete.side_effect = [
             ToolCall("skill_load", {"name": "check-sources"}),
             ToolCall("calculate", {"expression": "200*765"}),
             ToolCall("web_search", {"query": "A"}),
             ToolCall("web_search", {"query": "B"}),
+            ToolCall("web_extract", {"source": "1"}),
             Answer("Ответ [1]"),
         ]
         with patch(
-            "agent.web._tavily", return_value=[{"url": "https://example.org", "content": "DATA"}]
+            "agent.web._tavily",
+            return_value=[{"url": "https://example.org", "content": "DATA", "raw_content": "RAW"}],
         ):
             result = run_task("вопрос", self.session, model)
         self.assertEqual(result.status, "ok")
         final = model.complete.call_args.args[0]
+        self.assertTrue(final.final_only)
         self.assertIn("DATA", final.question)
-        self.assertNotIn("153000", final.question)
+        self.assertIn("153000", final.question)
+        self.assertIn("Проверенные вычисления", final.question)
         self.assertNotIn("Навык подключён", final.question)

@@ -64,19 +64,36 @@ class ResearchTests(unittest.TestCase):
         run_task("Привет", self.session, model(Answer("Привет")))
         self.assertNotIn(URL, self.session.local("/sources") or "")
 
-    def test_repeated_research_ends_in_synthesis(self) -> None:
-        self.tavily.side_effect = [[HIT], [{**HIT, "url": URL + "-2", "content": "second fact"}]]
+    def test_repeated_research_keeps_extract_and_calculations_in_synthesis(self) -> None:
+        self.tavily.side_effect = [
+            [HIT],
+            [{**HIT, "url": URL + "-2", "content": "second fact"}],
+            [{"url": URL + "-2", "raw_content": "extracted detail"}],
+            [{"url": URL, "raw_content": "first detail"}],
+        ]
+        calc = ToolCall("calculate", {"expression": "312*2"}, "calc1")
         llm = model(
-            SEARCH, ToolCall("web_search", {"query": "refined"}, "second"), Answer("Факт [2]")
+            SEARCH,
+            calc,
+            ToolCall("web_search", {"query": "refined"}, "second"),
+            ToolCall("web_extract", {"source": "2"}, "ext1"),
+            ToolCall("web_extract", {"source": "1"}, "ext2"),
+            Answer("Итого 624 [2]."),
         )
         result = run_task("question", self.session, llm)
         self.assertEqual(result.status, "ok")
-        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.tool_calls, 5)
         self.assertIn(URL + "-2", result.answer or "")
+        after_two_searches = llm.complete.call_args_list[3].args[0]
+        tool_names = {t.name for t in after_two_searches.tools}
+        self.assertNotIn("web_search", tool_names)
+        self.assertIn("web_extract", tool_names)
         last = payload(llm.complete.call_args.args[0])
         self.assertNotIn("tools", last)
         self.assertNotIn("tool_calls", last["messages"][-1])
         self.assertIn("second fact", last["messages"][-1]["content"])
+        self.assertIn("624", last["messages"][-1]["content"])
+        self.assertIn("Проверенные вычисления", last["messages"][-1]["content"])
 
     def test_identical_web_call_reuses_evidence_without_network(self) -> None:
         llm = model(SEARCH, SEARCH, Answer("Ответ [1]."))

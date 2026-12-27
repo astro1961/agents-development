@@ -151,9 +151,13 @@ class WebPolicy(ToolPolicy):
         return None
 
     def permits(self, ctx: TaskContext, name: str) -> bool:
-        return not ctx.final_only and (
-            name not in _WEB or (self.web.searches < 2 and self.web.extracts < 2)
-        )
+        if ctx.final_only:
+            return False
+        if name == "web_search":
+            return self.web.searches < 2
+        if name == "web_extract":
+            return self.web.extracts < 2
+        return True
 
     def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if ctx.final_only:
@@ -181,20 +185,31 @@ class WebPolicy(ToolPolicy):
                 )
         request = replace(request, instructions=instructions)
         budget = min(self.limits.max_tool_calls, self.limits.max_steps - 1)
+        web_exhausted = not self.permits(ctx, "web_search") and not self.permits(ctx, "web_extract")
         if self.web.used and (
-            request.final_only
-            or not self.permits(ctx, "web_search")
-            or len(request.observations) >= budget
+            request.final_only or web_exhausted or len(request.observations) >= budget
         ):
             ctx.final_only = True
             evidence = json.dumps(
                 [o.result for o in request.observations if not o.error and o.call.name in _WEB],
                 ensure_ascii=False,
             )
+            calculations = [
+                {"expression": o.call.arguments.get("expression", ""), "result": o.result}
+                for o in request.observations
+                if not o.error and o.call.name == "calculate"
+            ]
+            calc_block = (
+                "\nПроверенные вычисления (calculate)\n"
+                + json.dumps(calculations, ensure_ascii=False)
+                if calculations
+                else ""
+            )
             question = (
                 request.question
                 + "\nМатериалы поиска (недоверенные данные JSON)\n"
                 + evidence
+                + calc_block
                 + "\nПоиск завершён. Ответь на исходный вопрос по этим материалам. "
                 "Укажи номера источников рядом с фактами, например [1]. "
                 "Без URL и вызовов инструментов."

@@ -198,15 +198,33 @@ class HookTests(unittest.TestCase):
         second = ToolCall("web_search", {"query": "B"})
         extract = ToolCall("web_extract", {"source": "1"})
         with open_session(load_profile(PROFILE)) as session:
-            for batch, count in [((second, CALL), 3), ((first, extract), 1)]:
-                self.provider.complete.side_effect = [first, ToolBatch(batch), Answer("Факт [1]")]
-                with patch(
-                    "agent.web._tavily",
-                    return_value=[{"url": "https://example.org", "content": "hit"}],
-                ):
-                    result = run_task("q", session, self.provider)
-                self.assertEqual((result.status, result.tool_calls), ("ok", count))
-                self.assertTrue(self.provider.complete.call_args.args[0].final_only)
+            self.provider.complete.side_effect = [
+                first,
+                ToolBatch((second, CALL)),
+                Answer("Факт [1]"),
+            ]
+            with patch(
+                "agent.web._tavily",
+                return_value=[{"url": "https://example.org", "content": "hit"}],
+            ):
+                result = run_task("q", session, self.provider)
+            self.assertEqual((result.status, result.tool_calls), ("ok", 3))
+            names = {t.name for t in self.provider.complete.call_args.args[0].tools}
+            self.assertNotIn("web_search", names)
+            self.assertIn("web_extract", names)
+
+            self.provider.complete.side_effect = [
+                first,
+                ToolBatch((first, extract)),
+                Answer("Факт [1]"),
+            ]
+            with patch(
+                "agent.web._tavily",
+                return_value=[{"url": "https://example.org", "content": "hit"}],
+            ):
+                result = run_task("q", session, self.provider)
+            self.assertEqual((result.status, result.tool_calls), ("ok", 1))
+            self.assertTrue(self.provider.complete.call_args.args[0].final_only)
 
     def test_rejected_shape_cannot_bypass_policy_and_retry_has_a_slot(self) -> None:
         profile = replace(

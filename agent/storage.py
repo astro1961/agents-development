@@ -12,11 +12,18 @@ from contextvars import ContextVar
 from pathlib import Path
 
 SECRET = re.compile(
-    r"(?im)(?:\b|_)(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
-    r"""['"]?[ \t]*(?:=[ \t]*['"]?[^\s'"]|:[ \t]*(?:['"][^\s'"]"""
-    r"|[^\s]+(?=[ \t]*$)|[^\s]*[\d_+/=.-][^\s]*))"
+    r"(?im)"
+    r"(?:\b|_)(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
+    r"""['"]?[ \t]*(?:=[ \t]*['"]?[^\s'"]|:[ \t]*['"][^\s'"])"""
+    r"|(?:\b|_)(?:password|пароль|secret|api[_ -]?key|ключ api)"
+    r"[ \t]*:[ \t]*(?:[^\s]+(?=[ \t]*$)"
+    r"|[^\s]*(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])[^\s]*|\d{8,})"
+    r"|(?:\b|_)(?:token|токен)"
+    r"[ \t]*:[ \t]*(?:[a-zA-Z0-9_+/=.-]{4,}(?=[ \t]*$)"
+    r"|[^\s]*(?:[a-zA-Zа-яА-ЯёЁ][\d_+/=.-]|[\d_+/=.-][a-zA-Zа-яА-ЯёЁ])[^\s]*|\d{8,})"
     r"|\bauthorization[ \t]*:[ \t]*bearer[ \t]+\S+"
-    r"|\bbearer[ \t]+(?!(?:authentication|authorization|tokens?|auth|scheme)\b)[a-z0-9._~+/-]+"
+    r"|\bbearer[ \t]+(?!(?:authentication|authorization|tokens?|auth|scheme)\b)"
+    r"(?:[a-z0-9._~+/-]*[\d._~+/-][a-z0-9._~+/-]*|[a-z0-9]{12,}|[a-z0-9]{5,}(?=[ \t]*$))"
     r"|(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8,}|-----BEGIN [^\n]*PRIVATE KEY"
 )
 
