@@ -82,6 +82,11 @@ class Session:
                 self.archive.save()
             LOG.info("history_compacted", extra={"rows": self._history.compacted})
             return "Выдержки из диалога\n" + "\n".join(self._history.notes)
+        if cmd == "/recall":
+            if not self.profile.sessions:
+                return "В этом профиле архив диалогов отключён."
+            archive = self.archive or Archive(self.profile.profile_id)
+            return archive.search(arg)
         if not self.archive:
             return None
         if cmd == "/sessions":

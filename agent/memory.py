@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from .observability import LOG
+from .search import search_files
 from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
 from .storage import MemoryErrorLocal as MemoryErrorLocal
 from .tools import Arguments, InvalidArguments, Parameter, Tool, ToolSpec, text_arg
@@ -152,17 +153,12 @@ class Memory:
         return f"Запомнить в {_FILES[key]} «{text}»?   /accept или /reject"
 
     def search(self, args: Arguments, timeout: float) -> str:
-        term = text_arg(args, "query").strip().casefold()
-        if not term or len(term) > 100 or self.notes.is_symlink():
+        if self.notes.is_symlink():
             raise InvalidArguments
-        results = []
-        for path in sorted(self.notes.glob("*.md"))[:64]:
-            for line in read_md(path, 32000).splitlines():
-                if term in line.casefold():
-                    results.append(f"{path.name} · {line[:350]}")
-                    if len(results) == 5:
-                        return "\n".join(results)
-        return "\n".join(results) or "В тематических заметках совпадений нет."
+        found = search_files(
+            sorted(self.notes.glob("*.md"))[:64], text_arg(args, "query"), 32000, timeout=timeout
+        )
+        return found or "В тематических заметках совпадений нет."
 
     def tools(self) -> tuple[Tool, ...]:
         return (
@@ -179,7 +175,9 @@ class Memory:
                 self.propose,
             ),
             Tool(
-                ToolSpec("memory_search", "Поиск фразы в личных заметках Markdown.", ("query",)),
+                ToolSpec(
+                    "memory_search", "Поиск в заметках по началам слов в любом порядке.", ("query",)
+                ),
                 self.search,
             ),
         )

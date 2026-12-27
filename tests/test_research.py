@@ -232,7 +232,9 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(S_IMODE((first.path / name).stat().st_mode), 0o600)
         (first.notes / "topic.md").write_text("Проект Маяк\nдругая строка")
         self.assertNotIn("Маяк", first.context())
-        self.assertEqual(first.search({"query": "маяк"}, 1), "topic.md · Проект Маяк")
+        self.assertEqual(
+            first.search({"query": "маяк"}, 1), "topic.md · Проект Маяк\nдругая строка"
+        )
         (first.path / "SOUL.md").write_text("# Стиль\nПиши лаконично")
         self.assertIn("Пиши лаконично", Memory("a").context())
 

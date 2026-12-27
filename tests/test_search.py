@@ -1,0 +1,61 @@
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from agent.config import DEFAULT_PROFILE, load_profile
+from agent.memory import Memory
+from agent.runtime import open_session
+from agent.tools import InvalidArguments
+
+
+class SearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
+        self.memory = Memory("test")
+
+    def test_prefix_order_neighbours_and_file_boundaries(self) -> None:
+        (self.memory.notes / "one.md").write_text(
+            "вне-1\nдо-2\nдо-1\nПроект МАЯК отгрузили\nпосле-1\nпосле-2\nвне-2"
+        )
+        for name in ("two", "three"):
+            (self.memory.notes / f"{name}.md").write_text("Маяк — отгрузка")
+        result = self.memory.search({"query": "отгруз маяк"}, 1)
+        self.assertIn("до-2\nдо-1\nПроект МАЯК отгрузили\nпосле-1\nпосле-2", result)
+        self.assertNotIn("вне-", result)
+        self.assertIn("two.md · Маяк — отгрузка", result)
+        self.assertIn("three.md · Маяк — отгрузка", result)
+        self.assertNotIn("Проект", self.memory.search({"query": "маяк OR неизвестно"}, 1))
+        self.assertFalse(list(self.home.rglob("*.db")))
+
+    def test_search_refresh_limit_and_deadline(self) -> None:
+        file = self.memory.notes / "one.md"
+        file.write_text("Проект Маяк")
+        self.assertIn("Маяк", self.memory.search({"query": "маяк"}, 1))
+        file.write_text("Другой проект")
+        self.assertNotIn("Маяк", self.memory.search({"query": "маяк"}, 1))
+        for query in ("", "* )", "a" * 101):
+            with self.assertRaises(InvalidArguments):
+                self.memory.search({"query": query}, 1)
+        with self.assertRaises(TimeoutError):
+            self.memory.search({"query": "маяк"}, 0)
+
+    def test_local_recall_does_not_resume_or_send_history(self) -> None:
+        profile = load_profile(DEFAULT_PROFILE.with_name("research.toml"))
+        with open_session(profile, chat=True) as session:
+            session.remember("Договор по Маяку", "Отправили в пятницу")
+            session.reset()
+            self.assertIn("Отправили в пятницу", session.local("/recall маяк договор") or "")
+            self.assertEqual(session.request("next").history, ())
+            self.assertNotIn("Маяку", session.request("next").instructions)
+            session.local("/private")
+            session.remember("Киоск", "Приватная смена")
+            self.assertNotIn("Приватная", session.local("/recall киоск") or "")
+            self.assertIn("Укажите слова", session.local("/recall *") or "")
+        with open_session(profile) as session:
+            self.assertIn("пятницу", session.local("/recall договор") or "")
+            self.assertIsNone(session.archive)
+        with open_session(load_profile()) as session:
+            self.assertIn("отключён", session.local("/recall договор") or "")

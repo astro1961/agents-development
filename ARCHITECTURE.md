@@ -45,6 +45,8 @@ flowchart TD
     Policies -->|Подтверждение| Chat
     Web --> Registry
     Memory --> Registry
+    Memory --> FTS["search.search_files · SQLite FTS5 в памяти"]
+    Archive -->|/recall| FTS
     Session --> History["conversation.History · последние пары и выдержки"]
     Session -->|Чат с sessions| Archive["conversation.Archive"] --> MD
     Policies -->|Сверка ссылок| Web
@@ -97,6 +99,7 @@ flowchart TD
 | `runtime.py` | Выбор фабрик по профилю, проверка разрешений и освобождение ресурсов сессии |
 | `capabilities.py` | Контракт расширения и регистрация встроенных групп. Здесь подключаются веб, память, навыки и отчёты магазина |
 | `web.py` | Запуск Tavily, проверка литералов IP и адресов страниц, выбор фрагментов, нумерация и проверка ссылок |
+| `search.py` | Полнотекстовый поиск по строкам Markdown, ранжирование и выдача соседних строк в пределах документа |
 | `memory.py` | Чтение профиля, локальные правки Markdown, предложения и поиск в заметках |
 | `research.toml` | Наборы web и memory, калькулятор и лимиты исследования |
 | `marketplace/store.py`, `marketplace/sample.py` | Контракт снимка, две учебные витрины, SQLite и выборки по компании |
