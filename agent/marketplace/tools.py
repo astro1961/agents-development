@@ -71,7 +71,7 @@ def report_tool(name: str, reports: Reports) -> Tool:
 
 
 @contextmanager
-def sample_tools() -> Iterator[tuple[Tool, ...]]:
+def sample_reports() -> Iterator[Reports]:
     """The host selects the seller, never the model. No real credentials or network."""
     LOG.info("market_demo_started")
     end = datetime.now(ZoneInfo("Europe/Moscow")).date() - timedelta(days=1)
@@ -86,9 +86,15 @@ def sample_tools() -> Iterator[tuple[Tool, ...]]:
             LOG.error("market_demo_failed")
             raise ValueError("market initialization") from exc
         try:
-            yield tuple(report_tool(name, reports) for name in REPORTS)
+            yield reports
         finally:
             LOG.info("market_demo_finished")
+
+
+@contextmanager
+def sample_tools() -> Iterator[tuple[Tool, ...]]:
+    with sample_reports() as reports:
+        yield tuple(report_tool(name, reports) for name in REPORTS)
 
 
 _COMMANDS = {

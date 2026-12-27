@@ -217,3 +217,12 @@ flowchart LR
     ExternalHook -->|JSON stdin| Process[Доверенная программа]
     Process -->|JSON stdout| ExternalHook --> Verdict
 ```
+
+[Сводка директора](docs/MARKETPLACE.md#вопросы-на-решение-директора) реализована отдельной точкой входа marketplace.brief с тем же источником, что и отчёты чата.
+
+```mermaid
+flowchart LR
+    Sample[sample_reports] --> Items --> Brief[weekly]
+    Brief --> JSON
+    Brief -->|stage| Reviews[Локальная очередь] --> Director
+```
