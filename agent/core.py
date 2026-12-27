@@ -1,6 +1,7 @@
 """Bounded synchronous task loop. One step is one provider invocation."""
 
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
@@ -32,6 +33,17 @@ class Result:
     reasoning_chars: int = 0
 
 
+@dataclass(frozen=True)
+class Execution:
+    session: Session
+    ctx: TaskContext
+    provider: Provider
+    budget: Budget
+
+
+active: ContextVar[Execution] = ContextVar("active_task")
+
+
 def run_task(
     question: str,
     session: Session,
@@ -44,7 +56,11 @@ def run_task(
     started = time.monotonic()
     budget = budget or Budget(limits.max_steps, limits.max_tool_calls)
     deadline = min(started + limits.timeout_seconds, budget.deadline)
+    parent = active.get(None)
+    if parent:
+        deadline = min(deadline, parent.ctx.deadline)
     ctx = TaskContext(question.strip(), started, deadline)
+    execution = Execution(session, ctx, provider, budget)
     repairs = 0
     phase = "hook"
 
@@ -57,18 +73,18 @@ def run_task(
     def finish(status: str, answer: str | None = None) -> Result:
         elapsed = ctx.duration_ms
         usage: dict[str, int] = {}
-        for response in ctx.responses:
+        for response in (*ctx.responses, *ctx.child_responses):
             for name, count in response.usage.items():
                 usage[name] = usage.get(name, 0) + count
         result = Result(
             status,
             answer,
-            ctx.step,
+            ctx.total_steps,
             ctx.tool_calls,
             elapsed,
             usage,
             ctx.responses[-1].finish_reason if ctx.responses else None,
-            sum(r.reasoning_chars for r in ctx.responses),
+            sum(r.reasoning_chars for r in (*ctx.responses, *ctx.child_responses)),
         )
         if session.archive and not session.archive.enabled:
             ctx.flags.add("private")
@@ -124,14 +140,19 @@ def run_task(
             phase = "tool"
             LOG.debug("tool_call", extra={"tool_calls": ctx.tool_calls + 1})
             timeout = remaining()
+            if ctx.tool_calls >= limits.max_tool_calls:
+                raise ToolFailure("tool_limit")
             budget.reserve(tool=True)
             ctx.tool_calls += 1
+            token = active.set(execution)
             try:
                 text = tool.execute(call.arguments, timeout)
             except InvalidArguments:
                 budget.refund_tool()
                 ctx.tool_calls -= 1
                 raise
+            finally:
+                active.reset(token)
             ctx.tool_ms = (timeout - remaining()) * 1000
             phase = "hook"
 
@@ -152,7 +173,7 @@ def run_task(
         return Result("empty_task", None, 0, 0, 0)
     try:
         initial = session.hooks.on_task_start(ctx)
-        while ctx.step < limits.max_steps:
+        while ctx.total_steps < limits.max_steps:
             phase = "hook"
             if initial is not None:
                 reply: Decision = initial
@@ -185,7 +206,9 @@ def run_task(
                 ):
                     return finish("invalid_response")
                 phase = "hook"
-                decision = session.hooks.after_model(ctx, raw, last=ctx.step == limits.max_steps)
+                decision = session.hooks.after_model(
+                    ctx, raw, last=ctx.total_steps == limits.max_steps
+                )
                 remaining()
                 ctx.end_attempt("retry" if decision is None else "ok")
                 if decision is None:
@@ -203,7 +226,7 @@ def run_task(
                 return finish("invalid_response")
             if ctx.final_only:
                 return finish("forbidden_tool")
-            if ctx.step == limits.max_steps:
+            if ctx.total_steps == limits.max_steps:
                 return finish("step_limit")
             if len(batch) > limits.max_tool_calls - ctx.tool_calls:
                 return finish("tool_limit")
@@ -218,7 +241,7 @@ def run_task(
                         phase != "tool"
                         or isinstance(exc, RejectedArguments)
                         or repairs >= limits.argument_retries
-                        or ctx.step + 1 >= limits.max_steps
+                        or ctx.total_steps + 1 >= limits.max_steps
                         or ctx.tool_calls >= limits.max_tool_calls
                     ):
                         return finish("invalid_arguments")

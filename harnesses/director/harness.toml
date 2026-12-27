@@ -1,6 +1,6 @@
 provider = "demo"
 tools = ["calculate", "get_profit_summary", "get_loss_makers", "get_unit_economics"]
-toolsets = ["memory", "skills", "learning"]
+toolsets = ["memory", "skills", "learning", "subagents"]
 sessions = true
 
 [limits]

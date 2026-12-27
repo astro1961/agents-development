@@ -28,6 +28,8 @@ class TaskContext:
     started: float = field(default_factory=time.monotonic)
     deadline: float = float("inf")
     responses: list[ModelResponse] = field(default_factory=list)
+    child_responses: list[ModelResponse] = field(default_factory=list)
+    children: list["Result"] = field(default_factory=list)
     step: int = 0
     tool_calls: int = 0
     observations: tuple[Observation, ...] = ()
@@ -37,6 +39,10 @@ class TaskContext:
     flags: set[str] = field(default_factory=set)
     declined: set[str] = field(default_factory=set)
     attempts: list[Attempt] | None = None
+
+    @property
+    def total_steps(self) -> int:
+        return self.step + sum(child.steps for child in self.children)
 
     def start_attempt(self, call: ToolCall | None = None) -> None:
         if self.attempts is not None:

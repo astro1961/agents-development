@@ -176,6 +176,12 @@ class Marketplace(Capability):
         return self._tools
 
 
+def _subagents(profile: Profile, stack: ExitStack) -> Capability:
+    from .subagents import Subagents
+
+    return Subagents(profile)
+
+
 def _learning(profile: Profile, stack: ExitStack) -> Capability:
     from .learning import Learning
 
@@ -184,6 +190,7 @@ def _learning(profile: Profile, stack: ExitStack) -> Capability:
 
 BUILTINS: dict[str, Factory] = {
     "learning": _learning,
+    "subagents": _subagents,
     "basic": lambda profile, stack: Basic(),
     "web": WebCapability,
     "memory": MemoryCapability,

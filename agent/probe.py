@@ -39,6 +39,14 @@ def diff_runs(base: Run, other: Run) -> dict[str, int | None]:
     return delta
 
 
+def boundary(bundle: Path) -> dict[str, str]:
+    roles = bundle / "subagents"
+    if bundle.is_symlink() or roles.is_symlink():
+        raise ValueError("Invalid bundle path")
+    files = [bundle / "harness.toml", bundle / "hooks.toml", *roles.glob("*.toml")]
+    return {p.relative_to(bundle).as_posix(): read_md(p, 32000) for p in files}
+
+
 class Probe:
     def __init__(
         self,
@@ -53,7 +61,7 @@ class Probe:
         if not bundle.is_dir() or not question.strip() or not 1 <= workers <= 8:
             raise ValueError("Invalid probe")
         self.profile = load_profile(bundle)
-        self.config = read_md(bundle / "harness.toml", 32000)
+        self.config = boundary(bundle)
         self.question = question
         self.budget = budget
         self.executor = executor
@@ -66,8 +74,8 @@ class Probe:
     def run(self, name: str, bundle: Path) -> Run:
         if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", name) or not bundle.is_dir():
             raise ValueError("Invalid candidate")
-        if read_md(bundle / "harness.toml", 32000) != self.config:
-            raise ValueError("Candidate changed harness.toml")
+        if boundary(bundle) != self.config:
+            raise ValueError("Candidate changed protected configuration")
         profile = load_profile(bundle)
         target = private_dir(self.path / name)
         with (

@@ -171,7 +171,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             return request
 
         def on_task_end(self, ctx: TaskContext, result: Result) -> None:
-            for response in ctx.responses:
+            for response in (*ctx.child_responses, *ctx.responses):
                 stats.record(response.usage)
             stats.reasoning_chars += result.reasoning_chars
 

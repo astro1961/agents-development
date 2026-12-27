@@ -93,6 +93,16 @@ class TraceHook(Hook):
             "duration_ms": result.duration_ms,
             "usage": _counts(result.usage),
             "events": events,
+            "children": [
+                {
+                    "steps": child.steps,
+                    "tool_calls": child.tool_calls,
+                    "status": _status(child.status),
+                    "usage": _counts(child.usage),
+                    "duration_ms": child.duration_ms,
+                }
+                for child in ctx.children
+            ],
         }
         try:
             runs = private_dir(profile_path(self.profile_id) / "runs")

@@ -197,3 +197,13 @@ flowchart LR
     Probe --> Reflector --> Experience[EXPERIENCE.md и fragments]
     Experience --> FTS5 --> Editor
 ```
+
+Модуль `subagents.py` регистрирует способность subagents для одного уровня вложенности.
+
+```mermaid
+flowchart LR
+    Parent[run_task] --> Delegate --> Role[Профиль роли] --> Child[Дочерний run_task]
+    Parent --> Budget
+    Child --> Budget
+    Child --> ParentPolicy --> Reports
+```
