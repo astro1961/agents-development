@@ -17,12 +17,13 @@ typecheck:
 
 AGENT_ENV_DIR ?= $(if $(wildcard $(HOME)/.env),$(HOME)/.env,)
 MODEL ?=
+WORKSPACE ?=
 
 demo:
 	@$(PYTHON) -m agent chat --demo
 
 chat:
-	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" $(PYTHON) -m agent chat $(if $(MODEL),--model "$(MODEL)",)
+	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" $(PYTHON) -m agent chat $(if $(MODEL),--model "$(MODEL)",) $(if $(WORKSPACE),--workspace "$(WORKSPACE)",)
 
 research:
 	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" $(PYTHON) -m agent chat --profile agent/research.toml

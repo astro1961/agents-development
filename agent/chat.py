@@ -27,6 +27,7 @@ from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
+from .markdown import render_markdown
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .observability import LOG, LOG_PATH
@@ -178,13 +179,19 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
 
     parser = Parser(prog="python3 -m agent chat", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("research.toml"))
+    mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("workspace.toml"))
     mode.add_argument("--demo", action="store_true", help="локальный показ")
     parser.add_argument(
         "--model",
         choices=MODEL_PRESETS,
         default=None,
         help="пресет облачной модели (nvidia, alibaba, cloudflare)",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="рабочая папка для инструментов files и tables",
     )
     parser.add_argument("--recover", action="store_true", help="сохранять прерванные запросы")
     try:
@@ -200,6 +207,8 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     with ExitStack() as stack:
         try:
             loaded = load_profile(args.profile)
+            if args.workspace is not None:
+                loaded = replace(loaded, workspace=args.workspace)
             if args.model:
                 if loaded.provider == "demo":
                     raise ValueError("demo_model")
@@ -349,6 +358,10 @@ def chat_loop(
             name += " " + safe(str(call.arguments["name"]))
         elif name in {"web_search", "web_extract"} and session.web:
             detail = f" · источников: {len(session.web.sources)}"
+        elif name.startswith(("file_", "table_")) and "path" in call.arguments:
+            detail = " " + safe(str(call.arguments["path"]))[:60]
+        elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:
+            detail = " " + safe(str(call.arguments["task_id"]))
         line_text = f"  ✓ {name}{detail}  {millis:.1f} ms"
         if tty:
             print(f"\033[2m{line_text}\033[0m", flush=True)
@@ -401,6 +414,10 @@ def chat_loop(
         completions = list(commands)
         if cloud:
             completions.extend(f"/model {name}" for name in MODEL_PRESETS)
+        if "/task" in commands:
+            completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
+        if "/tasks" in commands:
+            completions.extend(("/tasks all", "/tasks done"))
         ui: PromptSession[str] = PromptSession(
             [("class:prompt", " › ")],
             style=STYLE,
@@ -628,7 +645,11 @@ def chat_loop(
                 elif not writing:
                     if had_intermediate:
                         print(flush=True)
-                    print(safe(result.answer))
+                    if tty:
+                        width = shutil.get_terminal_size().columns
+                        print_formatted_text(render_markdown(result.answer, width=width))
+                    else:
+                        print(safe(result.answer))
                 show_warning()
                 if result.status == "ok":
                     for capability in session.capabilities.values():

@@ -5,7 +5,7 @@ import json
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -66,6 +66,9 @@ def execute(argv: Sequence[str]) -> Result:
     parser.add_argument(
         "--profile", type=Path, default=DEFAULT_PROFILE, help="файл TOML или каталог харнесса"
     )
+    parser.add_argument(
+        "--workspace", type=Path, default=None, help="рабочая папка для files/tables"
+    )
     parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
     try:
         args = parser.parse_args(argv)
@@ -73,7 +76,10 @@ def execute(argv: Sequence[str]) -> Result:
         return Result("usage_error", None, 0, 0, 0)
     with ExitStack() as stack:
         try:
-            session = stack.enter_context(open_session(load_profile(args.profile)))
+            loaded = load_profile(args.profile)
+            if args.workspace is not None:
+                loaded = replace(loaded, workspace=args.workspace)
+            session = stack.enter_context(open_session(loaded))
         except MemoryErrorLocal:
             LOG.error("memory_open_failed")
             return Result("memory_error", None, 0, 0, 0)
@@ -129,7 +135,7 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
         if skip_next:
             skip_next = False
             continue
-        if token == "--profile":
+        if token in ("--profile", "--workspace"):
             skip_next = True
             continue
         if token == "--json":

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from agent.chat import Stats, api_key, safe
 from agent.cli import main
+from agent.markdown import render_markdown
 from agent.nvidia import read_stream
 from agent.observability import LOG_PATH
 from agent.providers import Answer, ProviderFailure
@@ -157,7 +158,10 @@ class ChatTests(unittest.TestCase):
             return FakeProvider(name, emit_reasoning=emit_reasoning)
 
         output = io.StringIO()
-        cmds = "/model\nпривет\n/model cloudflare\n/model nvidia\n/stats\n/exit\n"
+        cmds = (
+            "/model\n/files\n/task add Тестовая задача !high\n/tasks\n"
+            "привет\n/model cloudflare\n/model nvidia\n/stats\n/exit\n"
+        )
         with (
             tempfile.TemporaryDirectory() as folder,
             chdir(folder),
@@ -166,11 +170,14 @@ class ChatTests(unittest.TestCase):
             patch("sys.stdin", io.StringIO(cmds)),
             redirect_stdout(output),
         ):
-            code = main(["chat", "--model", "alibaba"])
+            Path(folder, "sample.md").write_text("# Заголовок\n")
+            code = main(["chat", "--model", "alibaba", "--workspace", folder])
             logs = LOG_PATH.read_text()
         self.assertEqual(code, 0)
         text = output.getvalue()
         self.assertIn("alibaba · qwen-flash", text)
+        self.assertIn("sample.md", text)
+        self.assertIn("Тестовая задача", text)
         self.assertIn("· мысли: шаг 1", text)
         self.assertIn("ответ от qwen-flash", text)
         self.assertIn("Проверьте ключ модели", text)
@@ -181,5 +188,39 @@ class ChatTests(unittest.TestCase):
         self.assertIn("qwen-flash", closed)
         self.assertIn("nvidia/nemotron-3.5-lightning-30b-a3b", closed)
         self.assertIn('"event": "model_switched"', logs)
-        self.assertIn('"profile": "research"', logs)
+        self.assertIn('"profile": "workspace"', logs)
         self.assertNotIn("шаг 1", logs)
+        self.assertNotIn("Тестовая задача", logs)
+
+    def test_markdown_renderer_formats_elements_and_strips_control_chars(self) -> None:
+        sample = (
+            "# Заголовок \x1b[31mопасный\x1b[0m\n\n"
+            "Текст с **жирным**, *курсивом*, `кодом` и ссылкой [1].\n\n"
+            "- [x] Готово\n"
+            "- [ ] В работе\n\n"
+            "| Товар | Сумма |\n"
+            "| --- | ---: |\n"
+            "| Хлеб | 50 |\n\n"
+            "```python\n"
+            "x = **not_bold**\n"
+            "```\n\n"
+            "Источники\n"
+            "[1] Документация\n"
+            "    https://docs.python.org/3/\n"
+        )
+        rendered = render_markdown(sample, width=80)
+        joined = "".join(item[1] for item in rendered)
+        self.assertNotIn("\x1b", joined)
+        self.assertIn("Заголовок", joined)
+        self.assertIn("жирным", joined)
+        self.assertNotIn("**жирным**", joined)
+        self.assertIn("☑ ", joined)
+        self.assertIn("☐ ", joined)
+        self.assertIn("─┼─", joined)
+        self.assertIn("x = **not_bold**", joined)
+        self.assertIn("Источники", joined)
+        self.assertIn("https://docs.python.org/3/", joined)
+        styles = {item[0] for item in rendered if item[0]}
+        self.assertIn("bold", styles)
+        self.assertIn("italic", styles)
+        self.assertIn("bold #e0af68", styles)

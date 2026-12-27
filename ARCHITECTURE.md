@@ -4,7 +4,7 @@
 
 Приложение поддерживает однократные задачи и интерактивный чат. В однократном режиме по умолчанию в роли модели работает `DemoProvider` с фиксированными правилами. Он умеет запросить вычисление или поиск по трём вымышленным вакансиям. Однократный локальный запуск не требует ключей, сети или сторонних библиотек.
 
-Профиль [research](docs/RESEARCH.md) запускается командой `make research`. Он объединяет NVIDIA, поиск Tavily и редактируемую память Markdown. В чате можно вернуться к диалогу через `/resume`.
+Профиль [workspace](agent/workspace.toml) запускается по умолчанию командой `make chat` (`python3 -m agent chat`). Он объединяет работу с файлами, Markdown и таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), личный список задач, веб-поиск Tavily, память Markdown, навыки, архив диалогов и рендер Markdown в терминале. Для чистого веб-исследования оставлен профиль [research](docs/RESEARCH.md) (`make research`). В чате можно переключать бесплатные модели (`/model nvidia|alibaba|cloudflare`) и возвращаться к диалогу через `/resume`.
 
 Запуск `make demo` проводит через четыре локальных запроса к калькулятору и учебному поиску вакансий. [Профиль помощника](harnesses/assistant) показывает работу с каталогом настроек, навыками и делегированием.
 
@@ -41,6 +41,8 @@ flowchart TD
     Groups -->|Команды и подсказки| Chat
     Groups --> Web["web.Web"] --> Tavily["tavily-search"]
     Groups --> Memory["memory.Memory"] --> MD["Каталог профиля Markdown"]
+    Groups --> Files["files.Workspace + tables.Tables"] --> WS["Рабочая папка (--workspace)"]
+    Groups --> Tasks["tasks.Tasks"] --> MD
     Profile -->|Подсказки, навыки и стартовая память| Runtime
     Groups --> Skills["skills.Skills"] --> Registry
     Skills --> Builtin["Встроенные и профильные SKILL.md"]
@@ -51,6 +53,9 @@ flowchart TD
     Policies -->|Подтверждение| Chat
     Web --> Registry
     Memory --> Registry
+    Files --> Registry
+    Tasks --> Registry
+    Chat --> Markdown["markdown.render_markdown · FormattedText"]
     Memory --> FTS["search.search_files · SQLite FTS5 в памяти"]
     Archive -->|/recall| FTS
     Session --> History["conversation.History · последние пары и выдержки"]
@@ -91,9 +96,9 @@ flowchart TD
 
 | Модуль в `agent/` | Ответственность |
 | --- | --- |
-| `__main__.py`, `cli.py` | Точка входа, журналирование запуска, выбор профиля, локальная проверка команд, ограничение stdin, создание сессии и безопасный вывод результата |
-| `config.py`, `default.toml` | Загрузка одиночного TOML через `read_md` или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений и верхних/нижних границ лимитов |
-| `chat.py` | Терминальный чат `prompt_toolkit` (по умолчанию `research.toml` с интернетом, памятью и архивом), отделённое поле ввода с `Alt+Enter`, пресеты `--model`/`/model` (`nvidia`/`alibaba`/`cloudflare`), живой вывод размышлений курсивом (`emit_reasoning`), модель в панели usage, закрытие `provider.close()`, освобождение `Recovery` и статистика |
+| `__main__.py`, `cli.py` | Точка входа, журналирование запуска, выбор профиля и `--workspace`, локальная проверка команд, ограничение stdin, создание сессии и безопасный вывод результата |
+| `config.py`, `default.toml` | Загрузка одиночного TOML через `read_md` или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений, границ лимитов и runtime-пути `workspace` |
+| `chat.py`, `markdown.py` | Терминальный чат `prompt_toolkit` (по умолчанию `workspace.toml` с файлами, таблицами, задачами, интернетом, памятью и архивом), `--workspace`, отделённое поле ввода с `Alt+Enter`, пресеты `--model`/`/model` (`nvidia`/`alibaba`/`cloudflare`), рендер Markdown поверх `safe()` (заголовки, таблицы, код, списки, `Источники`), живой вывод размышлений курсивом (`emit_reasoning`), модель в панели usage, закрытие `provider.close()`, освобождение `Recovery` и статистика |
 | `credentials.py` | Чтение разрешённых ключей через `O_DIRECTORY\|O_NOFOLLOW` с привязкой зарезервированных имён и блокировкой `TAVILY_API_KEY`/системных env без экспорта |
 | `nvidia.py`, `nvidia.toml`, `local.toml`, `alibaba.toml`, `cloudflare.toml` | [Общий клиент Chat Completions](docs/adr/0012-compatible.md), HTTP/1.1 keep-alive (с дочитыванием хвоста chunked SSE и проверкой `response.isclosed()`), `ensure_ascii=False`, реальный wall-clock дедлайн, сборка и нормализация вызовов (Workers AI, `stop`+`tool_calls`, разреженные индексы) из JSON и SSE, сохранение `usage`/`reasoning_chars` при ошибках и причины остановки |
 | `harness.py` | Одна сессия на профиль, единая маршрутизация локальных команд с разбором по пробельным символам Unicode, очистка архива при `/forget` и сборка запроса |
@@ -101,17 +106,16 @@ flowchart TD
 | `conversation.py` | Инкрементальный архив диалога с нормализацией `\r\n`/`\r`, stat-кэш `revision`, перезапись при `/forget` и ограничение истории для модели |
 | `storage.py` | Приватный каталог профиля (`O_DIRECTORY\|O_NOFOLLOW` + `fchmod`), чтение Markdown, линейный ReDoS-безопасный фильтр `SECRET`/`has_secret`, блокировка с дедлайном и атомарная замена |
 | `hooks.py` | [Контекст задачи и события сеанса](docs/HOOKS.md), порядок обработчиков, запрос подтверждения и кеш |
-| `policies.py` | Телеметрия, дата, рамка `<user_memory_data>`, подтверждение веб-вызовов при наличии памяти/истории/навыка, раздельные лимиты `web_search`/`web_extract`, `final_only` при `citation_retry` и сохранение результатов инструментов при синтезе |
+| `policies.py` | Телеметрия, дата, рамка `<user_memory_data>`, подтверждение веб-вызовов при наличии памяти/истории/навыка/прочитанных файлов или задач, `FilesHook`/`TasksHook` с защитой от непрямой инъекции из веба и файлов, раздельные лимиты `web_search`/`web_extract`, `final_only` при `citation_retry` и сохранение результатов инструментов при синтезе |
 | `core.py` | Цикл выполнения, атомарная резервация бюджета шага и пакета, каноническая защита `mutating`-вызовов от повтора до запуска, мягкий отказ внутри `ToolBatch`, учёт `usage` при сбоях и причина остановки |
 | `providers.py` | Протокол модели, структуры решений, перенос `usage` в `ProviderFailure` и общий бюджет текста запроса после обработки хуками |
 | `tools.py` | Реестр действий, проверка прав, флаг `mutating`, `canonical_call`, типизированные параметры и общая JSON Schema для провайдеров |
 | `demo.py` | Имитатор модели, калькулятор с `localcontext(prec=28)` и нормализацией `-0` и поиск по синтетическим данным |
 | `runtime.py` | Выбор фабрик по профилю, проверка разрешений и освобождение ресурсов сессии |
-| `capabilities.py` | Контракт расширения, встроенные группы basic, web, memory, skills, learning и subagents |
-| `web.py` | Запуск Tavily в минимальном окружении с потоковым лимитом 4 МБ, IDNA/IPv6-проверка `public_url()`, RFC 1123 `_SITE`, ограниченный выбор фрагментов `excerpt()`, нумерация и проверка цитат |
-| `search.py` | Полнотекстовый поиск FTS5 по строкам Markdown с потокобезопасным in-memory LRU-кэшем по `stat`, `AND` + `OR` fallback (до 1000 кандидатов, латинское свёртывание диакритики без порчи `й`/`ё`, третий уровень по русским основам) и устойчивостью к повреждённым файлам |
-| `memory.py` | Чтение профиля, локальные правки Markdown, `mutating` предложения с минимальной цитатой и поиск в заметках с замкнутой рамкой `<memory_notes>` и очисткой вложенных тегов |
-| `research.toml` | Наборы web, memory и skills, калькулятор и лимиты исследования |
+| `capabilities.py` | Контракт расширения, встроенные группы `basic`, `web`, `memory`, `skills`, `files`, `tasks`, `learning` и `subagents` |
+| `files.py`, `tables.py` | Песочница рабочей папки (`O_DIRECTORY\|O_NOFOLLOW`, запрет скрытых путей/секретов/симлинков/hardlink, `has_secret`, `<file_data>`, лимиты 128 КБ), чтение/поиск/запись/правка Markdown и текста, чтение и точные `Decimal`-агрегации `.csv`/`.tsv`/`.md`/`.xlsx` (stdlib `zipfile`+XML с защитой от zip-bomb и XXE) и запись таблиц с нейтрализацией CSV-формул |
+| `tasks.py` | Приватный чек-лист профиля `tasks.md` (`0600`, `locked()`, `<tasks_data>`, `has_secret`), локальные команды `/tasks`/`/task` и инструменты `task_list`/`task_add`/`task_update`/`task_delete` |
+| `workspace.toml`, `research.toml` | Универсальный профиль чата (`web`, `memory`, `skills`, `files`, `tasks`, `calculate`, `confirm_tools` для записи) и исследовательский профиль (`web`, `memory`, `skills`, `calculate`) |
 | `trace.py` | Отбор безопасных метаданных попыток и сохранение траектории задачи с ротацией `runs/` (`AGENT_TRACE_MAX_RUNS`) |
 | `observability.py` | Формат событий, общая очистка вывода терминала `safe()` с нормализацией пробелов Unicode `Zs` (`\u00a0`, `\u202f` и др.) в обычный пробел, права `0700`/`0600` (`O_NONBLOCK`, `st_nlink==1`) и ротация журнала приложения |
 | `budget.py`, `sdk.py`, `api.py` | Потокобезопасный общий бюджет без мутации `token_cap`, SDK v1 с SQLite WAL, O(1)-таблицей `daily_usage` (триггеры + миграция), защитой `reconcile()` и глобальным `running`; WSGI-адаптер с pre-auth проверкой |

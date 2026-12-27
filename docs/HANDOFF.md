@@ -1,58 +1,40 @@
-# Handoff — agents-development (2026-12-27)
-
-## Цель следующей сессии
-1. **Тестирование агента на реальных данных и реальных инструментах** (живой веб `tavily-search`, память/заметки/цитаты `/cite`, навыки `SKILL.md`, архив `/sessions`/`/resume`/`/recall`, восстановление `--recover`, делегирование `/delegate`, HTTP-сервис `AgentService`, ансамбли `Study`) на бесплатных облачных профилях (`nvidia`, `alibaba`, `cloudflare`).
-2. **Выправить форматирование текста в терминальном чате** (открытая задача в `docs/TODO.md`: Markdown-рендер поверх `safe()`, отступы, переносы длинных строк, оформление блока `Источники`).
+# Handoff — agents-development (2026-12-28)
 
 ## Текущее состояние репозитория
-- **Путь / ветка / HEAD:** `/home/astro/astro1961-repo/projects/agents-development`, `master`, чистая история после коммита `e33dfc8`.
-- **Ключевые последние коммиты (без дублирования деталей — см. `git show <hash>`):**
-  - `55138ab` — безопасность границ, ReDoS-безопасный `SECRET`, `public_url()`, `credentials.py`, pre-auth `api.py`, `Study` изоляция.
-  - `0cbfe25` — учёт бюджета, гонки SDK, реальный wall-clock дедлайн и SSE в `nvidia.py`, логика ядра.
-  - `d15d39a` — FTS5, архивы, `Recovery`, подпроцессы, CLI/чат, стратегии `Study`/`Router`/`improve`.
-  - `f5d8602` — оптимизации (#13–#15): in-memory LRU FTS5 кэш, инкрементальный архив, SQLite WAL + O(1) `daily_usage`, HTTP/1.1 keep-alive, `final_thinking = false`.
-  - `ae34058` — изоляция синтеза `Study` без инструментов + актуализация доков.
-  - `2abe097` — фикс chunked SSE keep-alive (`_drain_stream_tail` + `response.isclosed()`), пробелы `Zs` в `safe()`, кириллица `й`/`ё` и русские падежи в `search.py`.
-  - `d63ad0c` — замкнутая рамка `<memory_notes>` и очистка тегов против prompt injection.
-  - `e33dfc8` — рабочий терминальный чат (`research.toml` по умолчанию, `make chat`, `--model`/`/model nvidia|alibaba|cloudflare`, отделённое поле ввода с `Alt+Enter`, модель в строке usage, живой вывод размышлений приглушённым курсивом `emit_reasoning`, `provider.close()`, логирование `model_switched`).
-- **Проверки:** `make check` (`213/213` unittest, `ruff`, `mypy --strict`), `make eval` (`20/20`), `make retrieval-benchmark` (`3/10`, `9/10`, `8/10`), `make benchmark` (`40/40`), живой PTY-прогон чата (`7/7`).
-- **Живой E2E-прогон по всем реальным инструментам (27.12.2026, публичные данные `sqlite.org`, `docs.python.org`, `nps.gov`):**
-  - **PASS** — `/search site:sqlite.org`, `/sources`, `/cite 1 ...` → `MEMORY.md`, `/new` + ответ из памяти без веба (`calls=0`), подтверждение `Isolation` перед вебом при наличии `MEMORY.md`, `/sessions` + `/recall` (`alibaba` + `research.toml`).
-  - **PASS** — `skill_load("check-sources")` + `web_search` + структурированный фактчекинг с подтверждёнными ссылками `[4]` `[5]` и `Источники` (`nvidia`).
-  - **PASS** — живой `web_search` (`site:docs.python.org`) + `[1]` + `Источники` (`cloudflare` Llama 3.3).
-  - **PASS (NVIDIA) / особенность (Alibaba)** — `memory_propose` с дословной цитатой + `/accept` + `/edit` + `/forget`: `nvidia` вызывает `memory_propose` проактивно; `qwen-flash` чаще отвечает текстом без вызова `memory_propose` (явные `/remember` и `запомни` работают локально и детерминированно на всех моделях).
-  - **PASS** — `/delegate analyst` в `harnesses/assistant` на облачной `alibaba` (`144 * 25 = 3600`, `calls=2`).
-  - **PASS** — `AgentService` HTTP/WSGI v1 с реальной `alibaba` (`401` без валидного Bearer, `200` `POST /v1/tasks` с `{"profile","question","request_id"}` → `323`, `GET /v1/usage` учёл `598` токенов).
-  - **PASS** — `Recovery` (`--recover`): прерывание шага 2 после `calculate(345383 * 313959)` сохранило снимок в `/pending`, `/continue` доиграл ответ `108436101297` за 1 шаг и `0` повторных вызовов инструментов, очистив `pending/`.
+- **Путь / ветка:** `/home/astro/astro1961-repo/projects/agents-development`, ветка `master`.
+- **Универсальный чат (профиль по умолчанию `agent/workspace.toml`):**
+  - Работа с локальными файлами и Markdown в песочнице (`agent/files.py`: `file_list`, `file_read` с диапазонами строк и `section` по заголовкам, `file_search`, `file_write`, `file_patch`, локальная команда `/files`).
+  - Таблицы на stdlib (`agent/tables.py`: `.csv`, `.tsv`, `.md`, read-only `.xlsx` с защитой от zip-bomb и XXE; `table_read`, `table_aggregate` с точной арифметикой `Decimal`, `table_write` с нейтрализацией CSV-формул).
+  - Личный чек-лист задач профиля (`agent/tasks.py`: `tasks.md` с правами `0600`, `locked()`, `<tasks_data>`, локальные команды `/tasks` и `/task add|done|reopen|del`, инструменты `task_list`, `task_add`, `task_update`, `task_delete`).
+  - Рендер Markdown в терминале (`agent/markdown.py` поверх `safe()`): заголовки, списки/чекбоксы, код, Unicode-таблицы, переносы, выделение `[1]` и блока `Источники`.
+  - Интернет (`tavily-search`), память (`MEMORY.md`/`USER.md`/`SOUL.md` + FTS5), навыки (`SKILL.md`), архив диалогов (`/sessions`, `/resume`, `/recall`), переключение бесплатных моделей (`/model nvidia|alibaba|cloudflare`).
+  - Защита границ: `confirm_tools` для записи файлов/таблиц, `Isolation` (`AskUser` перед вебом после чтения файлов/таблиц/задач), защита от непрямой инъекции в `FilesHook` и `TasksHook`.
+  - Профиль `agent/research.toml` сохранён без изменений для чистого веб-исследования (`make research`).
 
-## Опорные документы (не дублированы здесь)
+## Быстрый запуск
+```bash
+# Универсальный чат (workspace.toml + текущая папка)
+make chat
+
+# С выбором модели и рабочей папки
+make chat MODEL=alibaba WORKSPACE=/path/to/dir
+make chat MODEL=cloudflare WORKSPACE=/path/to/dir
+
+# Чистый исследовательский профиль
+make research
+
+# Автономные проверки
+make check && make eval && make retrieval-benchmark && make benchmark
+```
+
+## Опорные документы
 - Архитектура и карта модулей: `ARCHITECTURE.md`
-- Проектные решения, транспорт, безопасность, логирование: `DESIGN.md`
-- Очередь задач и открытые пункты: `docs/TODO.md`
-- Подключение провайдеров и ключей: `docs/PROVIDERS.md`
+- Проектные решения, безопасность, логирование: `DESIGN.md`
+- Открытые задачи: `docs/TODO.md`
+- Провайдеры и ключи: `docs/PROVIDERS.md`
 - Сервис v1 / HTTP API: `docs/SERVICE.md`
 
-## Быстрый запуск рабочего чата и проверок
-```bash
-# Рабочий чат (NVIDIA + интернет tavily-search + память + навыки + архив)
-make chat
-# Сразу с Alibaba или Cloudflare (внутри чата: /model nvidia|alibaba|cloudflare)
-make chat MODEL=alibaba
-make chat MODEL=cloudflare
-
-# Офлайн-проверки
-make check && make eval
-```
-- Логи приложения: `.logs/agent.jsonl` (`0600`, ротация 1 МиБ × 3, `AGENT_LOG_LEVEL=debug|info|warn|error`, без секретов и переписки).
-- Ключи берутся из `AGENT_ENV_DIR="$HOME/.env"` (уже настроены `nvidia`, `alibaba`, `cloudflare`; `tavily-search` в `PATH`).
-
-## Обязательные ограничения
-- **Бюджет `$0`:** использовать только бесплатные профили (`nvidia.toml`, `alibaba.toml`, `cloudflare.toml`) и `tavily-search`, ограничивать токены/шаги в прогонах.
-- **Приватность и секреты:** не читать и не выводить файлы ключей/секреты; не отправлять в облачные API приватные данные пользователя, локальный исходный код или логи без явного разрешения. Для автопрогонов использовать изолированный `AGENT_HOME` (`tempfile.TemporaryDirectory()`).
-- **Процесс (`AGENTS.md`):** перед многофайловыми правками — короткий план; один логический коммит на правку; обновлять `ARCHITECTURE.md`/`DESIGN.md`/`docs/TODO.md` в том же коммите; проверять `make check`.
-
-## Рекомендуемые скиллы для следующей сессии
-- `blackbox-testing-methodology` / `blackbox-api-ui-cli-testing` — для структурированного тестирования реальных сценариев (CLI, PTY-чат, HTTP API v1).
-- `exploratory-testing-sbtm` — для исследовательского тестирования живых диалогов, переключения моделей, веба и восстановления.
-- `systematic-debugging` — при разборе сбоев на реальных данных/инструментах.
-- `verification-before-completion` — перед фиксацией результатов и коммитами.
+## Ограничения
+- **Зависимости:** только stdlib + `prompt-toolkit` (без новых зависимостей без согласования). MCP и сторонние API-сервисы (включая Hirify) пока намеренно не подключались.
+- **Бюджет `$0`:** только бесплатные профили (`nvidia`, `alibaba`, `cloudflare`) и `tavily-search`.
+- **Приватность:** `.logs/agent.jsonl` (`0600`) без секретов, путей, содержимого файлов и переписки; для автопрогонов использовать временный `AGENT_HOME`.
