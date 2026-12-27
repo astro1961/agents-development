@@ -151,6 +151,68 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(receipt.result.usage["total_tokens"], 385)
         self.assertEqual(self.service.usage("first-credential")["tokens"], 385)
 
+    def test_parallel_quota_persists_across_utc_midnight_and_reconciles(self) -> None:
+        from threading import Event, Thread
+
+        started = Event()
+        release = Event()
+
+        class SlowProvider:
+            def complete(self, request: object, *, timeout: float) -> object:
+                from agent.providers import Answer, ModelResponse
+
+                started.set()
+                release.wait(5)
+                return ModelResponse(Answer("done"))
+
+        with (
+            patch("agent.sdk._day", return_value="2026-12-27") as mocked_day,
+            AgentService(
+                self.root / "midnight",
+                authenticate=self.clients.get,
+                profiles={"math": load_profile()},
+                quotas={"a": Quota(10, 40, 20, 60000, parallel=1)},
+                executor=lambda _: SlowProvider(),  # type: ignore[arg-type,return-value]
+            ) as svc,
+        ):
+            done: list[str] = []
+
+            def worker() -> None:
+                done.append(
+                    svc.run("first-credential", "math", "hi", request_id="day1").result.status
+                )
+
+            thread = Thread(target=worker)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            # Midnight UTC rolls over while day1 is still running.
+            mocked_day.return_value = "2026-12-28"
+            self.assertEqual(svc.usage("first-credential")["running"], 1)
+            with self.assertRaisesRegex(ServiceError, "quota_exceeded"):
+                svc.run("first-credential", "math", "hi", request_id="day2")
+            release.set()
+            thread.join(5)
+            self.assertEqual(done, ["ok"])
+            self.assertEqual(svc.usage("first-credential")["running"], 0)
+            self.assertEqual(
+                svc.run("first-credential", "math", "hi", request_id="day2").result.status, "ok"
+            )
+            # Reconcile frees a crashed running slot while keeping duplicate_request protection.
+            with svc._db() as db:
+                db.execute(
+                    "INSERT INTO tasks VALUES "
+                    "('a','stuck','user-a','math','2026-12-27','running',1,0,10,0)"
+                )
+            with self.assertRaisesRegex(ServiceError, "quota_exceeded"):
+                svc.run("first-credential", "math", "hi", request_id="day2b")
+            self.assertTrue(svc.reconcile("a", "stuck", "aborted"))
+            self.assertFalse(svc.reconcile("a", "stuck", "aborted"))
+            with self.assertRaisesRegex(ServiceError, "duplicate_request"):
+                svc.run("first-credential", "math", "hi", request_id="stuck")
+            self.assertEqual(
+                svc.run("first-credential", "math", "hi", request_id="day2b").result.status, "ok"
+            )
+
     def test_wsgi_contract(self) -> None:
         payload = {"profile": "math", "request_id": "new", "question": "4+2"}
 

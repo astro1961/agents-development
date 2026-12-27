@@ -70,17 +70,30 @@ def _day() -> str:
     return datetime.now(UTC).date().isoformat()
 
 
+def _running(db: sqlite3.Connection, tenant: str) -> int:
+    row = db.execute(
+        "SELECT count(*) FROM tasks WHERE tenant=? AND status='running'",
+        (tenant,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
 def _usage(db: sqlite3.Connection, tenant: str, day: str) -> dict[str, int]:
     row = db.execute(
         """SELECT count(*),coalesce(sum(steps),0),coalesce(sum(calls),0),
-        coalesce(sum(tokens),0),coalesce(sum(status='running'),0),
-        coalesce(sum(status NOT IN ('running','ok')),0)
+        coalesce(sum(tokens),0),coalesce(sum(status NOT IN ('running','ok')),0)
         FROM tasks WHERE tenant=? AND day=?""",
         (tenant, day),
     ).fetchone()
-    return dict(
-        zip(("requests", "steps", "calls", "tokens", "running", "failed"), row, strict=True)
-    )
+    requests, steps, calls, tokens, failed = row
+    return {
+        "requests": requests,
+        "steps": steps,
+        "calls": calls,
+        "tokens": tokens,
+        "running": _running(db, tenant),
+        "failed": failed,
+    }
 
 
 class AgentService:
@@ -116,6 +129,7 @@ class AgentService:
                     status TEXT, steps INTEGER, calls INTEGER, tokens INTEGER, duration_ms INTEGER,
                     PRIMARY KEY (tenant,request_id))""")
                 db.execute("CREATE INDEX IF NOT EXISTS daily ON tasks(tenant,day)")
+                db.execute("CREATE INDEX IF NOT EXISTS active_tasks ON tasks(tenant,status)")
             LOG.info("service_started", extra={"rows": len(self.profiles)})
             self._stack = stack.pop_all()
         return self
@@ -165,6 +179,27 @@ class AgentService:
         user = self._grant(credential)
         with self._db() as db:
             return _usage(db, user.tenant, _day())
+
+    def reconcile(self, tenant: str, request_id: str, status: str = "reconciled") -> bool:
+        if self._stack is None:
+            raise ServiceError("unavailable")
+        if (
+            not _ID.fullmatch(tenant)
+            or not _ID.fullmatch(request_id)
+            or not _ID.fullmatch(status)
+            or status == "running"
+        ):
+            raise ServiceError("bad_request")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute(
+                "UPDATE tasks SET status=? WHERE tenant=? AND request_id=? AND status='running'",
+                (status, tenant, request_id),
+            )
+            changed = cur.rowcount > 0
+        if changed:
+            LOG.info("service_task_reconciled")
+        return changed
 
     def _reserve(self, user: Grant, name: str, rid: str) -> Budget:
         quota = self.quotas[user.tenant]
