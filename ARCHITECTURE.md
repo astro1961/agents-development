@@ -30,7 +30,9 @@ flowchart TD
     Chat --> Runtime["runtime.open_session"]
     CLI --> Runtime
     Runtime --> Session["harness.Session"]
-    Runtime --> Groups["Наборы инструментов профиля"]
+    Runtime --> Groups["capabilities.Capability · фабрики профиля"]
+    Groups -->|Хуки| Hooks
+    Groups -->|Команды и подсказки| Chat
     Groups --> Web["web.Web"] --> Tavily["tavily-search"]
     Groups --> Memory["memory.Memory"] --> MD["Каталог профиля Markdown"]
     Groups --> Skills["skills.Skills"] --> Registry
@@ -46,7 +48,7 @@ flowchart TD
     Session -->|Чат с sessions| Archive["conversation.Archive"] --> MD
     Policies -->|Сверка ссылок| Web
     Policies -->|Контекст| Memory
-    Session -->|Локальные команды| Memory
+    Session -->|Локальные команды и сброс| Groups
     Groups --> DemoDB["Два DemoShop → SQLite в памяти"]
     DemoDB --> Reports["Reports одной компании"]
     Reports -->|Разрешённые отчёты| Registry
@@ -87,7 +89,8 @@ flowchart TD
 | `providers.py` | Протокол модели и структуры запросов, ответов, истории и результатов действий |
 | `tools.py` | Реестр доступных действий, проверка прав и формы аргументов |
 | `demo.py` | Имитатор модели, калькулятор и поиск по синтетическим данным |
-| `runtime.py` | Подбор инструментов по профилю, время жизни сессии и соединения с БД |
+| `runtime.py` | Выбор фабрик по профилю, проверка разрешений и освобождение ресурсов сессии |
+| `capabilities.py` | Контракт расширения и регистрация встроенных групп. Здесь подключаются веб, память, навыки и отчёты магазина |
 | `web.py` | Запуск Tavily, проверка литералов IP и адресов страниц, выбор фрагментов, нумерация и проверка ссылок |
 | `memory.py` | Чтение профиля, локальные правки Markdown, предложения и поиск в заметках |
 | `research.toml` | Наборы web и memory, калькулятор и лимиты исследования |

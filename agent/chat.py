@@ -21,12 +21,12 @@ from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HS
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
+from .capabilities import DEMO_PROFILE
 from .config import load_profile
 from .core import Result, run_task
 from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
-from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider
 from .observability import LOG
@@ -46,35 +46,11 @@ COMMANDS = {
     "/help": "справка",
     "/exit": "выход",
 }
-WEB_COMMANDS = {
-    "/search": "принудительный поиск по запросу",
-    "/sources": "источники последнего запроса",
-}
 SESSION_COMMANDS = {
     "/sessions": "последние диалоги профиля",
     "/resume": "продолжить последний диалог или /resume ID",
     "/private": "новый диалог без записи истории на диск",
 }
-SKILL_COMMANDS = {
-    "/skills": "перечитать SKILL.md и показать доступные навыки",
-    "/skill": "закрепить навык по имени или выбрать auto либо off",
-}
-MEMORY_COMMANDS = {
-    "/memory": "показать записи и перечитать файлы",
-    "/remember": "сохранить факт или /remember user предпочтение",
-    "/edit": "заменить запись, например /edit M1 новый текст",
-    "/forget": "удалить запись по номеру",
-    "/accept": "подтвердить предложенную запись",
-    "/reject": "отклонить предложение",
-}
-DEMO_STEPS = (
-    ("Сколько магазин заработал за неделю?", "прибыль за 7 дней"),
-    ("Какие товары продаются в убыток?", "убытки за 7 дней"),
-    ("Что съело маржу подсветки на Ozon?", "экономика B02 Ozon"),
-    ("Как тот же товар продаётся на Wildberries?", "экономика B02 WB"),
-)
-
-
 STYLE = Style.from_dict({"bottom-toolbar": "bg:#203039 #b1d6d4", "prompt": "bold #58cfc0"})
 
 
@@ -132,10 +108,10 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m agent chat")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
-    mode.add_argument("--demo", action="store_true", help="локальный показ магазина «Люмен»")
+    mode.add_argument("--demo", action="store_true", help="локальный показ")
     args = parser.parse_args(argv)
     if args.demo:
-        args.profile = Path(__file__).with_name("marketplace.toml")
+        args.profile = DEMO_PROFILE
     with ExitStack() as stack:
         try:
             session = stack.enter_context(open_session(load_profile(args.profile), chat=True))
@@ -155,14 +131,10 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
     cloud = profile.provider == "nvidia"
     model = profile.model.name if cloud else "DemoProvider"
     commands = COMMANDS.copy()
-    if session.memory:
-        commands.update(MEMORY_COMMANDS)
-    if session.web:
-        commands.update(WEB_COMMANDS)
+    for capability in session.capabilities.values():
+        commands.update(capability.commands)
     if session.archive:
         commands.update(SESSION_COMMANDS)
-    if session.skills:
-        commands.update(SKILL_COMMANDS)
     if profile.limits.history_chars:
         commands["/compact"] = "сжать историю, оставив последнюю пару реплик"
     stats = Stats()
@@ -207,7 +179,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                 show_tool(observation.call, ctx.tool_ms)
             return observation.result
 
-    session.hooks.entries += (Display(),)
+    display = Display()
 
     def show_tool(call: ToolCall, millis: float) -> None:
         nonlocal writing
@@ -216,8 +188,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             print()
             writing = False
         name = call.name
-        if name == "skill_load" and session.skills and session.skills.selected:
-            name += " " + session.skills.selected.name
+        if name == "skill_load":
+            name += " " + safe(call.arguments["name"])
         print(f"  ✓ {name}  {millis:.1f} ms", flush=True)
 
     def approve(call: ToolCall) -> bool | Deny:
@@ -266,7 +238,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
 
     prompt = editor()
     LOG.info("chat_started")
-    steps = DEMO_STEPS if demo else ()
+    walkthrough = next((c for c in session.capabilities.values() if c.walkthrough), None)
+    steps = walkthrough.walkthrough if demo and walkthrough else ()
     step = 0
 
     def heading(title: str) -> None:
@@ -277,25 +250,15 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
 
     if demo:
         LOG.info("market_walkthrough_started")
-        heading("◆ ЛЮМЕН    /    Аналитик директора    ·    WB + Ozon")
-        print("  Учебный магазин освещения  ·  локальный показ без сети и LLM")
+        heading(walkthrough.title if walkthrough else "Демо")
+        print("  Локальный показ без сети и LLM")
     else:
         print(f"◆ Agent  ·  {model}  ·  /help")
-        if profile.tools.intersection(REPORTS):
-            print("  " + HINT)
-            if cloud and {"get_loss_makers", "get_unit_economics"} <= profile.tools:
-                print("  Спросите «Какой товар убыточен на Ozon за неделю? Разбери расходы».")
-    if session.web:
-        heading("  Поиск · /search запрос   /sources   /context")
-        print("  Поисковые запросы и адреса страниц получает Tavily.")
-    if session.memory:
-        print("  Память · /memory   /remember   /forget   /accept   /reject")
-        if cloud:
-            print("  Профиль и загруженные заметки входят в запрос к NVIDIA.")
+        for capability in session.capabilities.values():
+            for hint in capability.hints:
+                print("  " + safe(hint))
     if session.archive:
         print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
-    if session.skills:
-        print("  Навыки · /skills   /skill имя   /skill off")
     if profile.limits.history_chars:
         print("  Контекст · /context   /compact")
     if cloud:
@@ -368,14 +331,23 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                         f"  Рассуждения по данным API · символов: {stats.reasoning_chars or '—'}"
                         f" · токенов: {stats.reasoning_tokens or '—'}"
                     )
-        elif line.startswith("/") and not (session.web and line.startswith("/search ")):
+        elif line.startswith("/") and not any(
+            line.startswith(cmd + " ")
+            for cap in session.capabilities.values()
+            for cmd in cap.task_commands
+        ):
             for name, desc in commands.items():
                 print(f"  {name:8}  {desc}")
             print("  Ctrl+C — отмена  ·  Ctrl+D — выход  ·  Tab — дополнение")
         else:
             writing = False
             measured = stats.measured
-            result = run_task(line, session, provider, approve=approve if tty else None)
+            entries = session.hooks.entries
+            session.hooks.entries = (*entries, display)
+            try:
+                result = run_task(line, session, provider, approve=approve if tty else None)
+            finally:
+                session.hooks.entries = entries
             clear_wait()
             stats.last = result.duration_ms
             stats.tools += result.tool_calls
@@ -392,11 +364,10 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                     print("  … отвечает")
                 print(safe(result.answer))
             show_warning()
-            if session.memory and session.memory.pending:
-                if result.status == "ok":
-                    print(safe(session.memory.suggestion()))
-                else:
-                    session.memory.pending = None
+            if result.status == "ok":
+                for capability in session.capabilities.values():
+                    if notice := capability.notice():
+                        print(safe(notice))
             if demo and not tty and result.status != "ok":
                 LOG.error("market_walkthrough_failed")
                 return 1
@@ -406,7 +377,8 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                 LOG.info("market_walkthrough_finished")
                 if tty:
                     heading("\nПоказ завершён. Локальный чат открыт.")
-                    print("  Попробуйте «сводка», «прогноз WB» или «помощь». Выход — /exit.")
+                    if walkthrough and walkthrough.hints:
+                        print("  " + walkthrough.hints[0] + " Выход — /exit.")
                 demo = False
                 if not tty:
                     break

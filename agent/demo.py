@@ -5,7 +5,6 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal
 
-from .marketplace.tools import REPORTS, local_query
 from .providers import Answer, ModelResponse, Provider, Request
 from .tools import InvalidArguments, Registry, Tool, ToolCall, ToolSpec
 
@@ -64,6 +63,6 @@ class DemoProvider(Provider):
         search = re.fullmatch(r"вакансии\s+(.+)", text, re.IGNORECASE)
         if search:
             return ToolCall("search_demo_jobs", {"query": search[1]})
-        if any(tool.name in REPORTS for tool in request.tools):
-            return local_query(text)
+        if request.demo_query:
+            return request.demo_query(text)
         return Answer("Локальный деморежим. Примеры запросов — «12 * 7» и «вакансии Python».")

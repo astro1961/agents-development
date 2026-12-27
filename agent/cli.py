@@ -14,7 +14,6 @@ from .config import DEFAULT_PROFILE, load_profile
 from .core import Result, run_task
 from .demo import DemoProvider
 from .harness import Session
-from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider
 from .observability import LOG, logging_session
@@ -86,9 +85,10 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
     try:
         if args.task is None and sys.stdin.isatty() and not args.json:
             hint = "Введите задачу, например «вакансии Python» или «12 * 7»"
-            if session.web:
-                hint = "Введите вопрос или /search и запрос"
-            print(HINT if session.profile.tools.intersection(REPORTS) else hint, file=sys.stderr)
+            print(
+                next((c.hints[0] for c in session.capabilities.values() if c.hints), hint),
+                file=sys.stderr,
+            )
         task = args.task if args.task is not None else sys.stdin.readline().rstrip("\r\n")
     except (OSError, UnicodeError):
         LOG.error("input_failed")

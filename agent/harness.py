@@ -1,17 +1,16 @@
 """Bind profile permissions, memory and current task evidence to one session."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
+from .capabilities import Capability
 from .config import Profile
 from .conversation import Archive, History
 from .hooks import Hook, Hooks, TaskContext
-from .memory import Memory, MemoryErrorLocal
 from .observability import LOG
-from .policies import ApprovalHook, DateHook, Isolation, MemoryHook, SkillHook, Telemetry, WebPolicy
+from .policies import ApprovalHook, DateHook, Telemetry
 from .providers import Observation, Request, Turn
-from .skills import Skills
+from .storage import MemoryErrorLocal
 from .tools import Registry, Tool, ToolCall, ToolSpec
-from .web import Web
 
 
 class Session:
@@ -20,10 +19,8 @@ class Session:
         profile: Profile,
         registry: Registry,
         *,
-        web: Web | None = None,
-        memory: Memory | None = None,
+        capabilities: Mapping[str, Capability] | None = None,
         archive: Archive | None = None,
-        skills: Skills | None = None,
         hooks: Sequence[Hook] = (),
     ) -> None:
         self._profile = profile
@@ -31,22 +28,18 @@ class Session:
         self._tools = registry.allowed(profile.tools)
         self._history = History(profile.limits)
         self.archive = archive
-        self.web = web
-        self.memory = memory
-        self.skills = skills
+        self.capabilities = dict(capabilities or {})
+        # Preserve the Python accessors used by clients of the original three toolsets.
+        self.web = getattr(self.capabilities.get("web"), "web", None)
+        self.memory = getattr(self.capabilities.get("memory"), "memory", None)
+        self.skills = getattr(self.capabilities.get("skills"), "skills", None)
         if profile.confirm_tools - profile.tools:
             raise ValueError("Unknown tool for approval")
         features: list[Hook] = []
         if profile.provider == "nvidia":
             features.append(DateHook())
-        if skills:
-            features.append(SkillHook(skills))
-        if memory:
-            features.append(MemoryHook(memory))
-        if web and memory:
-            features.append(Isolation())
-        if web:
-            features.append(WebPolicy(web, profile.limits))
+        for capability in self.capabilities.values():
+            features.extend(capability.hooks())
         if profile.confirm_tools:
             features.append(ApprovalHook(profile.confirm_tools))
         self.hooks = Hooks((*features, *hooks, Telemetry()))
@@ -63,9 +56,14 @@ class Session:
     def history_size(self) -> int:
         return len(self._history.recent)
 
+    def clear_history(self) -> None:
+        self._history = History(self.profile.limits)
+        if self.archive:
+            self.archive.reset(private=not self.archive.enabled)
+
     def reset(self, *, private: bool = False) -> None:
-        if self.memory:
-            self.memory.reload()
+        for capability in self.capabilities.values():
+            capability.reset()
         self._history = History(self.profile.limits)
         if self.archive:
             self.archive.reset(private=private)
@@ -88,8 +86,8 @@ class Session:
             self.reset(private=True)
             return "Новый диалог без записи истории на диск. Сообщения по-прежнему получает модель."
         if cmd == "/resume":
-            if self.memory:
-                self.memory.reload()
+            for capability in self.capabilities.values():
+                capability.reset()
             self._history = self.archive.resume(arg, self.profile.limits)
             self.hooks.on_session_reset()
             last = self.archive.turns[-1]
@@ -106,8 +104,6 @@ class Session:
         """Handle explicit local actions without sending a prompt to a provider."""
         command, _, arg = line.strip().partition(" ")
         cmd = command.casefold()
-        if self.skills and cmd in {"/skills", "/skill"}:
-            return self.skills.command(cmd, arg.strip())
         try:
             if (result := self._dialogue(cmd, arg.strip())) is not None:
                 return result
@@ -121,10 +117,9 @@ class Session:
                 ", ".join(self.profile.toolsets) or "отдельные инструменты"
             )
         if cmd == "/context":
-            length = len(self.memory.context()) if self.memory else 0
             info = (
                 f"Диалогов: {self.history_size}/{self.profile.limits.history_turns}"
-                f" · память: {length} симв. · инструментов: {len(self.tools)}"
+                f" · инструментов: {len(self.tools)}"
             )
             if limit := self.profile.limits.history_chars:
                 info += (
@@ -134,24 +129,17 @@ class Session:
             if self.archive:
                 name = self.archive.id or "новая"
                 info += "\nСессия: " + (name if self.archive.enabled else "без записи")
-            if self.skills:
-                info += "\nНавыки: " + self.skills.mode
-                if self.skills.selected and self.skills.mode == "auto":
-                    info += " · последний выбор: " + self.skills.selected.name
+            for cap in self.capabilities.values():
+                if detail := cap.context():
+                    info += "\n" + detail
             return info
-        if cmd == "/sources" and self.web:
-            return self.web.links() or "В последнем ответе нет веб-источников."
-        if self.memory:
-            try:
-                answer = self.memory.command(line)
-                if cmd in ("/forget", "/edit") and answer:
-                    self._history = History(self.profile.limits)
-                    if self.archive:
-                        self.archive.reset(private=not self.archive.enabled)
-                return answer
-            except (OSError, UnicodeError) as exc:
-                LOG.error("memory_io_failed")
-                raise MemoryErrorLocal("Проверьте файлы памяти и права доступа.") from exc
+        try:
+            for cap in self.capabilities.values():
+                if (result := cap.local(self, line.strip())) is not None:
+                    return result
+        except (OSError, UnicodeError) as exc:
+            LOG.error("capability_io_failed")
+            raise MemoryErrorLocal("Проверьте файлы профиля и права доступа.") from exc
         return None
 
     def request(
@@ -170,6 +158,9 @@ class Session:
             ctx.observations,
             final_only=ctx.final_only,
             model=self.profile.model,
+            demo_query=next(
+                (cap.demo_query for cap in self.capabilities.values() if cap.demo_query), None
+            ),
         )
         return self.hooks.before_model(ctx, request)
 

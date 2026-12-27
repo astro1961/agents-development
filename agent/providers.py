@@ -1,5 +1,6 @@
 """Provider boundary. No transport or vendor-specific formats in the engine."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -30,6 +31,9 @@ class Request:
     observations: tuple[Observation, ...]
     final_only: bool = False
     model: Model = Model()
+    demo_query: Callable[[str], "Answer | ToolCall"] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
