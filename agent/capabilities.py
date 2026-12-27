@@ -89,7 +89,7 @@ class MemoryCapability(Capability):
     hints: tuple[str, ...] = ("Память · /memory   /remember   /forget   /accept   /reject",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        self.memory = Memory(profile.profile_id)
+        self.memory = Memory(profile.profile_id, profile.folder("memory"))
         if profile.provider == "nvidia":
             self.hints += ("Профиль и загруженные заметки входят в запрос к NVIDIA.",)
 
@@ -123,7 +123,7 @@ class SkillCapability(Capability):
     hints = ("Навыки · /skills   /skill имя   /skill off",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        self.skills = Skills(profile.profile_id)
+        self.skills = Skills(profile.profile_id, profile.folder("skills"))
 
     def tools(self) -> tuple[Tool, ...]:
         return self.skills.tools()

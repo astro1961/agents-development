@@ -23,7 +23,7 @@ printf '%s\n' 'вакансии Rust' | python3 -m agent --json
 ```mermaid
 flowchart TD
     User["Аргумент или строка stdin"] --> CLI["cli.main"]
-    Profile["Профиль TOML"] --> Config["config.load_profile"]
+    Profile["Профиль TOML или каталог харнесса"] --> Config["config.load_profile"]
     Config --> CLI
     Walkthrough["make demo · четыре команды"] --> Chat
     CLI -->|chat| Chat["chat.chat_main"]
@@ -35,6 +35,7 @@ flowchart TD
     Groups -->|Команды и подсказки| Chat
     Groups --> Web["web.Web"] --> Tavily["tavily-search"]
     Groups --> Memory["memory.Memory"] --> MD["Каталог профиля Markdown"]
+    Profile -->|Подсказки, навыки и стартовая память| Runtime
     Groups --> Skills["skills.Skills"] --> Registry
     Skills --> Builtin["Встроенные и профильные SKILL.md"]
     Session --> Hooks["hooks.Hooks · цепочка обработчиков"]
@@ -79,7 +80,7 @@ flowchart TD
 | Модуль в `agent/` | Ответственность |
 | --- | --- |
 | `__main__.py`, `cli.py` | Точка входа, журналирование запуска, выбор профиля, создание сессии и вывод результата |
-| `config.py`, `default.toml` | Загрузка и проверка инструкций, списка разрешённых инструментов и лимитов |
+| `config.py`, `default.toml` | Загрузка одиночного TOML или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений и лимитов |
 | `chat.py` | Цикл prompt_toolkit, сессия, команды, безопасный вывод текста и статистика в памяти |
 | `nvidia.py`, `nvidia.toml` | Облачный профиль, настройки генерации, сборка пакетных вызовов из JSON и SSE, учёт токенов и причины остановки |
 | `harness.py` | Одна сессия на профиль, изолированная история завершённых задач и сборка запроса |

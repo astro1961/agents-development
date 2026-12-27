@@ -116,7 +116,7 @@ class SkillTests(unittest.TestCase):
         self.write("large", DOC.format(name="large") + "x" * 5000)
         self.write("credentials", DOC.format(name="credentials") + " token=synthetic")
         self.write("off", DOC.format(name="off"))
-        self.write("extra", DOC.format(name="extra").replace("name:", "tools: shell\nname:"))
+        self.write("extra", DOC.format(name="extra").replace("name:", "name: extra\nname:"))
         target = self.home / "outside"
         target.mkdir()
         (target / "SKILL.md").write_text(DOC.format(name="linked"))

@@ -22,7 +22,7 @@ class Skill:
 
 
 def _parse(folder: Path) -> Skill:
-    """Read the documented subset of front matter, with two scalar fields."""
+    """Only top-level name and description have meaning to the host."""
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError
     text = read_md(folder / "SKILL.md", 4500)
@@ -31,9 +31,15 @@ def _parse(folder: Path) -> Skill:
         raise ValueError
     fields: dict[str, str] = {}
     for line in header.splitlines()[1:]:
+        if not line.strip() or line[0].isspace() or line.startswith("#"):
+            continue
         key, colon, value = line.partition(":")
         value = value.strip()
-        if not colon or not value or key not in {"name", "description"} or key in fields:
+        if not colon:
+            raise ValueError
+        if key not in {"name", "description"}:
+            continue
+        if not value or key in fields:
             raise ValueError
         if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
             value = value[1:-1].strip()
@@ -49,12 +55,21 @@ def _parse(folder: Path) -> Skill:
         or not 1 <= len(desc) <= 200
     ):
         raise ValueError
-    return Skill(name, desc, body.strip())
+    refs = folder / "references"
+    if refs.is_symlink():
+        raise ValueError
+    parts = [body.strip()]
+    for ref in sorted(refs.glob("*.md"))[:4]:
+        text = read_md(ref, 2000).strip()
+        if text:
+            parts.append(text)
+    return Skill(name, desc, "\n\n".join(parts))
 
 
 class Skills:
-    def __init__(self, profile_id: str) -> None:
+    def __init__(self, profile_id: str, bundled: Path | None = None) -> None:
         self.path = private_dir(profile_path(profile_id) / "skills")
+        self.roots = (_BUILTIN, bundled, self.path)
         self.mode = "auto"
         self.selected: Skill | None = None
         self.reload()
@@ -62,7 +77,9 @@ class Skills:
     def reload(self) -> None:
         entries: dict[str, Skill] = {}
         skipped = 0
-        for root in (_BUILTIN, self.path):
+        for root in self.roots:
+            if root is None:
+                continue
             if root.is_symlink() or not root.is_dir():
                 skipped += 1
                 continue

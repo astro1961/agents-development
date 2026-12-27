@@ -1,0 +1,9 @@
+provider = "demo"
+tools = ["calculate", "get_profit_summary", "get_loss_makers", "get_unit_economics"]
+toolsets = ["memory", "skills"]
+sessions = true
+
+[limits]
+max_steps = 5
+max_tool_calls = 3
+argument_retries = 1

@@ -1,6 +1,7 @@
 """Private Markdown per profile. Only the local command handler can persist changes."""
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from .observability import LOG
 from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
@@ -21,12 +22,14 @@ def _check(text: str) -> str:
 
 
 class Memory:
-    def __init__(self, profile_id: str) -> None:
+    def __init__(self, profile_id: str, seed: Path | None = None) -> None:
         self.path = profile_path(profile_id)
         self.notes = private_dir(self.path / "memory")
         self.pending: tuple[str, str] | None = None
         self.question = ""
         with locked(self.path):
+            if seed:
+                self._seed(seed)
             for filename, header in [
                 ("SOUL.md", "# Стиль общения"),
                 *[(_FILES[k], v) for k, v in _HEADERS.items()],
@@ -36,6 +39,18 @@ class Memory:
                     write_md(path, header + "\n")
             self.reload()
         LOG.info("memory_opened")
+
+    def _seed(self, seed: Path) -> None:
+        limits = {"SOUL.md": 1500, "USER.md": 4000, "MEMORY.md": 4000}
+        pending = {}
+        for source in sorted(seed.glob("*.md"))[:64]:
+            base = self.path if source.name in limits else self.notes
+            target = base / source.name
+            if not target.exists() and not target.is_symlink():
+                pending[target] = read_md(source, limits.get(source.name, 32000))
+        for target, text in pending.items():
+            write_md(target, text)
+        LOG.info("memory_seeded", extra={"rows": len(pending)})
 
     def reload(self) -> None:
         soul = read_md(self.path / "SOUL.md", 1500)

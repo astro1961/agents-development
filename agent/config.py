@@ -6,6 +6,8 @@ import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+from .storage import read_md
+
 DEFAULT_PROFILE = Path(__file__).with_name("default.toml")
 DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
@@ -62,6 +64,15 @@ class Profile:
     sessions: bool = False
     model: Model = Model()
     confirm_tools: frozenset[str] = frozenset()
+    bundle: Path | None = None
+
+    def folder(self, name: str) -> Path | None:
+        if not self.bundle:
+            return None
+        folder = self.bundle / name
+        if self.bundle.is_symlink() or folder.is_symlink():
+            raise ValueError("Invalid bundle folder")
+        return folder if folder.is_dir() else None
 
 
 def _profile_id(path: Path) -> str:
@@ -74,8 +85,20 @@ def _profile_id(path: Path) -> str:
 
 
 def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
-    with path.open("rb") as file:
-        data = tomllib.load(file)
+    bundle = path if path.is_dir() else None
+    if bundle:
+        if bundle.is_symlink():
+            raise ValueError("Invalid bundle")
+        bundle = bundle.resolve()
+        data = tomllib.loads(read_md(bundle / "harness.toml", 32000))
+        system = read_md(bundle / "system.md", 16000).strip()
+        if not system or "instructions" in data:
+            raise ValueError("Expected system.md as the single instruction source")
+        rules = read_md(bundle / "guardrails.md", 8000).strip()
+        data["instructions"] = (system + "\n\n" + rules).strip()
+    else:
+        with path.open("rb") as file:
+            data = tomllib.load(file)
     provider = data.get("provider", "demo")
     instructions = data.get("instructions")
     names = data.get("tools")
@@ -125,4 +148,5 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Profile:
         sessions,
         Model(**model),
         frozenset(confirm),
+        bundle,
     )

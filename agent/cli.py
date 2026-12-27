@@ -62,7 +62,9 @@ def execute(argv: Sequence[str]) -> Result:
         allow_abbrev=False,
     )
     parser.add_argument("task", nargs="?", help="задача в кавычках или ввод через stdin")
-    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="профиль TOML")
+    parser.add_argument(
+        "--profile", type=Path, default=DEFAULT_PROFILE, help="файл TOML или каталог харнесса"
+    )
     parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
     try:
         args = parser.parse_args(argv)
