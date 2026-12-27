@@ -8,14 +8,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent.chat import chat_loop
 from agent.cli import execute
 from agent.config import DEFAULT_PROFILE, Model, load_profile
-from agent.nvidia import payload
-from agent.providers import Request
+from agent.nvidia import OpenAICompatibleProvider, payload
+from agent.providers import Answer, Observation, ProviderFailure, Request
 from agent.runtime import open_session
+from agent.tools import ToolCall
 
 
 class CompatibleTests(unittest.TestCase):
@@ -76,11 +77,48 @@ class CompatibleTests(unittest.TestCase):
             self.assertEqual(chat_loop(session, {}), 0)
         self.assertIn("Привет", output.getvalue())
         self.assertEqual(len(requests), 3)
+        replay = json.loads(requests[1][2])["messages"][-2]
+        self.assertEqual(replay["content"], "")
+        self.assertEqual(replay["tool_calls"][0]["id"], "a")
         for path, auth, data in requests:
             self.assertEqual(path, "/api/v1/chat/completions")
             self.assertIsNone(auth)
             self.assertEqual(json.loads(data)["model"], "qwen3:4b")
             self.assertNotIn("reasoning_effort", json.loads(data))
+
+    def test_workers_llama_replays_parallel_calls_one_pair_at_a_time(self) -> None:
+        model = Model(name="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+        observations = tuple(
+            Observation(ToolCall("calculate", {"expression": f"{i}+1"}, f"c{i}"), str(i + 1), 1)
+            for i in range(2)
+        )
+        messages = payload(Request("role", (), "q", (), observations, model=model))["messages"]
+        self.assertEqual([row["role"] for row in messages[2:]], ["assistant", "tool"] * 2)
+        for call, result in zip(messages[2::2], messages[3::2], strict=True):
+            self.assertEqual(len(call["tool_calls"]), 1)
+            self.assertEqual(call["tool_calls"][0]["id"], result["tool_call_id"])
+
+    @patch("agent.nvidia.HTTPSConnection")
+    def test_workers_stream_keeps_numeric_chunks_including_zero(self, connection: Mock) -> None:
+        reply = connection.return_value.getresponse.return_value
+        reply.status = 200
+        parts: list[str] = []
+        chunks = [{"choices": [{"delta": {"content": value}}]} for value in (10, ",", 0, 5)] + [
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        ]
+        body = "".join(f"data: {json.dumps(chunk)}\n" for chunk in chunks) + "data: [DONE]\n"
+        req = Request("role", (), "q", (), ())
+        client = OpenAICompatibleProvider(
+            "https://api.cloudflare.com/client/v4/accounts/demo/ai/v1", emit=parts.append
+        )
+        reply.readline = io.BytesIO(body.encode()).readline
+        self.assertEqual(client.complete(req, timeout=1).decision, Answer("10,05"))
+        self.assertEqual("".join(parts), "10,05")
+        reply.readline = io.BytesIO(body.encode()).readline
+        with self.assertRaises(ProviderFailure):
+            OpenAICompatibleProvider("https://example.org/v1", emit=parts.append).complete(
+                req, timeout=1
+            )
 
     def test_only_configured_key_is_used(self) -> None:
         self.path.write_text("""provider="openai_compatible"

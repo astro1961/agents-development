@@ -17,6 +17,8 @@ MODEL = DEFAULT_MODEL
 
 def _tool_messages(request: Request) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
+    # Workers Llama can request a batch but rejects it in the next prompt.
+    single = request.model.name == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     reserved = {o.call.call_id for o in request.observations}
     used: set[str] = set()
     for i, item in enumerate(request.observations):
@@ -27,9 +29,15 @@ def _tool_messages(request: Request) -> list[dict[str, Any]]:
             while identifier in reserved or identifier in used:
                 identifier += "_"
         used.add(identifier)
-        if item.batch is None or i == 0 or request.observations[i - 1].batch != item.batch:
+        if (
+            single
+            or item.batch is None
+            or i == 0
+            or request.observations[i - 1].batch != item.batch
+        ):
             actions: list[dict[str, Any]] = []
-            messages.append({"role": "assistant", "content": None, "tool_calls": actions})
+            # Workers AI requires a string even for a tool-only assistant message.
+            messages.append({"role": "assistant", "content": "", "tool_calls": actions})
         function = {"name": call.name, "arguments": json.dumps(dict(call.arguments))}
         actions.append({"id": identifier, "type": "function", "function": function})
         messages.append({"role": "tool", "tool_call_id": identifier, "content": item.result})
@@ -141,6 +149,8 @@ def read_stream(
     response: HTTPResponse,
     emit: Callable[[str], None],
     deadline: float,
+    *,
+    workers_ai: bool = False,
 ) -> ModelResponse:
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
@@ -172,7 +182,10 @@ def read_stream(
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
             reasoning_chars += _reasoning_size(delta)
-            if text := delta.get("content"):
+            text = delta.get("content")
+            if workers_ai and type(text) is int:
+                text = str(text)
+            if text is not None and text != "":
                 if not isinstance(text, str):
                     raise ProviderFailure("invalid_response")
                 content.append(text)
@@ -247,7 +260,12 @@ class OpenAICompatibleProvider:
             if status != 200:
                 raise ProviderFailure("provider_error")
             if self.emit:
-                return read_stream(response, self.emit, start + timeout)
+                return read_stream(
+                    response,
+                    self.emit,
+                    start + timeout,
+                    workers_ai=self.url.hostname == "api.cloudflare.com",
+                )
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ProviderFailure("invalid_response")
