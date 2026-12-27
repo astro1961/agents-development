@@ -167,7 +167,8 @@ class ChatTests(unittest.TestCase):
         output = io.StringIO()
         cmds = (
             "/model\n/files\n/task add Тестовая задача !high\n/tasks\n"
-            "привет\n/model cloudflare\n/model nvidia\n/stats\n/exit\n"
+            "привет\n/think on\nещё раз\n/think off\n"
+            "/model cloudflare\n/model nvidia\n/stats\n/exit\n"
         )
         with (
             tempfile.TemporaryDirectory() as folder,
@@ -185,7 +186,10 @@ class ChatTests(unittest.TestCase):
         self.assertIn("alibaba · qwen-flash", text)
         self.assertIn("sample.md", text)
         self.assertIn("Тестовая задача", text)
-        self.assertIn("· мысли: шаг 1", text)
+        # Thoughts hidden by default (turn 1), shown only after /think on (turn 2).
+        self.assertEqual(text.count("· мысли: шаг 1"), 1)
+        self.assertIn("Рассуждения модели: включены", text)
+        self.assertIn("Рассуждения модели: скрыты", text)
         self.assertIn("ответ от qwen-flash", text)
         self.assertIn("Проверьте ключ модели", text)
         self.assertIn("Модель переключена: nvidia", text)
@@ -291,3 +295,43 @@ class ChatTests(unittest.TestCase):
             text = out.getvalue()
             self.assertNotIn("Ошибка хука", text)
             self.assertIn("12", text)
+
+    def test_approval_previews_and_private_file_history(self) -> None:
+        from stat import S_IMODE
+
+        from agent.chat import _PrivateFileHistory, format_approval_preview
+
+        patch_preview = format_approval_preview(
+            ToolCall("file_patch", {"path": "a.md", "old_text": "было", "new_text": "стало"})
+        )
+        patch_text = "".join(item[1] for item in patch_preview)
+        self.assertIn("a.md", patch_text)
+        self.assertIn("- было", patch_text)
+        self.assertIn("+ стало", patch_text)
+        self.assertIn("#f7768e", {item[0] for item in patch_preview})
+        self.assertIn("#9ece6a", {item[0] for item in patch_preview})
+
+        write_preview = "".join(
+            item[1]
+            for item in format_approval_preview(
+                ToolCall("file_write", {"path": "out.md", "content": "# Заголовок\nТекст"})
+            )
+        )
+        self.assertIn("создать", write_preview)
+        self.assertIn("│ # Заголовок", write_preview)
+
+        web_preview = "".join(
+            item[1]
+            for item in format_approval_preview(ToolCall("web_search", {"query": "python docs"}))
+        )
+        self.assertIn("«python docs»", web_preview)
+
+        with tempfile.TemporaryDirectory() as folder:
+            hist_path = Path(folder) / "history.jsonl"
+            hist = _PrivateFileHistory(hist_path)
+            hist.store_string("первый запрос")
+            hist.store_string("token=nvapi-1234567890abcdef")
+            hist.store_string("второй запрос")
+            self.assertEqual(S_IMODE(hist_path.stat().st_mode), 0o600)
+            loaded = _PrivateFileHistory(hist_path).load_history_strings()
+            self.assertEqual(loaded, ["второй запрос", "первый запрос"])

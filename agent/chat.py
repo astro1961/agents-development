@@ -3,7 +3,9 @@
 import json
 import os
 import shutil
+import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -14,6 +16,7 @@ from prompt_toolkit import PromptSession, print_formatted_text
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.filters import is_done
 from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import History as PromptHistory
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
@@ -42,8 +45,12 @@ from .observability import safe as safe
 from .providers import Observation, Provider, Request
 from .recovery import Recovery
 from .runtime import open_session
+from .storage import has_secret, profile_path
 from .tools import ToolCall
 from .web import _tavily_binary
+
+_MAX_HISTORY_ENTRIES = 500
+_MAX_HISTORY_BYTES = 65_536
 
 COMMANDS = {
     "/new": "новая сессия",
@@ -54,6 +61,7 @@ COMMANDS = {
     "/profile": "текущий профиль и наборы инструментов",
     "/context": "история, объём памяти и инструменты",
     "/model": "показать или переключить модель (/model имя)",
+    "/think": "показать/скрыть рассуждения модели (/think on|off)",
     "/help": "справка",
     "/exit": "выход",
 }
@@ -124,12 +132,155 @@ def _preset_ready(name: str) -> bool:
     return True
 
 
-def _web_status() -> str:
+def _web_ready() -> bool:
     try:
         _tavily_binary()
     except OSError:
-        return "Веб: tavily-search не найден (проверьте PATH или AGENT_TAVILY_BIN)"
-    return "Веб: tavily-search готов"
+        return False
+    return True
+
+
+class _PrivateFileHistory(PromptHistory):
+    """Profile-scoped persistent prompt history (0600, symlink-safe, secret-filtered)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        super().__init__()
+
+    def load_history_strings(self) -> list[str]:
+        if self.path.is_symlink() or not self.path.exists():
+            return []
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return []
+                raw = os.read(fd, _MAX_HISTORY_BYTES + 1)
+            finally:
+                os.close(fd)
+            entries: list[str] = []
+            for line in raw.decode("utf-8", errors="ignore").splitlines():
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, str) and value.strip() and not has_secret(value):
+                    entries.append(value)
+            # prompt_toolkit expects most-recent-first from load_history_strings().
+            return list(reversed(entries[-_MAX_HISTORY_ENTRIES:]))
+        except OSError:
+            return []
+
+    def store_string(self, string: str) -> None:
+        cleaned = string.strip()
+        if not cleaned or len(cleaned) > 2000 or has_secret(cleaned):
+            return
+        try:
+            if self.path.is_symlink():
+                return
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    os.fchmod(fd, 0o600)
+                if info.st_size < _MAX_HISTORY_BYTES:
+                    line = (json.dumps(cleaned, ensure_ascii=False) + "\n").encode("utf-8")
+                    os.write(fd, line)
+            finally:
+                os.close(fd)
+        except OSError:
+            return
+
+
+def _build_history(profile_id: str, *, persistent: bool) -> PromptHistory:
+    if not persistent:
+        return InMemoryHistory()
+    try:
+        return _PrivateFileHistory(profile_path(profile_id) / "history.jsonl")
+    except (OSError, MemoryErrorLocal):
+        return InMemoryHistory()
+
+
+def format_approval_preview(call: ToolCall) -> FormattedText:
+    """Build a human-readable, safe preview for tool confirmation prompts."""
+    args = call.arguments
+    name = call.name
+    frags: list[tuple[str, str]] = [("bold #e0af68", f"  Подтверждение · {name}")]
+
+    if name == "file_patch":
+        path = safe(str(args.get("path", "")))
+        old_lines = safe(str(args.get("old_text", ""))).splitlines()
+        new_lines = safe(str(args.get("new_text", ""))).splitlines()
+        frags.append(("bold", f"  {path}"))
+        for line in old_lines[:8]:
+            frags.append(("", "\n"))
+            frags.append(("#f7768e", f"    - {line[:120]}"))
+        if len(old_lines) > 8:
+            frags.append(("#6f8b99", f"\n    … (+{len(old_lines) - 8} уд. строк)"))
+        for line in new_lines[:8]:
+            frags.append(("", "\n"))
+            frags.append(("#9ece6a", f"    + {line[:120]}"))
+        if len(new_lines) > 8:
+            frags.append(("#6f8b99", f"\n    … (+{len(new_lines) - 8} доб. строк)"))
+        return FormattedText(frags)
+
+    if name == "file_write":
+        path = safe(str(args.get("path", "")))
+        mode = safe(str(args.get("mode", "create")))
+        mode_ru = {"create": "создать", "overwrite": "перезаписать", "append": "дополнить"}.get(
+            mode, mode
+        )
+        content = safe(str(args.get("content", "")))
+        lines = content.splitlines()
+        size = len(content.encode("utf-8"))
+        frags.append(("bold", f"  {path}"))
+        frags.append(("#6f8b99", f"  ({mode_ru} · {size} B · строк: {len(lines)})"))
+        for line in lines[:8]:
+            frags.append(("", "\n"))
+            frags.append(("#3b5563", "    │ "))
+            frags.append(("#b1d6d4", line[:120]))
+        if len(lines) > 8:
+            frags.append(("#6f8b99", f"\n    … (+{len(lines) - 8} строк)"))
+        return FormattedText(frags)
+
+    if name == "table_write":
+        path = safe(str(args.get("path", "")))
+        mode = safe(str(args.get("mode", "create")))
+        mode_ru = {"create": "создать", "overwrite": "перезаписать", "append": "дополнить"}.get(
+            mode, mode
+        )
+        raw_data = safe(str(args.get("data", "")))
+        lines = raw_data.splitlines()
+        frags.append(("bold", f"  {path}"))
+        frags.append(("#6f8b99", f"  ({mode_ru} · {len(raw_data.encode('utf-8'))} B)"))
+        for line in lines[:6]:
+            frags.append(("", "\n"))
+            frags.append(("#3b5563", "    │ "))
+            frags.append(("#b1d6d4", line[:120]))
+        if len(lines) > 6:
+            frags.append(("#6f8b99", f"\n    … (+{len(lines) - 6} строк)"))
+        return FormattedText(frags)
+
+    if name == "web_search":
+        query = safe(str(args.get("query", "")))[:200]
+        frags.append(("", f"  «{query}»"))
+        return FormattedText(frags)
+
+    if name == "web_extract":
+        source = safe(str(args.get("source", "")))[:200]
+        frags.append(("", f"  {source}"))
+        return FormattedText(frags)
+
+    parts = [f"{k}={safe(str(v))[:100]}" for k, v in args.items()]
+    summary = ", ".join(parts)
+    if len(summary) > 300:
+        summary = summary[:300] + "…"
+    if summary:
+        frags.append(("", f"  {summary}"))
+    return FormattedText(frags)
 
 
 @dataclass
@@ -165,27 +316,67 @@ class Stats:
 
 
 class _ChatView:
-    """Handles terminal output, live reasoning, tool badges, Markdown, and confirmations."""
+    """Handles terminal output, live timer, optional reasoning, tool badges, and confirmations."""
 
-    def __init__(self, session: Session, *, tty: bool, cloud: bool) -> None:
+    def __init__(
+        self, session: Session, *, tty: bool, cloud: bool, show_thinking: bool = False
+    ) -> None:
         self.session = session
         self.tty = tty
         self.cloud = cloud
+        self.show_thinking = show_thinking
         self.writing = False
         self.waiting = False
         self.thinking = False
         self.had_intermediate = False
+        self._lock = threading.Lock()
+        self._wait_stop = threading.Event()
+        self._wait_thread: threading.Thread | None = None
+        self._wait_started = 0.0
+        self._hidden_thought_chars = 0
         self.confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
 
     def reset_turn(self) -> None:
+        self.clear_wait()
         self.writing = False
         self.thinking = False
         self.had_intermediate = False
+        self._hidden_thought_chars = 0
+
+    def start_wait(self) -> None:
+        if not (self.tty and self.cloud):
+            return
+        self.clear_wait()
+        self._wait_started = time.monotonic()
+        self._hidden_thought_chars = 0
+        self._wait_stop.clear()
+        self.waiting = True
+        self._draw_wait()
+
+        def tick() -> None:
+            while not self._wait_stop.wait(0.2):
+                with self._lock:
+                    if self.waiting:
+                        self._draw_wait()
+
+        self._wait_thread = threading.Thread(target=tick, daemon=True)
+        self._wait_thread.start()
+
+    def _draw_wait(self) -> None:
+        elapsed = time.monotonic() - self._wait_started
+        extra = f" · {self._hidden_thought_chars} симв." if self._hidden_thought_chars else ""
+        print(f"\r\033[2K\033[2m  … думает {elapsed:.1f}s{extra}\033[0m", end="", flush=True)
 
     def clear_wait(self) -> None:
-        if self.waiting:
-            print("\r\033[2K", end="", flush=True)
-            self.waiting = False
+        self._wait_stop.set()
+        thread = self._wait_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+        self._wait_thread = None
+        with self._lock:
+            if self.waiting:
+                print("\r\033[2K", end="", flush=True)
+                self.waiting = False
 
     def end_thinking(self) -> None:
         if self.thinking:
@@ -201,6 +392,10 @@ class _ChatView:
     def emit_reasoning(self, text: str) -> None:
         cleaned = safe(text)
         if not cleaned:
+            return
+        if not self.show_thinking:
+            with self._lock:
+                self._hidden_thought_chars += len(cleaned)
             return
         self.clear_wait()
         if self.writing:
@@ -252,10 +447,11 @@ class _ChatView:
         if self.writing:
             print()
             self.writing = False
-        arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
-        if len(arguments) > 400:
-            arguments = arguments[:400] + "…"
-        print(safe(f"  Подтверждение · {call.name} {arguments}"))
+        preview = format_approval_preview(call)
+        if self.tty:
+            print_formatted_text(preview)
+        else:
+            print("".join(item[1] for item in preview))
         try:
             if self.confirm_prompt is not None:
                 answer = self.confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
@@ -290,12 +486,11 @@ class _ChatView:
                 if view.writing:
                     print()
                     view.writing = False
-                if view.tty and view.cloud:
-                    view.waiting = True
-                    print("\r\033[2K  … думает", end="", flush=True)
+                view.start_wait()
                 return request
 
             def on_task_end(self, ctx: TaskContext, result: Result) -> None:
+                view.clear_wait()
                 cur = get_stats()
                 for response in (*ctx.child_responses, *ctx.responses):
                     cur.record(response.usage)
@@ -314,9 +509,9 @@ def _make_prompt(
     *,
     cloud: bool,
     presets: tuple[str, ...],
+    history: PromptHistory,
     status_line: Callable[[], str],
 ) -> PromptSession[str]:
-    input_history = InMemoryHistory()
     kb = KeyBindings()
 
     @kb.add("escape", "enter")
@@ -326,6 +521,7 @@ def _make_prompt(
     completions = list(commands)
     if cloud:
         completions.extend(f"/model {name}" for name in presets)
+        completions.extend(("/think on", "/think off"))
     if "/task" in commands:
         completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
     if "/tasks" in commands:
@@ -334,7 +530,7 @@ def _make_prompt(
     ui: PromptSession[str] = PromptSession(
         [("class:prompt", " › ")],
         style=STYLE,
-        history=input_history,
+        history=history,
         key_bindings=kb,
         completer=WordCompleter(completions, sentence=True),
         complete_while_typing=False,
@@ -375,7 +571,7 @@ class _ChatApp:
         self.cloud = session.profile.provider != "demo"
         self.presets = _cloud_presets() if self.cloud else ()
         self.stats = Stats()
-        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud)
+        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud, show_thinking=False)
         self.commands = self._collect_commands()
         self.transforms = any(
             type(h).after_model is not Hook.after_model for h in session.hooks.entries
@@ -420,28 +616,30 @@ class _ChatApp:
             self.session.archive.warning = ""
 
     def _print_banner(self) -> None:
-        profile = self.session.profile
         if self.demo:
             LOG.info("walkthrough_started")
             self.view.heading(self.walkthrough.title if self.walkthrough else "Демо")
             print("  Локальный показ без сети и LLM")
-        else:
-            print(f"◆ Agent  ·  {self.model_badge} ({self.model_name})  ·  /help")
-            for cap in self.session.capabilities.values():
-                for hint in cap.hints:
-                    print("  " + safe(hint))
-            if self.session.web:
-                print("  " + _web_status())
-            if self.cloud:
-                names = "|".join(self.presets)
-                print(f"  Модели · /model {names}   ·   Alt+Enter — перенос строки")
-        if self.session.archive:
-            print("  Диалоги сохраняются локально в Markdown · /sessions   /resume   /private")
-        if profile.limits.history_chars:
-            print("  Контекст · /context   /compact")
+            return
+        files_cap = self.session.capabilities.get("files")
+        ws = getattr(files_cap, "workspace", None)
+        ws_part = f" · папка: {safe(ws.root.name)}" if ws is not None else ""
+        print(f"◆ Agent · {self.model_badge} ({self.model_name}){ws_part} · /help")
+        parts: list[str] = []
+        if "files" in self.session.capabilities:
+            parts.append("Файлы (/files)")
+        if "tasks" in self.session.capabilities:
+            parts.append("Задачи (/tasks)")
+        if self.session.memory:
+            parts.append("Память (/memory)")
+        if self.session.web:
+            parts.append("Веб: готов" if _web_ready() else "Веб: tavily-search не найден")
         if self.cloud:
-            target = profile.model.base_url or "NVIDIA"
-            print(f"  Сообщения и результаты инструментов отправляются {target}.")
+            parts.append(f"Модели (/model {'|'.join(self.presets)})")
+        if parts:
+            print("  " + " · ".join(parts))
+        if self.cloud:
+            print("  Alt+Enter — перенос строки · /think — рассуждения · /exit — выход")
 
     def _handle_model(self, arg: str) -> None:
         if not arg:
@@ -476,6 +674,20 @@ class _ChatApp:
             extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
         )
         print(f"Модель переключена: {self.model_badge} · {self.model_name}")
+
+    def _handle_think(self, arg: str) -> None:
+        mode = arg.casefold()
+        if not mode:
+            state = "включены (on)" if self.view.show_thinking else "скрыты (off)"
+            print(f"Рассуждения модели: {state}. Переключить: /think on или /think off")
+        elif mode in {"on", "вкл", "1", "true"}:
+            self.view.show_thinking = True
+            print("Рассуждения модели: включены.")
+        elif mode in {"off", "выкл", "0", "false"}:
+            self.view.show_thinking = False
+            print("Рассуждения модели: скрыты.")
+        else:
+            print("Используйте /think on или /think off.")
 
     def _handle_stats(self) -> None:
         profile = self.session.profile
@@ -518,6 +730,9 @@ class _ChatApp:
             return "handled"
         if command.casefold() == "/model":
             self._handle_model(arg)
+            return "handled"
+        if command.casefold() == "/think":
+            self._handle_think(arg)
             return "handled"
         if cmd == "/tools":
             for spec in self.session.tools:
@@ -616,11 +831,15 @@ class _ChatApp:
                 return 1
             self.provider = remote
 
+        history = _build_history(
+            self.session.profile.profile_id, persistent=self.tty and not self.demo
+        )
         prompt = (
             _make_prompt(
                 self.commands,
                 cloud=self.cloud,
                 presets=self.presets,
+                history=history,
                 status_line=lambda: self.stats.line(self.model_badge),
             )
             if self.tty
@@ -682,6 +901,7 @@ class _ChatApp:
                 if done is not None:
                     return done
         finally:
+            self.view.clear_wait()
             _close_provider(self.provider)
         LOG.info("chat_finished")
         return 0
