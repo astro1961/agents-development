@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo research eval harness2-demo benchmark retrieval-benchmark model-smoke compare-models
+.PHONY: check test lint typecheck demo chat research eval harness2-demo benchmark retrieval-benchmark model-smoke compare-models
 check: test lint typecheck
 
 test:
@@ -15,11 +15,17 @@ lint:
 typecheck:
 	$(MYPY) agent tests
 
+AGENT_ENV_DIR ?= $(if $(wildcard $(HOME)/.env),$(HOME)/.env,)
+MODEL ?=
+
 demo:
 	@$(PYTHON) -m agent chat --demo
 
+chat:
+	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" $(PYTHON) -m agent chat $(if $(MODEL),--model "$(MODEL)",)
+
 research:
-	@$(PYTHON) -m agent chat --profile agent/research.toml
+	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" $(PYTHON) -m agent chat --profile agent/research.toml
 
 eval:
 	@PYTHONPATH=. $(PYTHON) tests/test_eval.py

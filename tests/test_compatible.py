@@ -510,3 +510,44 @@ api_key_env="TEST_PROVIDER_API_KEY"
         self.assertEqual(r3.decision, ToolCall("calculate", {"expression": "36*7"}, "call_1"))
         self.assertEqual(r4.decision, Answer("252"))
         self.assertEqual(server.accepts, 2)
+
+    def test_reasoning_streams_when_answer_is_buffered(self) -> None:
+        class ReasoningSSEHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert body.get("stream") is True
+                events = [
+                    {"choices": [{"delta": {"reasoning_content": "Считаю."}}]},
+                    {"choices": [{"delta": {"content": "Ответ [1]"}, "finish_reason": "stop"}]},
+                ]
+                raw = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+                encoded = raw.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), ReasoningSSEHandler))
+        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        thoughts: list[str] = []
+        client = OpenAICompatibleProvider(
+            f"http://127.0.0.1:{server.server_port}/v1",
+            emit=None,
+            emit_reasoning=thoughts.append,
+        )
+        try:
+            resp = client.complete(Request("sys", (), "q", (), ()), timeout=2)
+        finally:
+            client.close()
+        self.assertEqual(resp.decision, Answer("Ответ [1]"))
+        self.assertEqual("".join(thoughts), "Считаю.")
+        self.assertEqual(resp.reasoning_chars, len("Считаю."))

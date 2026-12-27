@@ -118,9 +118,16 @@ def _call(call: dict[str, Any]) -> ToolCall:
     return ToolCall(name, args, identifier)
 
 
+def _reasoning_text(message: dict[str, Any]) -> str:
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _reasoning_size(message: dict[str, Any]) -> int:
-    value = message.get("reasoning_content")
-    return len(value) if isinstance(value, str) else 0
+    return len(_reasoning_text(message))
 
 
 def _normalize_batch(
@@ -307,11 +314,12 @@ def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) ->
 
 def read_stream(
     response: HTTPResponse,
-    emit: Callable[[str], None],
+    emit: Callable[[str], None] | None,
     deadline: float,
     *,
     workers_ai: bool = False,
     sock: object = None,
+    emit_reasoning: Callable[[str], None] | None = None,
 ) -> ModelResponse:
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
@@ -343,7 +351,10 @@ def read_stream(
             choice = event["choices"][0]
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
-            reasoning_chars += _reasoning_size(delta)
+            if reasoning := _reasoning_text(delta):
+                reasoning_chars += len(reasoning)
+                if emit_reasoning is not None:
+                    emit_reasoning(reasoning)
             text = delta.get("content")
             if workers_ai and type(text) is int:
                 text = str(text)
@@ -353,7 +364,8 @@ def read_stream(
                         "invalid_response", usage=counts, reasoning_chars=reasoning_chars
                     )
                 content.append(text)
-                emit(text)
+                if emit is not None:
+                    emit(text)
             delta_calls = delta.get("tool_calls") or ()
             for pos, call in enumerate(delta_calls):
                 default_idx = pos if len(delta_calls) > 1 else 0
@@ -405,10 +417,12 @@ class OpenAICompatibleProvider:
         key: str = "",
         *,
         emit: Callable[[str], None] | None = None,
+        emit_reasoning: Callable[[str], None] | None = None,
     ) -> None:
         self.url = endpoint(base_url)
         self._key = key
         self.emit = emit
+        self.emit_reasoning = emit_reasoning
         self._local = threading.local()
 
     def __copy__(self) -> "OpenAICompatibleProvider":
@@ -416,6 +430,7 @@ class OpenAICompatibleProvider:
         copied.url = self.url
         copied._key = self._key
         copied.emit = self.emit
+        copied.emit_reasoning = self.emit_reasoning
         copied._local = threading.local()
         return copied
 
@@ -436,7 +451,8 @@ class OpenAICompatibleProvider:
             headers["Authorization"] = f"Bearer {self._key}"
         path = self.url.path.rstrip("/") + "/chat/completions"
         body = payload(request)
-        if self.emit:
+        streaming = self.emit is not None or self.emit_reasoning is not None
+        if streaming:
             body.update(stream=True, stream_options={"include_usage": True})
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         status = 0
@@ -487,13 +503,14 @@ class OpenAICompatibleProvider:
                 raise ProviderFailure("provider_error")
             workers_ai = self.url.hostname == "api.cloudflare.com"
             tail_ok = True
-            if self.emit:
+            if streaming:
                 result = read_stream(
                     response,
                     self.emit,
                     deadline,
                     workers_ai=workers_ai,
                     sock=conn.sock,
+                    emit_reasoning=self.emit_reasoning,
                 )
                 if isinstance(response, HTTPResponse) and not response.will_close:
                     tail_ok = _drain_stream_tail(response, conn.sock, deadline)
@@ -521,12 +538,21 @@ class OpenAICompatibleProvider:
 
 
 class NVIDIAProvider(OpenAICompatibleProvider):
-    def __init__(self, key: str, *, emit: Callable[[str], None] | None = None) -> None:
-        super().__init__(NVIDIA, key, emit=emit)
+    def __init__(
+        self,
+        key: str,
+        *,
+        emit: Callable[[str], None] | None = None,
+        emit_reasoning: Callable[[str], None] | None = None,
+    ) -> None:
+        super().__init__(NVIDIA, key, emit=emit, emit_reasoning=emit_reasoning)
 
 
 def compatible_provider(
-    model: Model, *, emit: Callable[[str], None] | None = None
+    model: Model,
+    *,
+    emit: Callable[[str], None] | None = None,
+    emit_reasoning: Callable[[str], None] | None = None,
 ) -> OpenAICompatibleProvider | None:
     if not model.base_url:
         raise ValueError("Missing base_url")
@@ -539,4 +565,4 @@ def compatible_provider(
         if not re.fullmatch("[a-fA-F0-9]{32}", account) or not key:
             return None
         url = url.format(account_id=account)
-    return OpenAICompatibleProvider(url, key, emit=emit)
+    return OpenAICompatibleProvider(url, key, emit=emit, emit_reasoning=emit_reasoning)

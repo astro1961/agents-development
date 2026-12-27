@@ -93,7 +93,7 @@ flowchart TD
 | --- | --- |
 | `__main__.py`, `cli.py` | Точка входа, журналирование запуска, выбор профиля, локальная проверка команд, ограничение stdin, создание сессии и безопасный вывод результата |
 | `config.py`, `default.toml` | Загрузка одиночного TOML через `read_md` или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений и верхних/нижних границ лимитов |
-| `chat.py` | Цикл prompt_toolkit, сессия, регистронезависимые команды, безопасный вывод и усечённое подтверждение, освобождение `Recovery` и статистика в памяти |
+| `chat.py` | Терминальный чат `prompt_toolkit` (по умолчанию `research.toml` с интернетом, памятью и архивом), отделённое поле ввода с `Alt+Enter`, пресеты `--model`/`/model` (`nvidia`/`alibaba`/`cloudflare`), живой вывод размышлений курсивом (`emit_reasoning`), модель в панели usage, закрытие `provider.close()`, освобождение `Recovery` и статистика |
 | `credentials.py` | Чтение разрешённых ключей через `O_DIRECTORY\|O_NOFOLLOW` с привязкой зарезервированных имён и блокировкой `TAVILY_API_KEY`/системных env без экспорта |
 | `nvidia.py`, `nvidia.toml`, `local.toml`, `alibaba.toml`, `cloudflare.toml` | [Общий клиент Chat Completions](docs/adr/0012-compatible.md), HTTP/1.1 keep-alive (с дочитыванием хвоста chunked SSE и проверкой `response.isclosed()`), `ensure_ascii=False`, реальный wall-clock дедлайн, сборка и нормализация вызовов (Workers AI, `stop`+`tool_calls`, разреженные индексы) из JSON и SSE, сохранение `usage`/`reasoning_chars` при ошибках и причины остановки |
 | `harness.py` | Одна сессия на профиль, единая маршрутизация локальных команд с разбором по пробельным символам Unicode, очистка архива при `/forget` и сборка запроса |

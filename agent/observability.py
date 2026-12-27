@@ -91,6 +91,8 @@ class EventFormatter(logging.Formatter):
         for key in (
             "status",
             "trace_id",
+            "profile",
+            "model",
             "steps",
             "tool_calls",
             "duration_ms",

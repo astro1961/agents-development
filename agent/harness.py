@@ -2,9 +2,10 @@
 
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from .capabilities import Capability
-from .config import Profile
+from .config import Model, Profile
 from .conversation import Archive, History
 from .hooks import Hook, Hooks, TaskContext
 from .observability import LOG
@@ -52,6 +53,11 @@ class Session:
     @property
     def profile(self) -> Profile:
         return self._profile
+
+    def set_model(self, provider: str, model: Model) -> None:
+        if provider not in {"nvidia", "openai_compatible"}:
+            raise ValueError("Unsupported provider")
+        self._profile = replace(self._profile, provider=provider, model=model)
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:

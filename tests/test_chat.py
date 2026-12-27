@@ -109,3 +109,77 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(api_key(), "file-test")
             os.environ["NVIDIA_API_KEY"] = "env-test"
             self.assertEqual(api_key(), "env-test")
+
+    def test_reasoning_stream_and_model_in_usage_bar(self) -> None:
+        stats = Stats()
+        self.assertIn("alibaba ·", stats.line("alibaba"))
+        self.assertNotIn("·", stats.line())
+        thoughts: list[str] = []
+        response = stream(
+            {"choices": [{"delta": {"reasoning_content": "Думаю "}}]},
+            {"choices": [{"delta": {"reasoning": "над ответом."}}]},
+            {"choices": [{"delta": {"content": "Готово"}, "finish_reason": "stop"}]},
+        )
+        # Buffered answer (emit=None) still streams reasoning live (used in research.toml).
+        parsed = read_stream(response, None, float("inf"), emit_reasoning=thoughts.append)
+        self.assertEqual(parsed.decision, Answer("Готово"))
+        self.assertEqual("".join(thoughts), "Думаю над ответом.")
+        self.assertEqual(parsed.reasoning_chars, len("Думаю над ответом."))
+
+    def test_default_research_chat_model_switching_and_provider_close(self) -> None:
+        from agent.nvidia import OpenAICompatibleProvider
+        from agent.providers import ModelResponse
+
+        closed: list[str] = []
+
+        class FakeProvider(OpenAICompatibleProvider):
+            def __init__(self, label: str, emit_reasoning: object = None) -> None:
+                super().__init__("http://127.0.0.1:1/v1")
+                self.label = label
+                self._emit_reasoning = emit_reasoning
+
+            def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                if callable(self._emit_reasoning):
+                    self._emit_reasoning("шаг 1")
+                return ModelResponse(Answer(f"ответ от {self.label}"), {"total_tokens": 10})
+
+            def close(self) -> None:
+                closed.append(self.label)
+
+        def fake_build(
+            profile: object,
+            emit: object,
+            emit_reasoning: object,
+        ) -> FakeProvider | None:
+            name = getattr(getattr(profile, "model", None), "name", "")
+            if "llama" in name:
+                return None  # simulate missing Cloudflare key
+            return FakeProvider(name, emit_reasoning=emit_reasoning)
+
+        output = io.StringIO()
+        cmds = "/model\nпривет\n/model cloudflare\n/model nvidia\n/stats\n/exit\n"
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            chdir(folder),
+            patch.dict(os.environ, AGENT_HOME=folder),
+            patch("agent.chat._build_provider", side_effect=fake_build),
+            patch("sys.stdin", io.StringIO(cmds)),
+            redirect_stdout(output),
+        ):
+            code = main(["chat", "--model", "alibaba"])
+            logs = LOG_PATH.read_text()
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("alibaba · qwen-flash", text)
+        self.assertIn("· мысли: шаг 1", text)
+        self.assertIn("ответ от qwen-flash", text)
+        self.assertIn("Проверьте ключ модели", text)
+        self.assertIn("Модель переключена: nvidia", text)
+        self.assertIn("nvidia ·", text)
+        self.assertIn(".logs/agent.jsonl", text)
+        # First provider closed on switch, second closed on /exit.
+        self.assertIn("qwen-flash", closed)
+        self.assertIn("nvidia/nemotron-3.5-lightning-30b-a3b", closed)
+        self.assertIn('"event": "model_switched"', logs)
+        self.assertIn('"profile": "research"', logs)
+        self.assertNotIn("шаг 1", logs)
