@@ -207,3 +207,13 @@ flowchart LR
     Child --> Budget
     Child --> ParentPolicy --> Reports
 ```
+
+`external.py` подключает проверенные программы из каталога хоста. Для дочерних ролей перед вызовом инструмента также действуют проверки родителя.
+
+```mermaid
+flowchart LR
+    Config[hooks.toml] --> ExternalHook
+    Host[AGENT_HOOKS_DIR] --> ExternalHook
+    ExternalHook -->|JSON stdin| Process[Доверенная программа]
+    Process -->|JSON stdout| ExternalHook --> Verdict
+```

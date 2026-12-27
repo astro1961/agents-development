@@ -10,6 +10,7 @@ from .capabilities import BUILTINS, Factory, implicit
 from .config import Profile
 from .conversation import Archive
 from .demo import DemoProvider
+from .external import external_hooks
 from .harness import Session
 from .hooks import Hook
 from .nvidia import NVIDIAProvider, compatible_provider
@@ -75,4 +76,10 @@ def open_session(
                     tools[index] = replace(tool, spec=described)
         bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
-        yield Session(bound, Registry(*tools), archive=archive, capabilities=active, hooks=hooks)
+        yield Session(
+            bound,
+            Registry(*tools),
+            archive=archive,
+            capabilities=active,
+            hooks=(*external_hooks(bound), *hooks),
+        )
