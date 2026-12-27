@@ -12,10 +12,10 @@ from uuid import uuid4
 from .config import Profile
 from .conversation import Archive
 from .demo import calculate
-from .hooks import Allow, Hook, TaskContext
+from .hooks import Allow, FinishTools, Hook, TaskContext, Verdict
 from .observability import LOG
 from .providers import Observation, Request
-from .storage import SECRET, MemoryErrorLocal, locked, private_dir, read_md, write_md
+from .storage import MemoryErrorLocal, has_secret, locked, private_dir, read_md, write_md
 from .tools import InvalidArguments, ToolCall
 
 if TYPE_CHECKING:
@@ -33,6 +33,7 @@ class Recovery(Hook):
         self.path: Path | None = None
         self._lock = ExitStack()
         self._resume: tuple[Observation, ...] = ()
+        self._restored = 0
 
     def _revision(self) -> str:
         profile = asdict(self.profile)
@@ -72,10 +73,14 @@ class Recovery(Hook):
     def _release(self, *, discard: bool) -> None:
         path, self.path = self.path, None
         self._resume = ()
+        self._restored = 0
         try:
             if path and discard:
                 path.unlink(missing_ok=True)
-                path.parent.rmdir()
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
         finally:
             self._lock.close()
 
@@ -96,7 +101,7 @@ class Recovery(Hook):
                 or not isinstance(question, str)
                 or not question.strip()
                 or question.strip().startswith("/")
-                or SECRET.search(question)
+                or has_secret(question)
                 or not isinstance(expressions, list)
                 or len(expressions) > self.profile.limits.max_tool_calls
                 or (expressions and "calculate" not in self.profile.tools)
@@ -109,6 +114,7 @@ class Recovery(Hook):
                 call = ToolCall("calculate", {"expression": expression})
                 restored.append(Observation(call, calculate(call.arguments, 1)))
             self._resume = tuple(restored)
+            self._restored = len(restored)
             LOG.info("checkpoint_loaded", extra={"rows": len(restored)})
             return question
         except (OSError, ValueError, InvalidArguments, KeyError, TypeError, RecursionError):
@@ -121,38 +127,62 @@ class Recovery(Hook):
         elif (
             self.archive.enabled
             and not ctx.question.startswith("/")
-            and not SECRET.search(ctx.question)
+            and not has_secret(ctx.question)
             and len(ctx.question) <= 64000
         ):
             name = uuid4().hex
             private_dir(self.root)
-            (self.root / name).mkdir(mode=0o700)
-            self._acquire(name)
+            folder = self.root / name
+            folder.mkdir(mode=0o700)
+            try:
+                self._acquire(name)
+            except Exception:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+                raise
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
         if self.path:
             expressions = [
-                obs.call.arguments["expression"] for obs in ctx.observations if not obs.error
+                obs.call.arguments["expression"]
+                for obs in ctx.observations
+                if not obs.error and obs.call.name == "calculate"
             ]
-            data = json.dumps(
-                dict(
-                    session=self.archive.id,
-                    revision=self._revision(),
-                    question=ctx.question,
-                    calculations=expressions,
-                ),
-                ensure_ascii=False,
-            )
-            if len(data) > _LIMIT or SECRET.search(data):
+            if len(expressions) > self.profile.limits.max_tool_calls:
                 self._release(discard=True)
-            else:
-                write_md(self.path, data)
-                LOG.debug("checkpoint_written")
+                return request
+            try:
+                data = json.dumps(
+                    dict(
+                        session=self.archive.id,
+                        revision=self._revision(),
+                        question=ctx.question,
+                        calculations=expressions,
+                    ),
+                    ensure_ascii=False,
+                )
+                if len(data) > _LIMIT or has_secret(data):
+                    self._release(discard=True)
+                else:
+                    write_md(self.path, data)
+                    LOG.debug("checkpoint_written")
+            except (MemoryErrorLocal, OSError):
+                LOG.warning("checkpoint_failed")
+                self._release(discard=True)
         return request
 
-    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Allow:
+    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if self.path and call.name != "calculate":
             self._release(discard=True)
+            return Allow()
+        if (
+            self.path
+            and self._restored > 0
+            and self._restored + ctx.tool_calls >= self.profile.limits.max_tool_calls
+        ):
+            return FinishTools()
         return Allow()
 
     def on_task_end(self, ctx: TaskContext, result: "Result") -> None:

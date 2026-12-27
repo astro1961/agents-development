@@ -44,6 +44,22 @@ class StudyTests(unittest.TestCase):
             consensus(["У Кати **33** яблока.", "У Кати 33 яблока", "Ответ 42"]),
             "У Кати **33** яблока.",
         )
+        self.assertIsNone(consensus(["...", "**!**", "42"]))
+        self.assertIsNone(consensus(["12 * 7", "12 7", "84"]))
+        self.assertEqual(consensus(["`max_steps`", "max_steps", "other"]), "`max_steps`")
+        from agent.core import Result
+        from agent.study import Outcome
+
+        outcome_fb = Outcome(
+            "ok",
+            "ok",
+            [
+                (0, Result("ok", "a", 1, 0, 5, {"prompt_tokens": 10, "completion_tokens": 5})),
+                (0, Result("budget_limit", None, 0, 0, 1, {})),
+            ],
+            6,
+        )
+        self.assertEqual(outcome_fb.metrics()["tokens"], 15)
         output = Study([load_profile()], Budget(15, 8)).run(
             "2+3", "tree", verify=lambda a: a == "5"
         )

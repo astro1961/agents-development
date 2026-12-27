@@ -228,6 +228,14 @@ class EngineTests(unittest.TestCase):
         session = Session(load_profile(), demo_registry())
         for question, expected in [("12 × 7", "84"), ("-5+2", "-3"), ("3/4", "0.75")]:
             self.assertEqual(run_task(question, session, DemoProvider()).answer, expected)
+        from agent.demo import calculate
+        from agent.tools import InvalidArguments
+
+        self.assertEqual(calculate({"expression": " 12 + 7 "}, 1), "19")
+        self.assertEqual(calculate({"expression": "0 / -5"}, 1), "0")
+        self.assertEqual(calculate({"expression": "-0 * 5"}, 1), "0")
+        with self.assertRaises(InvalidArguments):
+            calculate({"expression": "12\n+\n7"}, 1)
         self.assertEqual(run_task("1/0", session, DemoProvider()).status, "invalid_arguments")
         answer = run_task("вакансии Python", session, DemoProvider()).answer or ""
         self.assertEqual(answer.count("Тестовая компания"), 2)

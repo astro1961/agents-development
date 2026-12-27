@@ -31,6 +31,17 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(choose(path, "question", 8), "vote")
         self.assertEqual(choose(path, "question", 2), "direct")
         self.assertEqual(choose(path, "x" * 3000, 8), "direct")
+        from agent.routing import complexity
+
+        self.assertEqual(complexity("Составь план."), "compound")
+        self.assertEqual(complexity("Нужен план?"), "compound")
+        # Router cache key must isolate require and skip web profiles.
+        study_cache = Study([self.profile], Budget(6, 4))
+        router_c = Router(study_cache, (" 5 ",), None, True)
+        self.assertEqual(router_c.run(" 2+3 ", "direct").answer, "5")
+        self.assertEqual(router_c.run("2+3", "direct").stages, [])
+        router_c.require = ("99",)
+        self.assertEqual(router_c.run("2+3", "direct").status, "verification_failed")
 
     def test_routing_fallback_and_cache_are_scoped(self) -> None:
         weak = Mock()

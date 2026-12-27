@@ -25,6 +25,7 @@ def public_status(value: str) -> str:
 
 
 def safe(text: str) -> str:
+    text = text.replace("\u00a0", " ")
     return "".join(c for c in text if c.isprintable() or c in "\n\t")
 
 

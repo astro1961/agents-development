@@ -113,3 +113,32 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("Продолжено", output.getvalue())
         self.assertEqual(complete.call_args.args[0].question, "13+3")
         self.assertFalse(file.exists())
+
+    def test_resume_respects_max_tool_calls_and_survives_archive_conflict(self) -> None:
+        # 1. Restored calculations count toward max_tool_calls so resume stops cleanly.
+        chat, first = self.chat()
+        remote = Mock()
+        remote.complete.side_effect = [
+            ToolCall("calculate", {"expression": "1+1"}),
+            ToolCall("calculate", {"expression": "2+2"}),
+            TimeoutError,
+        ]
+        self.assertEqual(run_task("посчитай", chat, remote).status, "timeout")
+        ident = first.listing().split()[0]
+        other, pending = self.chat()
+        question = pending.restore(ident)
+        more = Mock()
+        more.complete.side_effect = [
+            ToolCall("calculate", {"expression": "3+3"}),
+            Answer("готово"),
+        ]
+        result = run_task(question, other, more)
+        self.assertEqual((result.status, result.answer, result.tool_calls), ("ok", "готово", 0))
+
+        # 2. Archive conflict during before_model discards checkpoint without hook_error.
+        chat2, rec2 = self.chat()
+        chat2.remember("первый", "ответ")
+        assert chat2.archive and chat2.archive.id
+        (chat2.archive.path / f"{chat2.archive.id}.md").write_text("# Диалог\n\nизменено\n")
+        res = run_task("2+2", chat2, DemoProvider())
+        self.assertEqual((res.status, res.answer), ("ok", "4"))

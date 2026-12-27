@@ -24,7 +24,12 @@ Executor = Callable[[Profile], Provider]
 
 
 def contains_term(text: str, needle: str) -> bool:
-    left = r"(?<!\w)" if needle[:1].isalnum() else ""
+    if needle[:1].isalnum():
+        left = r"(?<!\w)"
+    elif needle[:1] in "+-" and needle[1:2].isdigit():
+        left = r"(?<![\w+-])"
+    else:
+        left = ""
     right = r"(?!\w)" if needle[-1:].isalnum() else ""
     return re.search(left + re.escape(needle) + right, text) is not None
 

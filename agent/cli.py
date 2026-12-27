@@ -92,7 +92,14 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
                 next((c.hints[0] for c in session.capabilities.values() if c.hints), hint),
                 file=sys.stderr,
             )
-        task = args.task if args.task is not None else sys.stdin.readline().rstrip("\r\n")
+        if args.task is not None:
+            task = args.task
+        else:
+            limit = session.profile.limits.context_chars
+            raw_line = sys.stdin.readline(limit + 2)
+            task = raw_line.rstrip("\r\n")
+            if len(task) > limit:
+                return Result("context_limit", None, 0, 0, 0)
     except (OSError, UnicodeError):
         LOG.error("input_failed")
         return Result("input_error", None, 0, 0, 0)
@@ -114,24 +121,37 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
     return run_task(task, session, provider)
 
 
+def _has_json_flag(argv: Sequence[str]) -> bool:
+    skip_next = False
+    for token in argv:
+        if token == "--":
+            break
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--profile":
+            skip_next = True
+            continue
+        if token == "--json":
+            return True
+    return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    options = argv[: argv.index("--")] if "--" in argv else argv
-    json_mode = "--json" in options
+    subcmd = argv[0] if argv and argv[0] in ("chat", "probe", "study") else ""
+    json_mode = _has_json_flag(argv[1:] if subcmd else argv) if subcmd != "chat" else False
     try:
-        chat = bool(argv and argv[0] == "chat" and not json_mode)
-        with logging_session(
-            json_mode, chat=chat or (bool(argv) and argv[0] in ("probe", "study"))
-        ):
-            if argv and argv[0] == "study":
+        with logging_session(json_mode, chat=bool(subcmd)):
+            if subcmd == "study":
                 from .study import study_main
 
                 return study_main(argv[1:])
-            if argv and argv[0] == "probe":
+            if subcmd == "probe":
                 from .probe import probe_main
 
                 return probe_main(argv[1:])
-            if chat:
+            if subcmd == "chat":
                 from .chat import chat_main
 
                 return chat_main(argv[1:], _ERRORS)
@@ -148,7 +168,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif result.answer is not None:
         print(safe(result.answer))
     else:
-        print(_ERRORS[result.status], file=sys.stderr)
+        print(_ERRORS.get(result.status, _ERRORS["error"]), file=sys.stderr)
     if result.status == "cancelled":
         return 130
     return 0 if result.status == "ok" else 1

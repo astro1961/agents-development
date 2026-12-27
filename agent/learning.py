@@ -8,7 +8,6 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
 
 from .budget import Budget
 from .capabilities import Capability
@@ -20,7 +19,9 @@ from .improve import INV, Patch, improve, improved, preserves
 from .observability import LOG
 from .probe import Probe, Run, diff_runs
 from .providers import ProviderFailure
-from .storage import SECRET, locked, private_dir, profile_path, read_md, write_md
+from .storage import has_secret, locked, private_dir, profile_path, read_md, write_md
+
+_MAX_STAGING = 32
 
 
 def _root(profile: Profile) -> Path:
@@ -66,7 +67,7 @@ class Reflector:
                     f"повторов {benefit['retries']}, ссылок {benefit['citations']} | "
                     f"{base.trace_id} → {run.trace_id} → {final.trace_id}\n"
                 )
-                if len(text) + len(row) > 256000 or SECRET.search(row):
+                if len(text) + len(row) > 256000 or has_secret(row):
                     continue
                 write_md(folder / f"{key}.json", fragment)
                 text += row
@@ -84,10 +85,18 @@ class Reflector:
         terms = re.findall(r"[^\W_]{3,}", " ".join(sorted(base.evidence)) + " " + question)[:16]
         if not terms:
             return ""
+        deadline = monotonic() + 5.0
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute("CREATE VIRTUAL TABLE lessons USING fts5(topic, fragment)")
+            db.set_progress_handler(lambda: int(monotonic() >= deadline), 10000)
             for key, topic in re.findall(r"(?m)^- ([a-f0-9]{20}) \| ([^|]+)", text):
-                patch = _read_patch(folder / f"{key}.json")
+                if monotonic() >= deadline:
+                    break
+                try:
+                    patch = _read_patch(folder / f"{key}.json")
+                except (ValueError, OSError):
+                    LOG.warning("experience_fragment_skipped")
+                    continue
                 db.execute(
                     "INSERT INTO lessons VALUES (?,?)", (topic, patch.file + " " + patch.text)
                 )
@@ -112,8 +121,8 @@ class LearningHook(Hook):
             result.steps < self.profile.limits.learning_steps
             or "private" in ctx.flags
             or result.status in {"cancelled", "forbidden_tool", "budget_limit", "timeout"}
-            or SECRET.search(ctx.question)
-            or SECRET.search(result.answer or "")
+            or has_secret(ctx.question)
+            or has_secret(result.answer or "")
         ):
             return
         if any(item.error for item in ctx.observations) or result.status == "invalid_arguments":
@@ -126,11 +135,13 @@ class LearningHook(Hook):
             suggestion = Patch(
                 "guardrails.md", "До ответа проверь, что для каждой части вопроса получены данные."
             )
-        key = uuid4().hex[:12]
-        write_md(
-            private_dir(self.staging) / f"{key}.json",
-            json.dumps(asdict(suggestion), ensure_ascii=False),
-        )
+        encoded = json.dumps(asdict(suggestion), ensure_ascii=False)
+        key = hashlib.sha256(encoded.encode()).hexdigest()[:12]
+        folder = private_dir(self.staging)
+        write_md(folder / f"{key}.json", encoded)
+        files = sorted(folder.glob("*.json"), key=lambda f: f.lstat().st_mtime_ns, reverse=True)
+        for stale in files[_MAX_STAGING:]:
+            stale.unlink(missing_ok=True)
         self.latest = key
         LOG.info("review_staged", extra={"steps": result.steps})
 
@@ -153,20 +164,32 @@ class Learning(Capability):
         return f"Черновик {self.hook.latest} · /drafts" if self.hook.latest else ""
 
     def local(self, session: Session, line: str) -> str | None:
-        cmd, _, arg = line.partition(" ")
+        parts = line.strip().split(None, 1)
+        if not parts:
+            return None
+        cmd = parts[0].casefold()
+        arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd not in self.commands:
             return None
         folder = private_dir(self.hook.staging)
         try:
             if cmd == "/drafts":
                 files = sorted(
-                    folder.glob("*.json"), key=lambda f: f.lstat().st_mtime_ns, reverse=True
+                    (f for f in folder.glob("*.json") if not f.is_symlink() and f.is_file()),
+                    key=lambda f: f.lstat().st_mtime_ns,
+                    reverse=True,
                 )
-                return (
-                    "\n".join(f"{p.stem} · {_read_patch(p).text}" for p in files[:10])
-                    or "Черновиков нет."
-                )
-            key, _, question = arg.strip().partition(" ")
+                rows: list[str] = []
+                for path in files:
+                    try:
+                        rows.append(f"{path.stem} · {_read_patch(path).text}")
+                    except (ValueError, OSError):
+                        LOG.warning("draft_skipped")
+                        continue
+                    if len(rows) == 10:
+                        break
+                return "\n".join(rows) or "Черновиков нет."
+            key, _, question = arg.partition(" ")
             bundle = session.profile.bundle
             if not bundle or not re.fullmatch("[0-9a-f]{12}", key) or not question.strip():
                 return "Укажите /probe ID вопрос. Запрос выполнится до трёх раз."

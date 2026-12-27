@@ -98,6 +98,23 @@ class ConversationTests(unittest.TestCase):
         disabled = History(Limits(history_turns=0, history_chars=512))
         disabled.add(Turn("вопрос", "ответ"))
         self.assertEqual(disabled.turns(), ())
+        from agent.conversation import _clip
+
+        self.assertEqual(_clip("длинный текст", 0), "")
+        self.assertEqual(_clip("длинный текст", 1), "…")
+
+    def test_crlf_and_cr_preserve_archive_and_empty_compact_noop(self) -> None:
+        session = self.chat()
+        assert session.archive
+        session.archive.save(None)
+        self.assertEqual(session.archive.id, "")
+        session.remember("строка1\r\nстрока2\rстрока3", "ответ1\r\nответ2")
+        session.remember("второй ход", "второй ответ")
+        self.assertTrue(session.archive.enabled)
+        reopened = self.chat()
+        reopened.local("/resume")
+        self.assertEqual(reopened.history_size, 2)
+        self.assertEqual(reopened.request("next").history[0].question, "строка1\nстрока2\nстрока3")
 
     def test_failed_task_commands_and_private_mode_do_not_save(self) -> None:
         session = self.chat()

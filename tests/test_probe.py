@@ -118,6 +118,10 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(data["runs"]), 2)
         self.assertIsNone(data["runs"][0]["metrics"]["tokens"])
         self.assertIsNone(data["runs"][0]["metrics"]["coverage"])
+        from agent.probe import contains_term
+
+        self.assertFalse(contains_term("дата 2026-5", "-5"))
+        self.assertTrue(contains_term("разность: -5", "-5"))
 
     def test_numeric_boundary_rejects_1984_for_19_and_84(self) -> None:
         exp = Probe(

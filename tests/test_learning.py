@@ -71,3 +71,19 @@ class LearningTests(unittest.TestCase):
             session.local("/private")
             run_task(DEMO_TASK, session, ArithmeticExercise())
             self.assertEqual(session.local("/drafts"), "Черновиков нет.")
+
+    def test_staging_deduplication_corrupt_tolerance_and_case_commands(self) -> None:
+        with open_session(self.profile, chat=True) as session:
+            for _ in range(2):
+                model = Mock()
+                model.complete.side_effect = [
+                    ToolCall("calculate", {"expression": "bad"}),
+                    ToolCall("calculate", {"expression": "2+3"}),
+                    Answer("ok"),
+                ]
+                run_task("вопрос", session, model)
+            staging = self.library.root / "staging"
+            self.assertEqual(len(list(staging.glob("*.json"))), 1)
+            (staging / "corrupt.json").write_text("{broken")
+            listing = session.local("/DRAFTS") or ""
+            self.assertIn(INV.text, listing)

@@ -2,7 +2,7 @@
 
 import operator
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from .providers import Answer, ModelResponse, Provider, Request
 from .tools import (
@@ -16,7 +16,7 @@ from .tools import (
     text_arg,
 )
 
-_EXPRESSION = re.compile(r"(-?[0-9]{1,9})\s*([+*/×-])\s*(-?[0-9]{1,9})")
+_EXPRESSION = re.compile(r"(-?[0-9]{1,9})[ \t]*([+*/×-])[ \t]*(-?[0-9]{1,9})")
 _OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
 _JOBS = (
     "Python-разработчик · Тестовая компания А · удалённо",
@@ -26,13 +26,17 @@ _JOBS = (
 
 
 def calculate(args: Arguments, timeout: float) -> str:
-    match = _EXPRESSION.fullmatch(text_arg(args, "expression"))
+    match = _EXPRESSION.fullmatch(text_arg(args, "expression").strip())
     if not match:
         raise InvalidArguments
     left, op, right = match.groups()
     if op == "/" and Decimal(right) == 0:
         raise InvalidArguments
-    result: Decimal = _OPERATIONS[op.replace("×", "*")](Decimal(left), Decimal(right))
+    with localcontext() as ctx:
+        ctx.prec = 28
+        result: Decimal = _OPERATIONS[op.replace("×", "*")](Decimal(left), Decimal(right))
+    if result == 0:
+        result = Decimal(0)
     return format(result, "f")
 
 

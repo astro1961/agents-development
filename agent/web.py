@@ -234,10 +234,11 @@ def _tavily(
                 if proc.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
                     raise ValueError("nonzero_exit")
             finally:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
         payload = json.loads(output)
         if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             raise ValueError

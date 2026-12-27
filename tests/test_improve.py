@@ -124,3 +124,38 @@ class ImproveTests(unittest.TestCase):
         (copied / "memory/link.md").symlink_to(DEMO_BUNDLE / "system.md")
         with self.assertRaises(ValueError):
             compose(copied, self.root / "changed", [INV])
+
+    def test_unimprovable_early_exit_and_oversized_patch_guard(self) -> None:
+        from agent.providers import ModelResponse, ProviderFailure
+
+        # output_limit on baseline must exit early without invoking Editor.
+        editor_calls = Mock()
+        exp = Probe(
+            DEMO_BUNDLE,
+            DEMO_TASK,
+            Budget(8, 4),
+            executor=lambda _: Mock(
+                complete=Mock(return_value=ModelResponse(None, finish_reason="length"))
+            ),
+        )
+        with patch("agent.improve.provider_for", editor_calls):
+            runs, accepted = improve(exp, load_profile())
+        self.assertEqual((len(runs), accepted), (1, {}))
+        editor_calls.assert_not_called()
+
+        # Malformed Editor JSON raises ProviderFailure("invalid_response"), not ValueError.
+        exp2 = Probe(DEMO_BUNDLE, DEMO_TASK, Budget(8, 4), executor=lambda _: ArithmeticExercise())
+        bad_editor = Mock()
+        bad_editor.complete.return_value = ModelResponse(Answer('{"bad": 1}'))
+        with (
+            patch("agent.improve.provider_for", return_value=bad_editor),
+            self.assertRaises(ProviderFailure) as err,
+        ):
+            improve(exp2, load_profile())
+        self.assertEqual(err.exception.status, "invalid_response")
+
+        # Oversized component patch is rejected in compose().
+        big = compose(DEMO_BUNDLE, self.root / "bigbase", [])
+        (big / "guardrails.md").write_text("x" * 7900)
+        with self.assertRaises(ValueError):
+            compose(big, self.root / "overflow", [Patch("guardrails.md", "y" * 200)])

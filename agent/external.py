@@ -65,7 +65,9 @@ def _exchange(program: Path, event: dict[str, object], timeout: float) -> object
     _trusted(program)
     deadline = time.monotonic() + timeout
     encoded = json.dumps(event).encode() + b"\n"
-    if timeout <= 0 or len(encoded) > 4096:
+    if len(encoded) > 4096:
+        raise ValueError("Event too large")
+    if timeout <= 0:
         raise TimeoutError
     with (
         TemporaryDirectory() as folder,
@@ -81,8 +83,11 @@ def _exchange(program: Path, event: dict[str, object], timeout: float) -> object
     ):
         try:
             assert process.stdin and process.stdout
-            process.stdin.write(encoded)
-            process.stdin.close()
+            try:
+                process.stdin.write(encoded)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
             output = bytearray()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
@@ -100,10 +105,11 @@ def _exchange(program: Path, event: dict[str, object], timeout: float) -> object
                 raise ValueError("Hook failed")
             return json.loads(output)
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
 
 class ExternalHook(Hook):
@@ -113,9 +119,16 @@ class ExternalHook(Hook):
         self.tools = tools
         self.timeout = timeout_ms / 1000
 
-    def _call(self, event: dict[str, object], timeout: float) -> object:
+    def _call(
+        self, event: dict[str, object], timeout: float, *, task_deadline: float | None = None
+    ) -> object:
         try:
             return _exchange(self.program, event, timeout)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            LOG.warning("external_hook_failed")
+            if task_deadline is not None and time.monotonic() >= task_deadline:
+                raise TimeoutError from None
+            raise ValueError("External hook failed") from None
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError):
             LOG.warning("external_hook_failed")
             raise ValueError("External hook failed") from None
@@ -123,6 +136,8 @@ class ExternalHook(Hook):
     def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if self.event != "before_tool" or (self.tools and call.name not in self.tools):
             return Allow()
+        if ctx.remaining_s <= 0:
+            raise TimeoutError
         answer = self._call(
             {
                 "event": self.event,
@@ -131,6 +146,7 @@ class ExternalHook(Hook):
                 "tool_calls": ctx.tool_calls,
             },
             min(self.timeout, ctx.remaining_s),
+            task_deadline=ctx.deadline,
         )
         if answer == {"decision": "allow"}:
             return Allow()

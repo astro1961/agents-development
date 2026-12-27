@@ -1,6 +1,5 @@
 """Interactive terminal session with optional profile-scoped archives."""
 
-import argparse
 import json
 import os
 import shutil
@@ -94,12 +93,18 @@ class Stats:
 
 
 def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
-    parser = argparse.ArgumentParser(prog="python3 -m agent chat")
+    from .cli import Parser
+
+    parser = Parser(prog="python3 -m agent chat", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
     mode.add_argument("--demo", action="store_true", help="локальный показ")
     parser.add_argument("--recover", action="store_true", help="сохранять прерванные запросы")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except ValueError:
+        print(errors.get("usage_error", "Проверьте аргументы запуска."), file=sys.stderr)
+        return 1
     if args.demo:
         args.profile = DEFAULT_PROFILE
     with ExitStack() as stack:
@@ -176,7 +181,10 @@ def chat_loop(
 
     class Display(Hook):
         def before_model(self, ctx: TaskContext, request: Request) -> Request:
-            nonlocal waiting
+            nonlocal waiting, writing
+            if writing:
+                print()
+                writing = False
             if tty and cloud:
                 waiting = True
                 print("\r\033[2K  … думает", end="", flush=True)
@@ -212,11 +220,16 @@ def chat_loop(
             print()
             writing = False
         arguments = json.dumps(dict(call.arguments), ensure_ascii=False)
+        if len(arguments) > 400:
+            arguments = arguments[:400] + "…"
         print(safe(f"  Подтверждение · {call.name} {arguments}"))
         try:
             answer = input("  Разрешить этот вызов? [да/Нет] ")
         except EOFError:
             return False
+        except KeyboardInterrupt:
+            print()
+            raise
         if answer.strip().casefold() in {"да", "yes"}:
             return True
         return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
@@ -319,36 +332,37 @@ def chat_loop(
             print(str(exc))
             continue
         if local is not None:
-            if line.split(" ", 1)[0].casefold() in {"/resume", "/private"}:
+            if command.casefold() in {"/resume", "/private"}:
                 stats = Stats()
                 prompt = editor()
             print(safe(local))
             show_warning()
             continue
-        if line == "/exit":
+        cmd_lower = line.casefold()
+        if cmd_lower == "/exit":
             break
-        if line == "/new":
+        if cmd_lower == "/new":
             if demo:
                 step = 0
             try:
                 session.reset()
             except (OSError, ValueError):
-                print(errors["memory_error"])
+                print(errors.get("memory_error", "Ошибка памяти."))
                 continue
             stats = Stats()
             prompt = editor()
             LOG.info("chat_reset")
             print("Новая сессия")
-        elif line == "/clear":
+        elif cmd_lower == "/clear":
             if tty:
                 clear()
-        elif line == "/model":
+        elif cmd_lower == "/model":
             print(model)
-        elif line == "/tools":
+        elif cmd_lower == "/tools":
             for spec in session.tools:
                 names = [k if p.required else k + "?" for k, p in spec.parameters.items()]
                 print(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
-        elif line == "/stats":
+        elif cmd_lower == "/stats":
             print(stats.line())
             print(
                 f"  Запросов: {stats.requests}  ·  инструментов: {stats.tools}"
@@ -365,7 +379,7 @@ def chat_loop(
                         f"  Рассуждения по данным API · символов: {stats.reasoning_chars or '—'}"
                         f" · токенов: {stats.reasoning_tokens or '—'}"
                     )
-        elif not (recovery and command == "/continue") and (
+        elif not (recovery and command.casefold() == "/continue") and (
             denied := session.rejected_command(line)
         ):
             if line.startswith("/"):
@@ -380,9 +394,9 @@ def chat_loop(
             writing = False
             measured = stats.measured
             entries = session.hooks.entries
-            if recovery and command == "/continue":
+            if recovery and command.casefold() == "/continue":
                 try:
-                    line = recovery.restore(arg.strip())
+                    line = recovery.restore(arg)
                 except MemoryErrorLocal as exc:
                     print(str(exc))
                     continue
@@ -393,6 +407,8 @@ def chat_loop(
                 result = run_task(line, session, provider, approve=approve if tty else None)
             finally:
                 session.hooks.entries = entries
+                if recovery and recovery.path:
+                    recovery._release(discard=False)
             clear_wait()
             stats.last = result.duration_ms
             stats.tools += result.tool_calls
@@ -403,7 +419,7 @@ def chat_loop(
             if writing:
                 print()
             if result.answer is None:
-                print(errors[result.status])
+                print(errors.get(result.status, errors.get("error", result.status)))
             elif not writing:
                 if tty and cloud:
                     print("  … отвечает")

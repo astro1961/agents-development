@@ -6,7 +6,7 @@ from .observability import LOG
 from .search import search_files
 from .storage import MemoryErrorLocal as MemoryErrorLocal
 from .storage import has_secret, locked, private_dir, profile_path, read_md, write_md
-from .tools import Arguments, InvalidArguments, Parameter, Tool, ToolSpec, text_arg
+from .tools import Arguments, Parameter, Tool, ToolSpec, text_arg
 
 _FILES = {"U": "USER.md", "M": "MEMORY.md"}
 _HEADERS = {"U": "# Предпочтения пользователя", "M": "# Факты и решения"}
@@ -45,6 +45,8 @@ class Memory:
         limits = {"SOUL.md": 1500, "USER.md": 4000, "MEMORY.md": 4000}
         pending = {}
         for source in sorted(seed.glob("*.md"))[:64]:
+            if source.is_dir() and not source.is_symlink():
+                continue
             base = self.path if source.name in limits else self.notes
             target = base / source.name
             if not target.exists() and not target.is_symlink():
@@ -179,7 +181,7 @@ class Memory:
 
     def search(self, args: Arguments, timeout: float) -> str:
         if self.notes.is_symlink():
-            raise InvalidArguments
+            raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.")
         found = search_files(
             sorted(self.notes.glob("*.md"))[:64], text_arg(args, "query"), 32000, timeout=timeout
         )

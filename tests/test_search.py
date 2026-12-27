@@ -64,3 +64,23 @@ class SearchTests(unittest.TestCase):
             self.assertIsNone(session.archive)
         with open_session(load_profile()) as session:
             self.assertIn("отключён", session.local("/recall договор") or "")
+
+    def test_or_fallback_no_starvation_diacritics_and_corrupt_file_resilience(self) -> None:
+        # 55 short 1-term lines must not starve a 2-term match behind LIMIT 50.
+        filler = "\n".join("бюджет" for _ in range(55))
+        (self.memory.notes / "filler.md").write_text(filler)
+        (self.memory.notes / "target.md").write_text(
+            "Длинная строка с деталями: проект и план согласованы на квартал."
+        )
+        found = self.memory.search({"query": "проект план бюджет срок"}, 2)
+        self.assertIn("согласованы", found)
+
+        # Diacritics folded identically to FTS5 unicode61 in relaxed OR fallback.
+        (self.memory.notes / "cafe.md").write_text("Встреча в café на проспекте завтра")
+        self.assertIn("проспекте", self.memory.search({"query": "cafe проспект среда"}, 2))
+
+        # A directory or oversized/bad-utf8 file must not brick searching other notes.
+        (self.memory.notes / "subdir.md").mkdir()
+        (self.memory.notes / "broken.md").write_bytes(b"\xff\xfe\x00")
+        (self.memory.notes / "huge.md").write_text("x" * 40000)
+        self.assertIn("согласованы", self.memory.search({"query": "согласованы"}, 2))

@@ -187,3 +187,18 @@ class CliTests(unittest.TestCase):
         self.assertIn("ok[31mred", study_out.getvalue())
         self.assertNotIn("\r", study_out.getvalue())
         self.assertNotIn("\x1b", study_out.getvalue())
+        from agent.observability import safe
+
+        self.assertEqual(safe("100\u00a0000"), "100 000")
+
+    def test_chat_json_rejected_and_stdin_bounded(self) -> None:
+        with patch("agent.cli.provider_for") as provider:
+            code, out, err = self.invoke("chat", "--json")
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertTrue(err.strip())
+            provider.assert_not_called()
+        profile = Path.cwd() / "tiny.toml"
+        profile.write_text('instructions = "x"\ntools = []\n[limits]\ncontext_chars = 16\n')
+        code, out, _ = self.invoke("--profile", str(profile), "--json", stdin="a" * 100 + "\n")
+        self.assertEqual((code, json.loads(out)["status"]), (1, "context_limit"))

@@ -100,7 +100,14 @@ class Outcome:
 
     def metrics(self) -> dict[str, object]:
         results = [r for _, r in self.stages]
-        tokens = [r.usage.get("total_tokens") for r in results]
+        tokens: list[int | None] = []
+        for r in results:
+            total = r.usage.get("total_tokens")
+            if total is None and {"prompt_tokens", "completion_tokens"} <= r.usage.keys():
+                total = r.usage["prompt_tokens"] + r.usage["completion_tokens"]
+            if total is None and r.steps == 0:
+                total = 0
+            tokens.append(total)
         return {
             "status": self.status,
             "candidate_passed": self.candidate_passed,
@@ -108,7 +115,7 @@ class Outcome:
             "steps": sum(r.steps for r in results),
             "calls": sum(r.tool_calls for r in results),
             "tokens": sum(t for t in tokens if t is not None)
-            if all(t is not None for t in tokens)
+            if results and all(t is not None for t in tokens)
             else None,
             "stages": [
                 {
@@ -139,9 +146,11 @@ def chunks(text: str, width: int = 3000, overlap: int = 240) -> list[str]:
 
 
 def _canon(text: str) -> str:
-    cleaned = re.sub(r"[*_`~]+", "", text)
+    # Strip markdown emphasis/code wrappers at token boundaries without altering math/snake_case.
+    cleaned = re.sub(r"`+([^`]+)`+", r"\1", text)
+    cleaned = re.sub(r"(?<!\w)(\*\*|__|~~|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", cleaned)
     cleaned = " ".join(cleaned.casefold().split())
-    return cleaned.strip(" .!?:;«»\"'")
+    return cleaned.strip(" .!?:;«»\"'*_`~")
 
 
 def consensus(answers: Sequence[str]) -> str | None:
@@ -149,6 +158,8 @@ def consensus(answers: Sequence[str]) -> str | None:
     if not normalized:
         return None
     choice, n = Counter(normalized).most_common(1)[0]
+    if not choice:
+        return None
     return answers[normalized.index(choice)] if 2 * n > len(answers) else None
 
 

@@ -22,9 +22,24 @@ _ALLOWED = re.compile(
     r"skills/[a-z0-9-]+/(?:SKILL|references/[\w-]+))\.md"
 )
 _RESERVED_MEMORY = frozenset({"memory/soul.md", "memory/user.md", "memory/memory.md"})
+_IMPROVABLE = frozenset(
+    {"ok", "invalid_arguments", "invalid_citations", "no_progress", "step_limit", "tool_limit"}
+)
 _FIXED = re.compile(r"(?:harness|hooks|subagents/[a-z0-9-]+)\.toml")
 DEMO_TASK = "Вычисли сумму и произведение чисел 12 и 7."
 DEMO_BUNDLE = Path(__file__).resolve().parents[1] / "harnesses/assistant"
+
+
+def _file_limit(name: str) -> int:
+    if name == "system.md":
+        return 16000
+    if name == "guardrails.md":
+        return 8000
+    if name.startswith("tool_guidance/") or "/references/" in name:
+        return 2000
+    if name.endswith("/SKILL.md"):
+        return 4500
+    return 32000
 
 
 @dataclass(frozen=True)
@@ -75,12 +90,15 @@ def compose(source: Path, target: Path, patches: list[Patch]) -> Path:
         name = path.relative_to(source).as_posix()
         if path.is_symlink():
             raise ValueError("Symlink in bundle")
+        if path.is_dir():
+            continue
         if _ALLOWED.fullmatch(name) or _FIXED.fullmatch(name):
-            files[name] = read_md(path, 32000)
+            files[name] = read_md(path, _file_limit(name))
     for patch in patches:
-        files[patch.file] = (
-            files.get(patch.file, "").rstrip() + "\n\n" + patch.text.strip()
-        ).strip() + "\n"
+        merged = (files.get(patch.file, "").rstrip() + "\n\n" + patch.text.strip()).strip() + "\n"
+        if len(merged) > _file_limit(patch.file):
+            raise ValueError("Patch exceeds component limit")
+        files[patch.file] = merged
     target.mkdir(mode=0o700)
     for name, text in files.items():
         path = target / name
@@ -90,16 +108,7 @@ def compose(source: Path, target: Path, patches: list[Patch]) -> Path:
 
 
 def improved(base: Run, other: Run) -> bool:
-    if other.result.status != "ok":
-        return False
-    if base.result.status not in {
-        "ok",
-        "invalid_arguments",
-        "invalid_citations",
-        "no_progress",
-        "step_limit",
-        "tool_limit",
-    }:
+    if other.result.status != "ok" or base.result.status not in _IMPROVABLE:
         return False
     return preserves(base, other) and (
         base.result.status != "ok"
@@ -123,10 +132,23 @@ def preserves(base: Run, other: Run) -> bool:
     )
 
 
-def ask(profile: Profile, exp: Probe, instruction: str, context: dict[str, object]) -> object:
+def ask(
+    profile: Profile,
+    exp: Probe,
+    instruction: str,
+    context: dict[str, object],
+    *,
+    final_only: bool = False,
+) -> object:
     provider = provider_for(profile)
     req = Request(
-        instruction, (), json.dumps(context, ensure_ascii=False), (), (), model=profile.model
+        instruction,
+        (),
+        json.dumps(context, ensure_ascii=False),
+        (),
+        (),
+        final_only=final_only,
+        model=profile.model,
     )
     req, _ = req.fit_context(profile.limits.context_chars)
     timeout = min(profile.limits.timeout_seconds, exp.budget.deadline - monotonic())
@@ -171,15 +193,18 @@ def propose(exp: Probe, base: Run, editor: Profile, lessons: str = "") -> dict[s
         },
     )
     if not isinstance(obj, dict) or set(obj) != {"inv", "dom"}:
-        raise ValueError("Invalid editor output")
+        raise ProviderFailure("invalid_response")
     proposals = {}
     for key in ("inv", "dom"):
         edit = obj[key]
         if not isinstance(edit, dict) or set(edit) != {"file", "text"}:
-            raise ValueError("Invalid proposal")
-        proposals[key] = Patch(edit["file"], edit["text"])
+            raise ProviderFailure("invalid_response")
+        try:
+            proposals[key] = Patch(edit["file"], edit["text"])
+        except ValueError:
+            raise ProviderFailure("invalid_response") from None
     if proposals["inv"] == proposals["dom"]:
-        raise ValueError("Identical proposals")
+        raise ProviderFailure("invalid_response")
     return proposals
 
 
@@ -195,13 +220,7 @@ def improve(
         raise ValueError("Bundle required")
     base = exp.run("H0", source)
     runs = [base]
-    if base.result.status in {
-        "budget_limit",
-        "timeout",
-        "auth_error",
-        "rate_limit",
-        "provider_error",
-    }:
+    if base.result.status not in _IMPROVABLE:
         return runs, {}
     from .learning import Reflector
 
@@ -218,7 +237,16 @@ def improve(
         raise ValueError("Invalid proposal names")
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
-        variants = {k: compose(source, root / k, [patch]) for k, patch in proposals.items()}
+        variants: dict[str, Path] = {}
+        for k, patch in proposals.items():
+            try:
+                variants[k] = compose(source, root / k, [patch])
+            except ValueError:
+                if not editor:
+                    raise
+                LOG.warning("candidate_patch_rejected")
+        if not variants:
+            return runs, {}
         candidates = exp.compare(variants)
         runs.extend(candidates)
         eligible = {r.name: proposals[r.name] for r in candidates if improved(base, r)}
@@ -236,17 +264,21 @@ def improve(
                         if r.name in eligible
                     },
                 },
+                final_only=True,
             )
             if (
                 not isinstance(chosen, dict)
                 or not isinstance(chosen.get("use"), list)
                 or any(not isinstance(key, str) or key not in eligible for key in chosen["use"])
             ):
-                raise ValueError("Invalid composer selection")
+                raise ProviderFailure("invalid_response")
             eligible = {key: eligible[key] for key in chosen["use"]}
         if not eligible:
             return runs, {}
-        combined = compose(source, root / "combined", list(eligible.values()))
+        try:
+            combined = compose(source, root / "combined", list(eligible.values()))
+        except ValueError:
+            return runs, {}
         final = exp.run("Hprime", combined)
         runs.append(final)
         if not improved(base, final) or any(

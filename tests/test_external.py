@@ -92,3 +92,20 @@ else:
             self.config.write_text(f'[[hooks]]\nname="{name}"\nevent="before_tool"\n')
             with self.assertRaises(ValueError), open_session(load_profile(self.bundle)):
                 pass
+
+    def test_broken_pipe_fast_hook_and_task_deadline_timeout(self) -> None:
+        # Hook that exits without reading stdin must not fail with BrokenPipeError.
+        self.install('print(\'{"decision":"allow"}\', flush=True); os._exit(0)')
+        with open_session(load_profile(self.bundle)) as session:
+            self.assertEqual(run_task("2+3", session, DemoProvider()).answer, "5")
+
+        # Expired task budget during hook must report timeout, not hook_error.
+        from agent.budget import Budget
+
+        self.install("time.sleep(2)")
+        self.config.write_text(self.config.read_text() + "timeout_ms=2000\n")
+        with open_session(load_profile(self.bundle)) as session:
+            res = run_task(
+                "2+3", session, DemoProvider(), budget=Budget(4, 2, time.monotonic() + 0.1)
+            )
+            self.assertEqual(res.status, "timeout")

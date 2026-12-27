@@ -3,6 +3,7 @@
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing
 from pathlib import Path
 
@@ -11,11 +12,18 @@ from .storage import MemoryErrorLocal, read_md
 from .tools import InvalidArguments
 
 
+def _fold(text: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)
+    )
+
+
 def search_files(
     files: list[Path], query: str, limit: int, *, archive: bool = False, timeout: float = 10
 ) -> str:
-    if len(query) > 100 or not (words := re.findall(r"[^\W_]+", query)):
+    if len(query) > 100 or not (raw_words := re.findall(r"[^\W_]+", query)):
         raise InvalidArguments
+    words = list(dict.fromkeys(w.casefold() for w in raw_words))
     # Treat input as literal word prefixes, never as an FTS expression.
     expression = " AND ".join(f'"{word}"*' for word in words)
     deadline = time.monotonic() + timeout
@@ -29,7 +37,15 @@ def search_files(
             for path in files:
                 if time.monotonic() >= deadline:
                     raise TimeoutError
-                lines = read_md(path, limit).splitlines()
+                if path.is_symlink():
+                    raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.")
+                if path.is_dir():
+                    continue
+                try:
+                    lines = read_md(path, limit).splitlines()
+                except (MemoryErrorLocal, OSError, UnicodeError):
+                    LOG.warning("search_file_skipped")
+                    continue
                 if archive:
                     lines = [line[4:] for line in lines if line.startswith("    ")]
                 db.executemany(
@@ -41,17 +57,17 @@ def search_files(
                 (expression,),
             ).fetchall()
             if not hits:
-                significant = list(dict.fromkeys(w.casefold() for w in words if len(w) >= 3))
+                significant = list(dict.fromkeys(_fold(w) for w in words if len(w) >= 3))
                 if len(significant) >= 2:
                     relaxed = " OR ".join(f'"{word}"*' for word in significant)
                     candidates = db.execute(
                         "SELECT rowid, source, body, snippet(lines, 0, '', '', '…', 32) FROM lines "
-                        "WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 50",
+                        "WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 1000",
                         (relaxed,),
                     ).fetchall()
                     scored: list[tuple[int, int, tuple[int, str, str]]] = []
                     for pos, (row, source, body, match) in enumerate(candidates):
-                        tokens = re.findall(r"[^\W_]+", body.casefold())
+                        tokens = re.findall(r"[^\W_]+", _fold(body))
                         matched = sum(
                             any(tok.startswith(word) for tok in tokens) for word in significant
                         )
