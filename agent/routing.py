@@ -92,6 +92,7 @@ class Router:
                 other.answer,
                 result.stages + [(len(self.study.profiles), stage) for _, stage in other.stages],
                 result.duration_ms + other.duration_ms,
+                result.candidate_passed,
             )
         if (
             self.cache

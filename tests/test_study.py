@@ -5,12 +5,12 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent.budget import Budget
 from agent.cli import main
-from agent.config import Profile, load_profile
-from agent.providers import Answer, ModelResponse, Request
+from agent.config import DEFAULT_PROFILE, Profile, load_profile
+from agent.providers import Answer, ModelResponse, ProviderFailure, Request
 from agent.study import Study, chunks, consensus
 
 
@@ -69,6 +69,62 @@ class StudyTests(unittest.TestCase):
         output = study.run("тема", "document", document=document)
         self.assertEqual(json.loads(output.answer or ""), ["left True", "right True"])
         self.assertEqual(study.run("q", "roles").status, "budget_limit")
+
+    def test_profile_matrix_has_independent_baselines_and_mixed_runs(self) -> None:
+        args = [
+            "study",
+            "--json",
+            "--compare-profiles",
+            "--profile",
+            str(DEFAULT_PROFILE),
+            "--profile",
+            str(DEFAULT_PROFILE),
+            "--strategy",
+            "direct",
+            "--strategy",
+            "vote",
+            "--strategy",
+            "roles",
+            "--require",
+            "15",
+            "--calls",
+            "23",
+            "--steps",
+            "46",
+            "3*5",
+        ]
+        with patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(main(args), 0)
+        runs = json.loads(output.getvalue())["runs"]
+        self.assertEqual(len(runs), 8)
+        self.assertEqual(sum(r["steps"] for r in runs), 46)
+        self.assertEqual([s["profile"] for s in runs[5]["stages"]], [1, 1, 1, 1])
+        self.assertEqual([s["profile"] for s in runs[-1]["stages"]], [0, 1, 0, 0])
+        self.assertTrue(runs[-1]["candidate_passed"])
+
+    def test_minority_answer_and_provider_limit(self) -> None:
+        profile = load_profile()
+        other = replace(profile, profile_id="second")
+
+        def factory(p: Profile) -> Mock:
+            client = Mock()
+            client.complete.return_value = Answer("correct" if p == other else "wrong")
+            return client
+
+        result = Study([profile, other], Budget(3, 0), executor=factory).run(
+            "q", "vote", verify=lambda text: text == "correct"
+        )
+        self.assertEqual(result.status, "verification_failed")
+        self.assertTrue(result.candidate_passed)
+        with (
+            patch("sys.stdout", io.StringIO()) as output,
+            patch(
+                "agent.demo.DemoProvider.complete", side_effect=ProviderFailure("rate_limit")
+            ) as request,
+        ):
+            self.assertEqual(main(["study", "--repeat", "5", "--json", "q"]), 1)
+        request.assert_called_once()
+        self.assertEqual(len(json.loads(output.getvalue())["runs"]), 1)
 
     def test_json_report_never_contains_task_or_response(self) -> None:
         out = io.StringIO()

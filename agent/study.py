@@ -74,12 +74,14 @@ class Outcome:
     answer: str | None
     stages: list[tuple[int, Result]]
     duration_ms: int
+    candidate_passed: bool | None = None
 
     def metrics(self) -> dict[str, object]:
         results = [r for _, r in self.stages]
         tokens = [r.usage.get("total_tokens") for r in results]
         return {
             "status": self.status,
+            "candidate_passed": self.candidate_passed,
             "duration_ms": self.duration_ms,
             "steps": sum(r.steps for r in results),
             "calls": sum(r.tool_calls for r in results),
@@ -179,6 +181,7 @@ class Study:
             return layer([Job(role, question, inputs)])[0]
 
         answer = None
+        candidate_passed = None
         status = "ok"
         try:
             if strategy == "direct":
@@ -206,6 +209,8 @@ class Study:
             else:
                 roles = ("", "", "") if strategy == "vote" else ROLES
                 proposals = layer([Job(role, question, index=i) for i, role in enumerate(roles)])
+                if verify:
+                    candidate_passed = any(verify(p) for p in proposals)
                 if strategy == "vote":
                     answer = consensus(proposals)
                     if not answer:
@@ -263,7 +268,9 @@ class Study:
                 status = "verification_failed"
         except ProviderFailure as exc:
             status = exc.status
-        outcome = Outcome(status, answer, stages, int((monotonic() - start) * 1000))
+        outcome = Outcome(
+            status, answer, stages, int((monotonic() - start) * 1000), candidate_passed
+        )
         LOG.info("study_finished", extra={"rows": len(stages), "duration_ms": outcome.duration_ms})
         return outcome
 
@@ -274,6 +281,7 @@ def study_main(argv: Sequence[str]) -> int:
     parser = Parser(prog="python3 -m agent study")
     parser.add_argument("question")
     parser.add_argument("--profile", action="append", type=Path)
+    parser.add_argument("--compare-profiles", action="store_true")
     parser.add_argument("--strategy", choices=(*STRATEGIES, "auto"), action="append")
     parser.add_argument("--scores", type=Path)
     parser.add_argument("--require", action="append", default=[])
@@ -294,6 +302,10 @@ def study_main(argv: Sequence[str]) -> int:
         not 1 <= args.repeat <= 20
         or not 1 <= args.timeout <= 3600
         or (
+            args.compare_profiles
+            and (len(profiles) < 2 or args.escalate or args.cache or "auto" in strategies)
+        )
+        or (
             "document" in strategies
             and (not args.document or args.escalate or args.cache or args.require)
         )
@@ -302,29 +314,56 @@ def study_main(argv: Sequence[str]) -> int:
         raise ValueError("Invalid study parameters")
     document = read_md(args.document, 64000) if args.document else ""
     budget = Budget(args.steps, args.calls, monotonic() + args.timeout, tokens=args.tokens)
-    study = Study(profiles, budget, workers=args.workers)
     stronger = load_profile(args.escalate) if args.escalate else None
-    router = Router(study, tuple(args.require), stronger, args.cache)
+    groups = [[i] for i in range(len(profiles))] if args.compare_profiles else []
+    groups.append(list(range(len(profiles))))
     rows = []
     answers = []
-    for strategy in strategies:
-        for _ in range(args.repeat):
-            name = (
-                choose(args.scores, args.question, budget.steps) if strategy == "auto" else strategy
-            )
-            outcome = (
-                study.run(args.question, name, document=document)
-                if name == "document"
-                else router.run(args.question, name)
-            )
-            rows.append({"strategy": name, **outcome.metrics()})
-            answers.append(outcome.answer)
-            if not args.json:
-                print(
-                    name, outcome.status, f"{len(outcome.stages)} этапов · {outcome.duration_ms} мс"
+    stop = False
+    for indices in groups:
+        study = Study([profiles[i] for i in indices], budget, workers=args.workers)
+        router = Router(study, tuple(args.require), stronger, args.cache)
+        for strategy in strategies:
+            if args.compare_profiles and len(indices) > 1 and strategy == "direct":
+                continue
+            for _ in range(args.repeat):
+                name = (
+                    choose(args.scores, args.question, budget.steps)
+                    if strategy == "auto"
+                    else strategy
                 )
-                if outcome.answer:
-                    print(outcome.answer)
+                outcome = (
+                    study.run(args.question, name, document=document)
+                    if name == "document"
+                    else router.run(args.question, name)
+                )
+                if args.compare_profiles:
+                    outcome.stages = [(indices[i], result) for i, result in outcome.stages]
+                rows.append({"strategy": name, "profiles": indices, **outcome.metrics()})
+                answers.append(outcome.answer)
+                if not args.json:
+                    print(
+                        indices,
+                        name,
+                        outcome.status,
+                        f"{len(outcome.stages)} этапов · {outcome.duration_ms} мс",
+                    )
+                    if outcome.answer:
+                        print(outcome.answer)
+                if (
+                    any(
+                        result.status
+                        in {"auth_error", "missing_key", "rate_limit", "budget_limit", "cancelled"}
+                        for _, result in outcome.stages
+                    )
+                    or outcome.status == "budget_limit"
+                ):
+                    stop = True
+                    break
+            if stop:
+                break
+        if stop:
+            break
     directory = private_dir(profile_path(profiles[0].profile_id) / "studies")
     path = directory / (uuid4().hex + ".json")
     report = {
