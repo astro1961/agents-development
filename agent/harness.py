@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 from .config import Profile
 from .conversation import Archive, History
-from .hooks import Hook, Hooks
+from .hooks import Hook, Hooks, TaskContext
 from .memory import Memory, MemoryErrorLocal
 from .observability import LOG
 from .policies import ApprovalHook, DateHook, Isolation, MemoryHook, SkillHook, Telemetry, WebPolicy
@@ -49,8 +49,7 @@ class Session:
             features.append(WebPolicy(web, profile.limits))
         if profile.confirm_tools:
             features.append(ApprovalHook(profile.confirm_tools))
-        self._features = features
-        self.hooks = Hooks((Telemetry(), *hooks, *features))
+        self.hooks = Hooks((*features, *hooks, Telemetry()))
 
     @property
     def profile(self) -> Profile:
@@ -70,7 +69,7 @@ class Session:
         self._history = History(self.profile.limits)
         if self.archive:
             self.archive.reset(private=private)
-        self._reset_features()
+        self.hooks.on_session_reset()
 
     def _dialogue(self, cmd: str, arg: str) -> str | None:
         if cmd == "/compact" and self.profile.limits.history_chars:
@@ -92,7 +91,7 @@ class Session:
             if self.memory:
                 self.memory.reload()
             self._history = self.archive.resume(arg, self.profile.limits)
-            self._reset_features()
+            self.hooks.on_session_reset()
             last = self.archive.turns[-1]
             return (
                 f"Восстановлен диалог {self.archive.id} · пар: {len(self.archive.turns)}\n"
@@ -100,14 +99,8 @@ class Session:
             )
         return None
 
-    def _reset_features(self) -> None:
-        if self.skills:
-            self.skills.reset()
-        for feature in self._features:
-            feature.on_task_start("")
-
     def begin(self, question: str) -> ToolCall | None:
-        return self.hooks.on_task_start(question)
+        return self.hooks.on_task_start(TaskContext(question))
 
     def local(self, line: str) -> str | None:
         """Handle explicit local actions without sending a prompt to a provider."""
@@ -162,18 +155,23 @@ class Session:
         return None
 
     def request(
-        self, question: str, observations: tuple[Observation, ...], *, final_only: bool = False
+        self, question: str | TaskContext, observations: tuple[Observation, ...] = ()
     ) -> Request:
+        ctx = (
+            question
+            if isinstance(question, TaskContext)
+            else TaskContext(question, observations=observations)
+        )
         request = Request(
             self.profile.instructions,
             self._history.turns(),
-            question,
-            () if final_only else self.tools,
-            observations,
-            final_only=final_only,
+            ctx.question,
+            () if ctx.final_only else tuple(t for t in self.tools if t.name not in ctx.declined),
+            ctx.observations,
+            final_only=ctx.final_only,
             model=self.profile.model,
         )
-        return self.hooks.before_model(request)
+        return self.hooks.before_model(ctx, request)
 
     def authorize(self, name: str) -> None:
         self._registry.authorize(name, self.profile.tools)

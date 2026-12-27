@@ -1,7 +1,8 @@
 """Typed lifecycle extension points for trusted, in-process code."""
 
+import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from .observability import LOG
@@ -11,7 +12,28 @@ from .tools import ToolCall
 if TYPE_CHECKING:
     from .core import Result
 
-Approval = Callable[[ToolCall], bool]
+
+@dataclass
+class TaskContext:
+    question: str
+    started: float = field(default_factory=time.monotonic)
+    deadline: float = float("inf")
+    step: int = 0
+    tool_calls: int = 0
+    observations: tuple[Observation, ...] = ()
+    tool_ms: float = 0.0
+    cached: bool = False
+    final_only: bool = False
+    flags: set[str] = field(default_factory=set)
+    declined: set[str] = field(default_factory=set)
+
+    @property
+    def remaining_s(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    @property
+    def duration_ms(self) -> int:
+        return int((time.monotonic() - self.started) * 1000)
 
 
 @dataclass(frozen=True)
@@ -21,7 +43,11 @@ class Allow:
 
 @dataclass(frozen=True)
 class Deny:
-    pass
+    reason: str = "Действие запрещено."
+    terminal: bool = True
+
+
+Approval = Callable[[ToolCall], bool | Deny]
 
 
 @dataclass(frozen=True)
@@ -45,23 +71,26 @@ Verdict = Allow | Deny | AskUser | Cached | FinishTools
 class Hook:
     """Only override the events you need. Register a fresh instance per session."""
 
-    def on_task_start(self, question: str) -> ToolCall | None:
+    def on_session_reset(self) -> None:
+        pass
+
+    def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         return None
 
-    def before_model(self, request: Request) -> Request:
+    def before_model(self, ctx: TaskContext, request: Request) -> Request:
         return request
 
-    def after_model(self, reply: Decision, *, last: bool) -> Decision | None:
+    def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision | None:
         """Returning None requests a fresh decision within the remaining budget."""
         return reply
 
-    def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
+    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         return Allow()
 
-    def after_tool(self, observation: Observation) -> str:
+    def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
         return observation.result
 
-    def on_task_end(self, result: "Result") -> None:
+    def on_task_end(self, ctx: TaskContext, result: "Result") -> None:
         pass
 
 
@@ -70,41 +99,49 @@ class Hooks:
         self.entries = tuple(entries)
         LOG.info("hooks_ready", extra={"rows": len(entries)})
 
-    def on_task_start(self, question: str) -> ToolCall | None:
+    def on_session_reset(self) -> None:
+        for hook in self.entries:
+            hook.on_session_reset()
+
+    def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         initial = None
         for hook in self.entries:
-            call = hook.on_task_start(question)
+            call = hook.on_task_start(ctx)
             if call is not None:
                 if initial is not None or not isinstance(call, ToolCall):
                     raise ValueError("Conflicting initial action")
                 initial = call
         return initial
 
-    def before_model(self, request: Request) -> Request:
+    def before_model(self, ctx: TaskContext, request: Request) -> Request:
         for hook in self.entries:
-            request = hook.before_model(request)
+            request = hook.before_model(ctx, request)
             if not isinstance(request, Request):
                 raise TypeError("Invalid request")
         return request
 
-    def after_model(self, reply: Decision, *, last: bool) -> Decision | None:
+    def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision | None:
         for hook in self.entries:
-            decision = hook.after_model(reply, last=last)
+            decision = hook.after_model(ctx, reply, last=last)
             if decision is None:
                 return None
             reply = decision
         return reply
 
     def before_tool(
-        self, call: ToolCall, observations: tuple[Observation, ...], approve: Approval | None
+        self, ctx: TaskContext, call: ToolCall, approve: Approval | None
     ) -> Allow | Cached | Deny | FinishTools:
         choice: Allow | Cached = Allow()
         ask = finish = False
+        refusal = None
         for hook in self.entries:
-            verdict = hook.before_tool(call, observations)
+            verdict = hook.before_tool(ctx, call)
             if isinstance(verdict, Deny):
                 LOG.warning("hook_denied")
-                return verdict
+                if verdict.terminal:
+                    return verdict
+                refusal = verdict
+                continue
             if isinstance(verdict, FinishTools):
                 finish = True
             elif isinstance(verdict, AskUser):
@@ -115,31 +152,34 @@ class Hooks:
                 choice = verdict
             elif not isinstance(verdict, Allow):
                 raise TypeError("Invalid hook verdict")
+        if refusal:
+            return refusal
         if finish:
             return FinishTools()
         if ask:
             LOG.info("approval_requested")
-            if approve is None or approve(call) is not True:
+            answer = approve(call) if approve else False
+            if answer is not True:
                 LOG.warning("approval_denied")
-                return Deny()
+                return answer if isinstance(answer, Deny) else Deny()
             LOG.info("approval_granted")
         if isinstance(choice, Cached):
             LOG.info("hook_cache_hit")
         return choice
 
-    def after_tool(self, observation: Observation) -> Observation:
+    def after_tool(self, ctx: TaskContext, observation: Observation) -> Observation:
         for hook in self.entries:
-            text = hook.after_tool(observation)
+            text = hook.after_tool(ctx, observation)
             if not isinstance(text, str):
                 raise TypeError("Invalid tool result")
             if text != observation.result:
                 observation = replace(observation, result=text)
         return observation
 
-    def on_task_end(self, result: "Result") -> None:
+    def on_task_end(self, ctx: TaskContext, result: "Result") -> None:
         # Finish all cleanup even if one observer fails after an action completed.
         for hook in self.entries:
             try:
-                hook.on_task_end(result)
+                hook.on_task_end(ctx, result)
             except Exception:
                 LOG.error("hook_cleanup_failed")

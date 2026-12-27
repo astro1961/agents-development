@@ -14,7 +14,7 @@ from agent.config import load_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider
 from agent.harness import Session
-from agent.hooks import AskUser, Cached, Deny, Hook, Verdict
+from agent.hooks import AskUser, Cached, Deny, Hook, TaskContext, Verdict
 from agent.providers import Answer, Decision, Observation, Request, ToolBatch
 from agent.runtime import open_session
 from agent.tools import Registry, Tool, ToolCall, ToolSpec
@@ -27,26 +27,26 @@ class Trace(Hook):
     def __init__(self) -> None:
         self.events: list[str] = []
 
-    def on_task_start(self, question: str) -> None:
+    def on_task_start(self, ctx: TaskContext) -> None:
         self.events.append("start")
 
-    def before_model(self, request: Request) -> Request:
+    def before_model(self, ctx: TaskContext, request: Request) -> Request:
         self.events.append("request")
         return replace(request, instructions=request.instructions + " marker")
 
-    def after_model(self, reply: Decision, *, last: bool) -> Decision:
+    def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision:
         self.events.append("reply")
         return reply
 
-    def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
+    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         self.events.append("check")
-        return super().before_tool(call, observations)
+        return super().before_tool(ctx, call)
 
-    def after_tool(self, observation: Observation) -> str:
+    def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
         self.events.append("read")
         return observation.result.upper()
 
-    def on_task_end(self, result: Result) -> None:
+    def on_task_end(self, ctx: TaskContext, result: Result) -> None:
         self.events.append(result.status)
 
 
@@ -54,7 +54,7 @@ class Rule(Hook):
     def __init__(self, verdict: Verdict) -> None:
         self.verdict = verdict
 
-    def before_tool(self, call: ToolCall, observations: tuple[Observation, ...]) -> Verdict:
+    def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         return self.verdict
 
 
@@ -142,10 +142,10 @@ class HookTests(unittest.TestCase):
 
     def test_failures_end_once_and_do_not_leak(self) -> None:
         class Broken(Hook):
-            def before_model(self, request: Request) -> Request:
+            def before_model(self, ctx: TaskContext, request: Request) -> Request:
                 raise RuntimeError("synthetic private message")
 
-            def on_task_end(self, result: Result) -> None:
+            def on_task_end(self, ctx: TaskContext, result: Result) -> None:
                 raise RuntimeError("synthetic private message")
 
         with self.assertLogs("agent", level="INFO") as log:
@@ -240,7 +240,7 @@ class HookTests(unittest.TestCase):
 
     def test_chat_waits_for_output_transform(self) -> None:
         class Transform(Hook):
-            def after_model(self, reply: Decision, *, last: bool) -> Answer:
+            def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Answer:
                 return Answer("edited")
 
         out = io.StringIO()
@@ -258,3 +258,51 @@ class HookTests(unittest.TestCase):
         self.assertIsNone(model.call_args.kwargs["emit"])
         self.assertIn("edited", out.getvalue())
         self.assertNotIn("original", out.getvalue())
+
+    def test_soft_decline_is_local_to_one_task(self) -> None:
+        session = self.session(Rule(AskUser()))
+        result = run_task("q", session, self.provider, approve=lambda call: Deny("skip", False))
+        self.assertEqual((result.status, result.tool_calls), ("ok", 0))
+        next_request = self.provider.complete.call_args.args[0]
+        self.assertFalse(next_request.tools)
+        self.assertEqual(next_request.observations[0].result, "skip")
+        self.provider.complete.side_effect = [CALL, CALL]
+        result = run_task("q", session, self.provider, approve=lambda call: Deny("skip", False))
+        self.assertEqual(result.status, "forbidden_tool")
+        self.work.assert_not_called()
+        self.provider.complete.side_effect = [CALL, Answer("ok")]
+        self.assertEqual(
+            run_task("next", session, self.provider, approve=lambda _: True).tool_calls, 1
+        )
+
+    def test_context_order_and_session_reset(self) -> None:
+        snapshot = Mock()
+
+        class Inspect(Hook):
+            def before_model(self, ctx: TaskContext, request: Request) -> Request:
+                snapshot.request(ctx, request)
+                return request
+
+            def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision:
+                snapshot.reply(ctx, reply)
+                return reply
+
+            def on_session_reset(self) -> None:
+                snapshot.reset()
+
+        hit = {"url": "https://example.org", "title": "test", "content": "hit"}
+        with (
+            open_session(load_profile(PROFILE), hooks=[Inspect()]) as session,
+            patch("agent.web._tavily", return_value=[hit]),
+        ):
+            self.provider.complete.side_effect = [Answer("Факт [1]"), Answer("next")]
+            run_task("/search sample", session, self.provider)
+            ctx, request = snapshot.request.call_args.args
+            self.assertIn("Сегодня", request.instructions)
+            self.assertIn("Личные заметки", request.instructions)
+            self.assertIn(hit["url"], snapshot.reply.call_args.args[1].text)
+            self.assertEqual((ctx.step, ctx.tool_calls, len(ctx.observations)), (1, 1, 1))
+            session.reset()
+            snapshot.reset.assert_called_once()
+            run_task("next", session, self.provider)
+            self.assertIsNot(ctx, snapshot.request.call_args.args[0])

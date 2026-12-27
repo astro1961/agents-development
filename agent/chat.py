@@ -25,12 +25,12 @@ from .config import load_profile
 from .core import run_task
 from .demo import DemoProvider
 from .harness import Session
-from .hooks import Hook
+from .hooks import Deny, Hook, TaskContext
 from .marketplace.tools import HINT, REPORTS
 from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider
 from .observability import LOG
-from .providers import Provider
+from .providers import Observation, Provider
 from .runtime import open_session
 from .tools import ToolCall
 
@@ -188,7 +188,15 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         print(safe(text), end="", flush=True)
         writing = True
 
-    def show_tool(call: ToolCall, seconds: float) -> None:
+    class Display(Hook):
+        def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
+            if not ctx.cached:
+                show_tool(observation.call, ctx.tool_ms)
+            return observation.result
+
+    session.hooks.entries += (Display(),)
+
+    def show_tool(call: ToolCall, millis: float) -> None:
         nonlocal writing
         clear_wait()
         if writing:
@@ -197,9 +205,9 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         name = call.name
         if name == "skill_load" and session.skills and session.skills.selected:
             name += " " + session.skills.selected.name
-        print(f"  ✓ {name}  {seconds * 1000:.1f} ms", flush=True)
+        print(f"  ✓ {name}  {millis:.1f} ms", flush=True)
 
-    def approve(call: ToolCall) -> bool:
+    def approve(call: ToolCall) -> bool | Deny:
         nonlocal writing
         clear_wait()
         if writing:
@@ -211,7 +219,9 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             answer = input("  Разрешить этот вызов? [да/Нет] ")
         except EOFError:
             return False
-        return answer.strip().casefold() in {"да", "yes"}
+        if answer.strip().casefold() in {"да", "yes"}:
+            return True
+        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
 
     provider: Provider = DemoProvider()
     if cloud:
@@ -357,9 +367,7 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             if tty and cloud:
                 waiting = True
                 print("  … NVIDIA", end="", flush=True)
-            result = run_task(
-                line, session, provider, on_tool=show_tool, approve=approve if tty else None
-            )
+            result = run_task(line, session, provider, approve=approve if tty else None)
             clear_wait()
             stats.last = result.duration_ms
             stats.tools += result.tool_calls
