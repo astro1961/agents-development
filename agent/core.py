@@ -142,7 +142,7 @@ def run_task(
             timeout = remaining()
             if ctx.tool_calls >= limits.max_tool_calls:
                 raise ToolFailure("tool_limit")
-            budget.reserve(tool=True)
+            budget.reserve_tool()
             ctx.tool_calls += 1
             token = active.set(execution)
             try:
@@ -183,7 +183,7 @@ def run_task(
                 request = session.request(ctx)
                 phase = "provider"
                 timeout = remaining()
-                budget.reserve()
+                request, reserved = budget.model(request, limits.max_total_tokens)
                 ctx.step += 1
                 ctx.start_attempt()
                 LOG.debug("provider_call", extra={"steps": ctx.step})
@@ -196,6 +196,7 @@ def run_task(
                         response,
                         finish_reason="stop" if isinstance(response, Answer) else "tool_calls",
                     )
+                budget.settle(reserved, response.usage)
                 ctx.responses.append(response)
                 if response.finish_reason == "length":
                     return finish("output_limit")

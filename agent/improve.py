@@ -123,9 +123,10 @@ def ask(profile: Profile, exp: Probe, instruction: str, context: dict[str, objec
     timeout = min(profile.limits.timeout_seconds, exp.budget.deadline - monotonic())
     if timeout <= 0:
         raise ProviderFailure("timeout")
-    exp.budget.reserve()
+    req, reserved = exp.budget.model(req, profile.limits.max_total_tokens)
     try:
         reply = provider.complete(req, timeout=timeout)
+        exp.budget.settle(reserved, reply.usage)
         if not isinstance(reply.decision, Answer) or reply.finish_reason != "stop":
             raise ProviderFailure("invalid_response")
         return json.loads(reply.decision.text)

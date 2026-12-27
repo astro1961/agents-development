@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .config import Limits
@@ -60,7 +60,9 @@ class ApprovalHook(Hook):
 class DateHook(Hook):
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
         return replace(
-            request, instructions=request.instructions + f"\nСегодня {date.today().isoformat()}."
+            request,
+            instructions=request.instructions
+            + f"\nСегодня {datetime.now().astimezone().isoformat(timespec='minutes')}.",
         )
 
 

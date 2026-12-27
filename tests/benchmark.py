@@ -11,6 +11,7 @@ from test_eval import CASES, NOTE, REPORT, Case, Replay
 from agent.budget import Budget
 from agent.config import DEFAULT_PROFILE, Profile, load_profile
 from agent.observability import LOG, logging_session
+from agent.routing import complexity
 from agent.storage import private_dir, profile_path, write_md
 from agent.study import STRATEGIES, Outcome, Study
 
@@ -52,7 +53,12 @@ def main() -> int:
                 for _ in range(args.repeat)
             ]
             rows = [
-                {"case": case.name, "passed": ok, **outcome.metrics()}
+                {
+                    "case": case.name,
+                    "complexity": complexity(case.question),
+                    "passed": ok,
+                    **outcome.metrics(),
+                }
                 for case, ok, outcome in trials
             ]
             score = sum(ok for _, ok, _ in trials)

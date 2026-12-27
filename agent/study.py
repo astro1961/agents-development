@@ -16,6 +16,7 @@ from .core import Result, run_task
 from .hooks import Hook, TaskContext
 from .observability import LOG
 from .providers import Provider, ProviderFailure, Request, Turn
+from .routing import Router, choose
 from .runtime import open_session, provider_for
 from .storage import isolated_home, private_dir, profile_path, read_md, write_md
 
@@ -272,10 +273,15 @@ def study_main(argv: Sequence[str]) -> int:
     parser = Parser(prog="python3 -m agent study")
     parser.add_argument("question")
     parser.add_argument("--profile", action="append", type=Path)
-    parser.add_argument("--strategy", choices=STRATEGIES, action="append")
+    parser.add_argument("--strategy", choices=(*STRATEGIES, "auto"), action="append")
+    parser.add_argument("--scores", type=Path)
+    parser.add_argument("--require", action="append", default=[])
+    parser.add_argument("--escalate", type=Path)
+    parser.add_argument("--cache", action="store_true")
     parser.add_argument("--document", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--tokens", type=int, default=0)
     parser.add_argument("--steps", type=int, default=60)
     parser.add_argument("--calls", type=int, default=30)
     parser.add_argument("--timeout", type=int, default=180)
@@ -286,17 +292,30 @@ def study_main(argv: Sequence[str]) -> int:
     if (
         not 1 <= args.repeat <= 20
         or not 1 <= args.timeout <= 3600
-        or ("document" in strategies and not args.document)
+        or (
+            "document" in strategies
+            and (not args.document or args.escalate or args.cache or args.require)
+        )
+        or ("auto" in strategies and not args.scores)
     ):
         raise ValueError("Invalid study parameters")
     document = read_md(args.document, 64000) if args.document else ""
-    budget = Budget(args.steps, args.calls, monotonic() + args.timeout)
+    budget = Budget(args.steps, args.calls, monotonic() + args.timeout, tokens=args.tokens)
     study = Study(profiles, budget, workers=args.workers)
+    stronger = load_profile(args.escalate) if args.escalate else None
+    router = Router(study, tuple(args.require), stronger, args.cache)
     rows = []
     answers = []
-    for name in strategies:
+    for strategy in strategies:
         for _ in range(args.repeat):
-            outcome = study.run(args.question, name, document=document)
+            name = (
+                choose(args.scores, args.question, budget.steps) if strategy == "auto" else strategy
+            )
+            outcome = (
+                study.run(args.question, name, document=document)
+                if name == "document"
+                else router.run(args.question, name)
+            )
             rows.append({"strategy": name, **outcome.metrics()})
             answers.append(outcome.answer)
             if not args.json:
@@ -316,9 +335,12 @@ def study_main(argv: Sequence[str]) -> int:
                 "temperature": p.model.temperature,
                 "thinking": p.model.thinking,
             }
-            for p in profiles
+            for p in (profiles + [stronger] if stronger else profiles)
         ],
         "workers": args.workers,
+        "cache": args.cache,
+        "token_cap": budget.token_cap,
+        "charged": budget.charged,
         "runs": rows,
     }
     write_md(path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")

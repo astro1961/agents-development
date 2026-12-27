@@ -154,6 +154,7 @@ def probe_main(argv: Sequence[str]) -> int:
     parser.add_argument("--editor", type=Path)
     parser.add_argument("--candidate", action="append", type=Path, default=[])
     parser.add_argument("--require", action="append", default=[])
+    parser.add_argument("--tokens", type=int, default=0)
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--calls", type=int, default=16)
     parser.add_argument("--timeout", type=int, default=180)
@@ -169,7 +170,7 @@ def probe_main(argv: Sequence[str]) -> int:
         args.require = ["Ozon", "Wildberries"]
     if not args.profile or not args.question or (args.editor and args.candidate):
         raise ValueError("Specify a bundle and question")
-    budget = Budget(args.steps, args.calls, monotonic() + args.timeout)
+    budget = Budget(args.steps, args.calls, monotonic() + args.timeout, tokens=args.tokens)
     executor: Executor = (lambda profile: ShopExercise()) if args.demo else provider_for
     exp = Probe(
         args.profile,

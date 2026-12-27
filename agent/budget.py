@@ -1,27 +1,59 @@
 """Atomic reservations shared by parallel runs and their children."""
 
+import json
+from dataclasses import replace
 from threading import Lock
 
-from .providers import ProviderFailure
+from .nvidia import payload
+from .providers import ProviderFailure, Request
 
 
 class Budget:
-    def __init__(self, steps: int, calls: int, deadline: float = float("inf")) -> None:
-        if steps < 1 or calls < 0:
+    def __init__(
+        self, steps: int, calls: int, deadline: float = float("inf"), *, tokens: int = 0
+    ) -> None:
+        if steps < 1 or calls < 0 or tokens < 0:
             raise ValueError("Invalid shared budget")
         self.steps = steps
         self.calls = calls
         self.deadline = deadline
         self._lock = Lock()
+        self.token_cap = tokens
+        self.charged = 0
 
-    def reserve(self, *, tool: bool = False) -> None:
+    def model(self, request: Request, limit: int = 0) -> tuple[Request, int]:
         with self._lock:
-            if (self.calls if tool else self.steps) <= 0:
+            if not self.steps:
                 raise ProviderFailure("budget_limit")
-            if tool:
-                self.calls -= 1
-            else:
-                self.steps -= 1
+            if limit:
+                self.token_cap = min(self.token_cap or limit, limit)
+            reserved = 0
+            if self.token_cap:
+                # shortcut: conservative byte estimate, use the model tokenizer when available.
+                estimate = len(json.dumps(payload(request), ensure_ascii=False).encode())
+                available = self.token_cap - self.charged - estimate
+                if available < 1:
+                    raise ProviderFailure("budget_limit")
+                output = min(available, request.model.max_tokens)
+                request = replace(request, model=replace(request.model, max_tokens=output))
+                reserved = estimate + output
+                self.charged += reserved
+            self.steps -= 1
+            return request, reserved
+
+    def settle(self, reserved: int, usage: dict[str, int]) -> None:
+        total = usage.get("total_tokens")
+        if total is None and {"prompt_tokens", "completion_tokens"} <= usage.keys():
+            total = usage["prompt_tokens"] + usage["completion_tokens"]
+        if type(total) is int and total > 0:
+            with self._lock:
+                self.charged += total - reserved
+
+    def reserve_tool(self) -> None:
+        with self._lock:
+            if not self.calls:
+                raise ProviderFailure("budget_limit")
+            self.calls -= 1
 
     def refund_tool(self) -> None:
         with self._lock:

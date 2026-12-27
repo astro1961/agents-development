@@ -236,3 +236,13 @@ flowchart LR
     Results --> Next[Следующая группа]
     Check --> Metrics[Отчёт]
 ```
+
+`routing.py` выбирает стратегию эксперимента по отчёту и контролирует запасную попытку.
+
+```mermaid
+flowchart LR
+    Benchmark --> Choose --> Router
+    Router --> Cache
+    Router --> Study --> Budget
+    Router -->|Если задан запасной профиль| Fallback --> Budget
+```
