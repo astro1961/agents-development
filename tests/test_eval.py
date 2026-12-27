@@ -1,5 +1,6 @@
 """Offline regression baseline. Run with make eval for per-task measurements."""
 
+import json
 import os
 import unittest
 from dataclasses import dataclass
@@ -124,12 +125,27 @@ CASES = (
 
 class Replay(DemoProvider):
     def __init__(self, case: Case) -> None:
+        self.case = case
         self.plan = iter(case.plan)
 
     def _decide(self, request: Request) -> Answer | ToolCall:
         if request.question == QUEUE:
             return Answer(queue_answer())
+        prior = (
+            json.loads(request.history[0].answer)
+            if request.history and request.history[0].question == "Материалы для проверки"
+            else None
+        )
+        if prior and not request.tools:
+            return Answer(str(prior[0]))
         if action := next(self.plan, None):
+            if (
+                prior
+                and self.case.status == "ok"
+                and isinstance(action, ToolCall)
+                and action.name in {"web_search", "web_extract"}
+            ):
+                return Answer(str(prior[0]))
             return action
         if "Навык director-brief." in request.instructions:
             return Answer("Сводка для директора")

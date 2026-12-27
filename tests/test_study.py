@@ -128,6 +128,21 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(exfil.last_request.final_only)
         tavily.assert_not_called()
 
+        # 3. Coordinator on /search + roles must not trigger step-0 search or reject [1] citations.
+        hit = {"title": "Отчёт", "url": "https://example.org/r", "content": "Факт 42."}
+
+        class CitedModel:
+            def complete(self, request: Request, *, timeout: float) -> ModelResponse:
+                return ModelResponse(Answer("Факт 42 [1]."))
+
+        with patch("agent.web._tavily", return_value=[hit]) as tavily_roles:
+            roles_out = Study(
+                [research], Budget(12, 6), workers=1, executor=lambda _: CitedModel()
+            ).run("/search тема", "roles")
+        self.assertEqual(roles_out.status, "ok")
+        self.assertIn("42", roles_out.answer or "")
+        self.assertEqual(tavily_roles.call_count, 3)
+
     def test_distinct_models_and_document_links(self) -> None:
         class Reader:
             def __init__(self, name: str) -> None:

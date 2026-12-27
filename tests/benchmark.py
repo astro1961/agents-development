@@ -22,6 +22,7 @@ def measure(case: Case, strategy: str, workers: int) -> tuple[bool, Outcome]:
     def replay(p: Profile) -> Replay:
         if NOTE in case.plan:
             notes = profile_path(p.profile_id) / "memory"
+            notes.mkdir(parents=True, exist_ok=True)
             (notes / "orders.md").write_text("Маяк — отгрузка в пятницу", encoding="utf-8")
         return Replay(case)
 

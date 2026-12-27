@@ -182,16 +182,24 @@ class Study:
     def _run(self, job: Job) -> tuple[int, Result]:
         index = job.index % len(self.profiles)
         profile = self.profiles[index]
+        disable_tools = job.synthesize and profile.provider != "demo"
+        effective = (
+            replace(profile, tools=frozenset(), toolsets=(), confirm_tools=frozenset())
+            if disable_tools
+            else profile
+        )
         try:
             with (
                 TemporaryDirectory() as home,
                 isolated_home(Path(home)),
                 open_session(
-                    profile,
-                    hooks=[Role(job, disable_tools=job.synthesize and profile.provider != "demo")],
+                    effective,
+                    hooks=[Role(job, disable_tools=disable_tools)],
                 ) as session,
             ):
-                result = run_task(job.question, session, self.executor(profile), budget=self.budget)
+                result = run_task(
+                    job.question, session, self.executor(effective), budget=self.budget
+                )
             return index, result
         except ProviderFailure as exc:
             if exc.status in {"missing_key", "auth_error", "rate_limit"}:
@@ -236,7 +244,9 @@ class Study:
                 plan = single("Составь краткий план действий и проверок")
                 answer = single("Выполни план, проверь результат и дай ответ", (plan,))
             elif strategy == "reflect":
-                answer = single("Проверь предварительный ответ и исправь ошибки", (single(),))
+                answer = single(
+                    "Проверь предварительный ответ и исправь ошибки", (single(),), synthesize=True
+                )
             elif strategy == "document":
                 parts = chunks(document)
                 if len(parts) + 1 > self.budget.steps:
