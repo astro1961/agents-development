@@ -8,8 +8,18 @@ from unittest.mock import Mock, patch
 
 from agent.budget import Budget
 from agent.config import load_profile
-from agent.improve import DEMO_BUNDLE, DEMO_TASK, DOM, INV, Patch, ShopExercise, compose, improve
-from agent.probe import Probe
+from agent.improve import (
+    DEMO_BUNDLE,
+    DEMO_TASK,
+    DOM,
+    INV,
+    Patch,
+    ShopExercise,
+    compose,
+    improve,
+    improved,
+)
+from agent.probe import Probe, Run
 from agent.providers import Answer, ModelResponse
 
 
@@ -50,6 +60,28 @@ class ImproveTests(unittest.TestCase):
         self.assertEqual(llm.complete.call_count, 2)
         self.assertEqual(llm.complete.call_args.args[0].tools, ())
         self.assertEqual(self.exp.budget.steps, 20 - 2 - sum(r.result.steps for r in runs))
+
+    def test_coverage_cannot_trade_one_required_fact_for_another(self) -> None:
+        base = self.exp.run("base", DEMO_BUNDLE)
+        other = replace(base, matched=frozenset({1}), metrics={**base.metrics, "retries": 0})
+        self.assertFalse(improved(base, other))
+
+    def test_combination_must_retain_each_selected_gain(self) -> None:
+        original = self.exp.run
+
+        def regress(name: str, path: Path) -> Run:
+            result = original(name, path)
+            if name == "Hprime":
+                return replace(
+                    result, matched=frozenset({0}), metrics={**result.metrics, "coverage": 50}
+                )
+            return result
+
+        with patch.object(self.exp, "run", side_effect=regress):
+            runs, edits = improve(self.exp)
+        self.assertTrue(improved(runs[0], runs[-1]))
+        self.assertFalse(edits)
+        self.assertFalse((self.exp.path / "Hprime/bundle").exists())
 
     def test_no_evidence_no_promotion(self) -> None:
         _, edits = improve(self.exp, draft={"inv": Patch("guardrails.md", "Ничего нового.")})

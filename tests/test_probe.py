@@ -6,7 +6,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent.budget import Budget
 from agent.cli import main
@@ -64,6 +64,30 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(diff_runs(first, second)["tokens"], 0)
         for path in exp.path.rglob("*.json"):
             self.assertNotIn("private-", path.read_text())
+
+    def test_only_host_citations_count_and_titles_do_not_add_coverage(self) -> None:
+        (self.bundle / "harness.toml").write_text('toolsets=["web"]\ntools=[]\n')
+        remote = Mock()
+        remote.complete.return_value = Answer("Факт [1].")
+        exp = Probe(
+            self.bundle,
+            "/search пример",
+            Budget(4, 2),
+            require=["только заголовок"],
+            executor=lambda _: remote,
+        )
+        item = {"title": "только заголовок", "url": "https://example.org", "content": "ответ"}
+        with patch("agent.web._tavily", return_value=[item]):
+            result = exp.run("verified", self.bundle)
+        self.assertEqual(result.metrics["citations"], 1)
+        self.assertEqual(result.metrics["coverage"], 0)
+        exp.question = "пример"
+        remote.complete.return_value = Answer(
+            "https://example.org/index/[42]\n\nИсточники\n```\n[1] Выдумка\n```"
+        )
+        fake = exp.run("unverified", self.bundle)
+        self.assertEqual(fake.result.status, "ok")
+        self.assertEqual(fake.metrics["citations"], 0)
 
     def test_limits_timeout_and_protected_config(self) -> None:
         exp = Probe(self.bundle, "1+2", Budget(1, 1, 0))

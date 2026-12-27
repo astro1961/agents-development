@@ -29,6 +29,7 @@ class Run:
     trace_id: str
     metrics: dict[str, int | None]
     evidence: frozenset[str]
+    matched: frozenset[int]
 
 
 def diff_runs(base: Run, other: Run) -> dict[str, int | None]:
@@ -91,9 +92,15 @@ class Probe:
             data = trace.last
             events = data["events"]
             answer = result.answer or ""
-            links = answer.partition("\n\nИсточники\n")[2] if session.web else ""
-            citations = len(set(re.findall(r"(?m)^\[(\d+)\]", links)))
-            covered = sum(s in answer.casefold() for s in self.require)
+            citations = 0
+            body = answer
+            if session.web and session.web.cited:
+                appendix = "\n\nИсточники\n" + session.web.links(list(session.web.cited))
+                if answer.endswith(appendix):
+                    body = answer.removesuffix(appendix)
+                    citations = len(session.web.cited)
+            folded = body.casefold()
+            matched = frozenset(i for i, s in enumerate(self.require) if s in folded)
             evidence = frozenset(
                 e["tool"] for e in events if e["event"] == "tool" and e["status"] == "ok"
             )
@@ -111,12 +118,12 @@ class Probe:
                 "tokens": tokens,
                 "duration_ms": result.duration_ms,
                 "citations": citations,
-                "coverage": 100 * covered // len(self.require)
+                "coverage": 100 * len(matched) // len(self.require)
                 if self.require
                 else 100 * bool(answer),
             }
             write_md(target / "trajectory.json", json.dumps(data, indent=2) + "\n")
-            return Run(name, result, data["id"], metrics, evidence)
+            return Run(name, result, data["id"], metrics, evidence, matched)
 
     def compare(self, variants: dict[str, Path]) -> list[Run]:
         with ThreadPoolExecutor(max_workers=self.workers) as pool:

@@ -156,6 +156,7 @@ class Web:
 
     def begin(self, question: str) -> None:
         self.sources.clear()
+        self.cited: tuple[str, ...] = ()
         self.question = question
         self.searches = 0
         self.extracts = 0
@@ -255,6 +256,8 @@ class Web:
         if self.used and not self.sources:
             return "Не удалось найти подходящие источники. Попробуйте уточнить запрос."
         prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
+        if not self.used:
+            prose = re.sub(r"(?i)https?://[^\s<>]+", " ", prose)
         ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
         if not self.used:
             return None if ids else text
@@ -265,4 +268,5 @@ class Web:
             or re.search(r"(?<!\w)\[\d+\s*[,–-]", prose)
         ):
             return None
+        self.cited = tuple(ids)
         return text.rstrip() + "\n\nИсточники\n" + self.links(ids)

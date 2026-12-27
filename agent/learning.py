@@ -16,7 +16,7 @@ from .config import Profile
 from .core import Result
 from .harness import Session
 from .hooks import Hook, TaskContext
-from .improve import INV, Patch, improve, improved
+from .improve import INV, Patch, improve, improved, preserves
 from .observability import LOG
 from .probe import Probe, Run, diff_runs
 from .providers import ProviderFailure
@@ -52,11 +52,7 @@ class Reflector:
                     continue
                 # A joint run must retain the individual improvement too.
                 benefit = diff_runs(base, run)
-                verified = diff_runs(base, final)
-                if any(
-                    abs(verified[k] or 0) < abs(benefit[k] or 0)
-                    for k in ("coverage", "errors", "retries", "citations")
-                ):
+                if not preserves(run, final):
                     continue
                 edit = accepted[run.name]
                 fragment = json.dumps(asdict(edit), ensure_ascii=False)

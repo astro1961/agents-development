@@ -93,7 +93,7 @@ def compose(source: Path, target: Path, patches: list[Patch]) -> Path:
 
 
 def improved(base: Run, other: Run) -> bool:
-    if other.result.status != "ok" or not base.evidence <= other.evidence:
+    if other.result.status != "ok":
         return False
     if base.result.status not in {
         "ok",
@@ -104,14 +104,24 @@ def improved(base: Run, other: Run) -> bool:
         "tool_limit",
     }:
         return False
-    delta = diff_runs(base, other)
-    benefits = [
-        delta["coverage"] or 0,
-        delta["citations"] or 0,
-        -(delta["retries"] or 0),
-        -(delta["errors"] or 0),
-    ]
-    return min(benefits) >= 0 and (max(benefits) > 0 or base.result.status != "ok")
+    return preserves(base, other) and (
+        base.result.status != "ok"
+        or any(
+            base.metrics[k] != other.metrics[k]
+            for k in ("coverage", "citations", "retries", "errors")
+        )
+    )
+
+
+def preserves(base: Run, other: Run) -> bool:
+    return (
+        base.matched <= other.matched
+        and base.evidence <= other.evidence
+        and all(
+            (other.metrics[k] or 0) >= (base.metrics[k] or 0) for k in ("coverage", "citations")
+        )
+        and all((other.metrics[k] or 0) <= (base.metrics[k] or 0) for k in ("errors", "retries"))
+    )
 
 
 def ask(profile: Profile, exp: Probe, instruction: str, context: dict[str, object]) -> object:
@@ -236,7 +246,9 @@ def improve(
         combined = compose(source, root / "combined", list(eligible.values()))
         final = exp.run("Hprime", combined)
         runs.append(final)
-        if not improved(base, final):
+        if not improved(base, final) or any(
+            not preserves(r, final) for r in candidates if r.name in eligible
+        ):
             return runs, {}
         compose(combined, exp.path / "Hprime" / "bundle", [])
         try:
