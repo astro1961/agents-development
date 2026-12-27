@@ -5,7 +5,16 @@ import re
 from decimal import Decimal
 
 from .providers import Answer, ModelResponse, Provider, Request
-from .tools import Arguments, InvalidArguments, Registry, Tool, ToolCall, ToolSpec, text_arg
+from .tools import (
+    Arguments,
+    InvalidArguments,
+    Parameter,
+    Registry,
+    Tool,
+    ToolCall,
+    ToolSpec,
+    text_arg,
+)
 
 _EXPRESSION = re.compile(r"(-?[0-9]{1,9})\s*([+*/×-])\s*(-?[0-9]{1,9})")
 _OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
@@ -35,7 +44,20 @@ def search_demo_jobs(args: Arguments, timeout: float) -> str:
 
 def basic_tools() -> tuple[Tool, ...]:
     return (
-        Tool(ToolSpec("calculate", "Одно арифметическое действие", ("expression",)), calculate),
+        Tool(
+            ToolSpec(
+                "calculate",
+                "Одно арифметическое действие с двумя целыми числами без скобок",
+                {
+                    "expression": Parameter(
+                        description=(
+                            "Ровно два целых числа и один знак (+, -, *, /), например 120-100"
+                        )
+                    )
+                },
+            ),
+            calculate,
+        ),
         Tool(
             ToolSpec("search_demo_jobs", "Поиск по учебным вакансиям", ("query",)), search_demo_jobs
         ),

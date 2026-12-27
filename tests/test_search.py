@@ -28,6 +28,11 @@ class SearchTests(unittest.TestCase):
         self.assertIn("two.md · Маяк — отгрузка", result)
         self.assertIn("three.md · Маяк — отгрузка", result)
         self.assertNotIn("Проект", self.memory.search({"query": "маяк OR неизвестно"}, 1))
+        (self.memory.notes / "multiline.md").write_text(
+            "Проект «Маяк» готовит курс.\nПробное занятие запланировано на пятницу."
+        )
+        relaxed = self.memory.search({"query": "пробное занятие проект Маяк дата"}, 1)
+        self.assertIn("пятницу", relaxed)
         self.assertFalse(list(self.home.rglob("*.db")))
 
     def test_search_refresh_limit_and_deadline(self) -> None:

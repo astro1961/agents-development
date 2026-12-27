@@ -77,3 +77,11 @@ class ParameterTests(unittest.TestCase):
         self.assertEqual(invoke({"count": 0}), "0")
         with self.assertRaises(InvalidArguments):
             invoke({"count": "7"})
+
+    def test_calculate_schema_describes_expression_format(self) -> None:
+        from agent.demo import basic_tools
+
+        calc = next(t.spec for t in basic_tools() if t.spec.name == "calculate")
+        schema = calc.schema()["properties"]
+        assert isinstance(schema, dict)
+        self.assertIn("два целых числа", schema["expression"]["description"])

@@ -39,7 +39,26 @@ def search_files(
                 "SELECT rowid, source, snippet(lines, 0, '', '', '…', 32) FROM lines "
                 "WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 25",
                 (expression,),
-            )
+            ).fetchall()
+            if not hits:
+                significant = list(dict.fromkeys(w.casefold() for w in words if len(w) >= 3))
+                if len(significant) >= 2:
+                    relaxed = " OR ".join(f'"{word}"*' for word in significant)
+                    candidates = db.execute(
+                        "SELECT rowid, source, body, snippet(lines, 0, '', '', '…', 32) FROM lines "
+                        "WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 50",
+                        (relaxed,),
+                    ).fetchall()
+                    scored: list[tuple[int, int, tuple[int, str, str]]] = []
+                    for pos, (row, source, body, match) in enumerate(candidates):
+                        tokens = re.findall(r"[^\W_]+", body.casefold())
+                        matched = sum(
+                            any(tok.startswith(word) for tok in tokens) for word in significant
+                        )
+                        if matched >= 2:
+                            scored.append((-matched, pos, (row, source, match)))
+                    scored.sort()
+                    hits = [item for _, _, item in scored[:25]]
             shown: list[tuple[str, int]] = []
             for row, source, match in hits:
                 if any(source == file and abs(row - prev) <= 2 for file, prev in shown):
