@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo analyst research eval harness2-demo brief benchmark
+.PHONY: check test lint typecheck demo analyst research eval harness2-demo brief benchmark retrieval-benchmark
 check: test lint typecheck
 
 test:
@@ -35,3 +35,6 @@ brief:
 
 benchmark:
 	@PYTHONPATH=. $(PYTHON) tests/benchmark.py
+
+retrieval-benchmark:
+	@PYTHONPATH=. $(PYTHON) tests/test_retrieval.py
