@@ -224,3 +224,63 @@ class ChatTests(unittest.TestCase):
         self.assertIn("bold", styles)
         self.assertIn("italic", styles)
         self.assertIn("bold #e0af68", styles)
+
+    def test_markdown_math_table_inline_single_col_and_approval_safety(self) -> None:
+        md = (
+            "Формула: 2 * 3 * 4 = 24 и **жирный *внутри* жирного**.\n\n"
+            "| Показатель | Значение |\n"
+            "| - | --: |\n"
+            "| **Итого** | `2000` [1] |\n\n"
+            "| Имя |\n"
+            "| --- |\n"
+            "| Алиса |\n"
+        )
+        rendered = render_markdown(md, width=80)
+        plain = "".join(item[1] for item in rendered)
+        self.assertIn("2 * 3 * 4 = 24", plain)
+        self.assertIn("жирный внутри жирного", plain)
+        self.assertNotIn("**Итого**", plain)
+        self.assertNotIn("`2000`", plain)
+        self.assertIn("Итого", plain)
+        self.assertIn("─┼─", plain)
+        self.assertIn("───", plain)
+        self.assertIn("Алиса", plain)
+        styles = {item[0] for item in rendered if item[0]}
+        self.assertIn("bold", styles)
+        self.assertIn("#e5c07b", styles)
+        self.assertIn("bold #e0af68", styles)
+
+        # approve() handles short "д" and recovers from UnicodeDecodeError without hook_error.
+        from agent.chat import chat_loop
+        from agent.config import load_profile
+        from agent.runtime import open_session
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            profile_path = Path(folder) / "confirm.toml"
+            profile_path.write_text(
+                'instructions="test"\ntools=["calculate"]\nconfirm_tools=["calculate"]\n'
+            )
+            fake_prompt = Mock()
+            fake_prompt.prompt.side_effect = ["4*3", "4*3", "/exit"]
+            fake_confirm = Mock()
+            fake_confirm.prompt.side_effect = [
+                UnicodeDecodeError("utf-8", b"\xd1", 0, 1, "invalid"),
+                "д",
+            ]
+            out = io.StringIO()
+            with (
+                open_session(load_profile(profile_path)) as session,
+                patch("sys.stdin.isatty", return_value=True),
+                patch.object(out, "isatty", return_value=True),
+                patch("agent.chat.PromptSession", side_effect=[fake_confirm, fake_prompt]),
+                patch("agent.chat.HSplit", return_value=Mock()),
+                patch(
+                    "agent.chat.print_formatted_text",
+                    side_effect=lambda ft: print("".join(i[1] for i in ft)),
+                ),
+                redirect_stdout(out),
+            ):
+                self.assertEqual(chat_loop(session, {}), 0)
+            text = out.getvalue()
+            self.assertNotIn("Ошибка хука", text)
+            self.assertIn("12", text)

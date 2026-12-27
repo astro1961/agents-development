@@ -368,6 +368,8 @@ def chat_loop(
         else:
             print(line_text, flush=True)
 
+    confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
+
     def approve(call: ToolCall) -> bool | Deny:
         nonlocal writing
         clear_wait()
@@ -380,13 +382,18 @@ def chat_loop(
             arguments = arguments[:400] + "…"
         print(safe(f"  Подтверждение · {call.name} {arguments}"))
         try:
-            answer = input("  Разрешить этот вызов? [да/Нет] ")
+            if confirm_prompt is not None:
+                answer = confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
+            else:
+                answer = input("  Разрешить этот вызов? [да/Нет] ")
         except EOFError:
             return False
+        except UnicodeError:
+            return Deny("Некорректный ввод при подтверждении. Повторите запрос.", terminal=False)
         except KeyboardInterrupt:
             print()
             raise
-        if answer.strip().casefold() in {"да", "yes"}:
+        if answer.strip().casefold() in {"да", "д", "yes", "y"}:
             return True
         return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
 
@@ -601,8 +608,9 @@ def chat_loop(
                 if line.startswith("/"):
                     if command.casefold() != "/help":
                         print(denied)
+                    pad = max((len(name) for name in commands), default=8)
                     for name, desc in commands.items():
-                        print(f"  {name:8}  {desc}")
+                        print(f"  {name:<{pad}}  {desc}")
                     print(
                         "  Alt+Enter — новая строка  ·  Ctrl+C — отмена"
                         "  ·  Ctrl+D — выход  ·  Tab — дополнение"

@@ -134,7 +134,22 @@ def run_task(
             return False
         if call.name in ctx.declined:
             raise ToolFailure("forbidden_tool")
-        verdict = session.hooks.before_tool(ctx, call, confirm)
+        spec = next((t for t in session.tools if t.name == call.name), None)
+        call_key = canonical_call(call)
+        dup_mutating = bool(
+            spec
+            and spec.mutating
+            and any(
+                not obs.error and canonical_call(obs.call) == call_key for obs in ctx.observations
+            )
+        )
+
+        def _confirm_guard(c: ToolCall) -> bool | Deny:
+            if dup_mutating:
+                raise ToolFailure("no_progress")
+            return confirm(c)
+
+        verdict = session.hooks.before_tool(ctx, call, _confirm_guard)
         if isinstance(verdict, Deny):
             if verdict.terminal:
                 raise ToolFailure("forbidden_tool")

@@ -128,6 +128,17 @@ class EngineTests(unittest.TestCase):
         res_pad = run_task("x", session, Script(call, padded, Answer("ok")))
         self.assertEqual((res_pad.status, res_pad.tool_calls), ("no_progress", 1))
         writer.assert_called_once()
+        # With confirm_tools enabled, duplicate mutating call must NOT prompt user a second time.
+        writer.reset_mock()
+        approve = Mock(return_value=True)
+        confirm_session = Session(
+            Profile("test", frozenset({"write"}), Limits(), confirm_tools=frozenset({"write"})),
+            Registry(tool),
+        )
+        res_dup = run_task("x", confirm_session, Script(call, call, Answer("ok")), approve=approve)
+        self.assertEqual((res_dup.status, res_dup.tool_calls), ("no_progress", 1))
+        approve.assert_called_once_with(call)
+        writer.assert_called_once()
 
     def test_soft_decline_in_batch_and_non_mapping_arguments(self) -> None:
         from agent.hooks import AskUser, Deny, Hook, TaskContext, Verdict

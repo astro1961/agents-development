@@ -9,7 +9,9 @@ from .observability import safe
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_TABLE_SEP_RE = re.compile(
+    r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\s*$"
+)
 _UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _CHECKBOX_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
 _OL_RE = re.compile(r"^(\s*)(\d+[.)])\s+(.*)$")
@@ -17,8 +19,8 @@ _BQ_RE = re.compile(r"^\s*>\s?(.*)$")
 _SOURCE_ITEM_RE = re.compile(r"^(\[\d+\])\s+(.*)$")
 _INLINE_RE = re.compile(
     r"(`[^`\n]+`)"
-    r"|(\*\*[^*\n]+?\*\*)"
-    r"|(\*[^*\n]+?\*)"
+    r"|(\*\*(?!\s)(?:[^*\n]|\*(?!\*))+?(?<!\s)\*\*)"
+    r"|((?<!\*)\*(?!\s|\*)[^*\n]+?(?<!\s)\*(?!\*))"
     r"|(\[[^\]\n]+\]\(https?://[^)\s]+\))"
     r"|((?<!\w)\[\d+\])"
 )
@@ -86,32 +88,56 @@ def _alignments(sep_line: str) -> list[str]:
     return out
 
 
-def _pad_cell(text: str, width: int, align: str) -> str:
-    cur = _display_width(text)
+def _spans_width(spans: list[tuple[str, str]]) -> int:
+    return sum(_display_width(text) for _, text in spans)
+
+
+def _pad_spans(
+    spans: list[tuple[str, str]], width: int, align: str, base_style: str = ""
+) -> list[tuple[str, str]]:
+    cur = _spans_width(spans)
     if cur > width:
         if width <= 1:
-            return "…"
-        clipped: list[str] = []
+            return [(base_style, "…")]
+        clipped: list[tuple[str, str]] = []
         used = 0
-        for ch in text:
-            w = (
-                0
-                if unicodedata.combining(ch)
-                else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
-            )
-            if used + w > width - 1:
+        limit = width - 1
+        for style, text in spans:
+            if used >= limit:
                 break
-            clipped.append(ch)
-            used += w
-        text = "".join(clipped) + "…"
-        cur = used + 1
+            kept: list[str] = []
+            for ch in text:
+                w = (
+                    0
+                    if unicodedata.combining(ch)
+                    else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+                )
+                if used + w > limit:
+                    used = limit + 1
+                    break
+                kept.append(ch)
+                used += w
+            if kept:
+                clipped.append((style, "".join(kept)))
+            if used > limit:
+                break
+        clipped.append((base_style, "…"))
+        spans = clipped
+        cur = _spans_width(spans)
     pad = max(0, width - cur)
+    if not pad:
+        return list(spans)
     if align == "right":
-        return " " * pad + text
+        return [(base_style, " " * pad), *spans]
     if align == "center":
         left = pad // 2
-        return " " * left + text + " " * (pad - left)
-    return text + " " * pad
+        right = pad - left
+        return (
+            ([(base_style, " " * left)] if left else [])
+            + list(spans)
+            + ([(base_style, " " * right)] if right else [])
+        )
+    return [*spans, (base_style, " " * pad)]
 
 
 def _parse_inline(text: str, base_style: str = "") -> list[tuple[str, str]]:
@@ -126,7 +152,7 @@ def _parse_inline(text: str, base_style: str = "") -> list[tuple[str, str]]:
             spans.append((_STYLE_CODE_INLINE, token[1:-1]))
         elif match.group(2):
             style = f"{base_style} bold".strip() if base_style else "bold"
-            spans.append((style, token[2:-2]))
+            spans.extend(_parse_inline(token[2:-2], style))
         elif match.group(3):
             style = f"{base_style} italic".strip() if base_style else "italic"
             spans.append((style, token[1:-1]))
@@ -195,11 +221,14 @@ def _render_table(
     aligns = _alignments(sep_line)
     if len(aligns) < ncols:
         aligns.extend("left" for _ in range(ncols - len(aligns)))
-    norm_rows = [(r[:ncols] + [""] * max(0, ncols - len(r))) for r in rows]
-    widths = [max(3, _display_width(h)) for h in headers]
-    for row in norm_rows:
-        for i, cell in enumerate(row):
-            widths[i] = max(widths[i], _display_width(cell))
+    parsed_headers = [_parse_inline(h, _STYLE_TABLE_HEAD) for h in headers]
+    parsed_rows = [
+        [_parse_inline(cell) for cell in (r[:ncols] + [""] * max(0, ncols - len(r)))] for r in rows
+    ]
+    widths = [max(3, _spans_width(h)) for h in parsed_headers]
+    for row in parsed_rows:
+        for i, spans in enumerate(row):
+            widths[i] = max(widths[i], _spans_width(spans))
 
     # Reserve 2 leading spaces + 3 chars per internal separator (" │ ").
     overhead = 2 + 3 * max(0, ncols - 1)
@@ -213,19 +242,18 @@ def _render_table(
             widths[widest] -= 1
 
     out: list[tuple[str, str]] = [("", "  ")]
-    for i, h in enumerate(headers):
+    for i, h_spans in enumerate(parsed_headers):
         if i:
             out.append((_STYLE_TABLE_GRID, " │ "))
-        out.append((_STYLE_TABLE_HEAD, _pad_cell(h, widths[i], aligns[i])))
+        out.extend(_pad_spans(h_spans, widths[i], aligns[i], _STYLE_TABLE_HEAD))
     out.append(("", "\n"))
     out.append((_STYLE_TABLE_GRID, "  " + "─┼─".join("─" * w for w in widths)))
-    for row in norm_rows:
+    for row in parsed_rows:
         out.append(("", "\n  "))
-        for i, cell in enumerate(row):
+        for i, cell_spans in enumerate(row):
             if i:
                 out.append((_STYLE_TABLE_GRID, " │ "))
-            padded = _pad_cell(cell, widths[i], aligns[i])
-            out.append(("", padded))
+            out.extend(_pad_spans(cell_spans, widths[i], aligns[i]))
     return out
 
 
