@@ -1,13 +1,14 @@
 """OpenAI-compatible Chat Completions transport and NVIDIA NIM defaults."""
 
 import json
-import os
+import re
 import time
 from collections.abc import Callable
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from typing import Any
 
 from .config import DEFAULT_MODEL, Model, endpoint
+from .credentials import CLOUDFLARE, NVIDIA, credential
 from .observability import LOG
 from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
@@ -280,7 +281,7 @@ class OpenAICompatibleProvider:
 
 class NVIDIAProvider(OpenAICompatibleProvider):
     def __init__(self, key: str, *, emit: Callable[[str], None] | None = None) -> None:
-        super().__init__("https://integrate.api.nvidia.com/v1", key, emit=emit)
+        super().__init__(NVIDIA, key, emit=emit)
 
 
 def compatible_provider(
@@ -288,7 +289,13 @@ def compatible_provider(
 ) -> OpenAICompatibleProvider | None:
     if not model.base_url:
         raise ValueError("Missing base_url")
-    key = os.environ.get(model.api_key_env, "").strip() if model.api_key_env else ""
+    url = model.base_url
+    key = credential(url, model.api_key_env) if model.api_key_env else ""
     if model.api_key_env and not key:
         return None
-    return OpenAICompatibleProvider(model.base_url, key, emit=emit)
+    if url == CLOUDFLARE:
+        account = credential(url, "CLOUDFLARE_ACCOUNT_ID")
+        if not re.fullmatch("[a-fA-F0-9]{32}", account) or not key:
+            return None
+        url = url.format(account_id=account)
+    return OpenAICompatibleProvider(url, key, emit=emit)

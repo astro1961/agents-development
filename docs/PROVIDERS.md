@@ -23,3 +23,29 @@
 Установленные библиотеки терминала проверены по файлам LICENSE дистрибутивов. В текущем окружении prompt_toolkit 3.0.53 распространяется по трёхпунктной BSD, wcwidth 0.9.6 — по MIT. Перед распространением включите соответствующие тексты лицензий и уведомления. Проверьте полный перечень компонентов фактической сборки, включая сервер модели и внешние CLI.
 
 [Сервис v1](SERVICE.md) ограничивает вычислительную работу внутри процесса. Для реального бизнеса дополнительно нужны отдельный договор с разрешённым сценарием, доступные в нужном регионе точки подключения, квоты на стороне поставщиков, тесты на разрешённых обезличенных данных и проверка восстановления.
+
+## Общий каталог ключей
+
+Команды для разового запуска из корня проекта. Выберите один профиль.
+
+```sh
+AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m agent chat --profile agent/alibaba.toml
+AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m agent chat --profile agent/cloudflare.toml
+AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m agent chat --profile agent/nvidia.toml
+```
+
+Для однократной проверки используйте, например,
+
+```sh
+AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m agent --json --profile agent/alibaba.toml 'Вычисли 27*8 через calculate'
+```
+
+| Профиль | Файл относительно AGENT_ENV_DIR | Что читается |
+|---|---|---|
+| nvidia.toml | llm/providers.env | NVIDIA_API_KEY |
+| alibaba.toml | .env | ALIBABA_API_KEY |
+| cloudflare.toml | services/services.env | CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID |
+
+Ключи из окружения имеют приоритет. Файлы включаются явным абсолютным путём AGENT_ENV_DIR. Программа читает именованные строки без запуска shell. Другие переменные из файлов не импортируются. Источник для NVIDIA в чате при отсутствии настройки каталога и ключа в окружении — прежний ~/.hermes/.env. Изменять этот файл не нужно.
+
+Используйте доверенные профили, приватный каталог вне проекта и отдельные токены с минимальными правами. Проверенный профиль [Alibaba](../agent/alibaba.toml) использует международную точку доступа Model Studio в Сингапуре. После исчерпания квоты возможна оплата по тарифу. Для автоматической остановки используйте [Free Quota Only](https://www.alibabacloud.com/help/en/model-studio/new-free-quota). Профиль [Cloudflare](../agent/cloudflare.toml) требует токен Workers AI и идентификатор аккаунта. Дневной расход сверяйте с [условиями Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/). Ключи управления облачной инфраструктурой этим профилям не нужны.

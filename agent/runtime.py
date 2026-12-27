@@ -1,6 +1,5 @@
 """Compose only selected capabilities and manage their per-session resources."""
 
-import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -9,6 +8,7 @@ from dataclasses import replace
 from .capabilities import BUILTINS, Factory, implicit
 from .config import Profile
 from .conversation import Archive
+from .credentials import NVIDIA, credential
 from .demo import DemoProvider
 from .external import external_hooks
 from .harness import Session
@@ -24,7 +24,7 @@ def provider_for(profile: Profile) -> Provider:
     if profile.provider == "demo":
         return DemoProvider()
     if profile.provider == "nvidia":
-        if key := os.environ.get("NVIDIA_API_KEY", "").strip():
+        if key := credential(NVIDIA, "NVIDIA_API_KEY"):
             return NVIDIAProvider(key)
     elif profile.provider == "openai_compatible":
         if remote := compatible_provider(profile.model):

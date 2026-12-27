@@ -3,8 +3,6 @@
 import argparse
 import json
 import os
-import re
-import shlex
 import shutil
 import sys
 import time
@@ -24,6 +22,7 @@ from prompt_toolkit.styles import Style
 from .capabilities import DEMO_PROFILE
 from .config import load_profile
 from .core import Result, run_task
+from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
 from .harness import Session
 from .hooks import Deny, Hook, TaskContext
@@ -57,18 +56,10 @@ STYLE = Style.from_dict({"bottom-toolbar": "bg:#203039 #b1d6d4", "prompt": "bold
 
 
 def api_key() -> str:
-    if key := os.environ.get("NVIDIA_API_KEY", "").strip():
+    key = credential(NVIDIA, "NVIDIA_API_KEY")
+    if key or os.environ.get("AGENT_ENV_DIR"):
         return key
-    try:
-        with (Path.home() / ".hermes" / ".env").open() as file:
-            for line in file:
-                match = re.match(r"^\s*(?:export\s+)?NVIDIA_API_KEY\s*=\s*(.*)$", line)
-                if match:
-                    values = shlex.split(match[1], comments=True)
-                    return values[0] if len(values) == 1 else ""
-    except (OSError, ValueError):
-        LOG.warning("key_file_unavailable")
-    return ""
+    return file_value(Path.home() / ".hermes" / ".env", "NVIDIA_API_KEY")
 
 
 @dataclass

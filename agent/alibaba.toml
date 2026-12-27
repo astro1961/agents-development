@@ -1,0 +1,14 @@
+provider = "openai_compatible"
+instructions = "Отвечай кратко по-русски. Для арифметики вызывай calculate."
+tools = ["calculate"]
+
+[model]
+name = "qwen-flash"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+api_key_env = "ALIBABA_API_KEY"
+max_tokens = 1024
+temperature = 0
+
+[limits]
+argument_retries = 1
+timeout_seconds = 60
