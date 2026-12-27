@@ -61,6 +61,20 @@ class Session:
     def history_size(self) -> int:
         return len(self._history.recent)
 
+    def forget_context(self, text: str) -> None:
+        def related(turn: Turn) -> bool:
+            return any(text.casefold() in s.casefold() for s in (turn.question, turn.answer))
+
+        history = self._history
+        if not history.notes and not any(map(related, history.recent)):
+            return
+        recent = [t for t in history.recent if not related(t)]
+        self.clear_history()
+        self._history.recent = recent
+        if self.archive and self.archive.enabled and recent:
+            self.archive.turns = recent[:-1]
+            self.archive.save(recent[-1])
+
     def clear_history(self) -> None:
         self._history = History(self.profile.limits)
         self.last_context_chars = 0

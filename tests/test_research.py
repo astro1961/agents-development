@@ -18,6 +18,7 @@ from agent.nvidia import payload
 from agent.observability import LOG_PATH
 from agent.providers import Answer
 from agent.runtime import open_session
+from agent.storage import locked
 from agent.tools import ToolCall
 from agent.web import Web, excerpt, public_url
 
@@ -212,6 +213,48 @@ class ResearchTests(unittest.TestCase):
         run_task(memory.question, self.session, model(call, Answer("ок")))
         self.session.reset()
         self.assertIn("Нет предложения", self.session.local("/accept") or "")
+
+    def test_confirm_summary_with_original_quote(self) -> None:
+        quote = "Мы решили собрать заказ в пятницу"
+        summary = "Сборка заказа в пятницу"
+        call = ToolCall("memory_propose", {"target": "fact", "quote": quote, "summary": summary})
+        run_task(quote, self.session, model(call, Answer("ок")))
+        notice = self.session.capabilities["memory"].notice()
+        self.assertIn(quote, notice)
+        self.assertIn(summary, notice)
+        self.assertNotIn(summary, self.session.local("/memory") or "")
+        self.session.local("/accept")
+        self.assertIn(summary, self.session.local("/memory") or "")
+
+    def test_verified_source_and_correction_keep_independent_turns(self) -> None:
+        with open_session(self.profile, chat=True) as chat:
+            chat.remember("Тема поставки", "накладная")
+            run_task("/search вопрос", chat, model(Answer("Факт про доставку [1].")))
+            with self.assertRaises(MemoryErrorLocal):
+                chat.local("/cite 9 Текст")
+            chat.local("/cite 1 Факт про доставку")
+            note = chat.local("/memory") or ""
+            self.assertIn(f"Факт про доставку · {URL}", note)
+            self.assertNotIn("Useful fact", note)
+            chat.local("/edit M1 Исправление")
+            self.assertNotIn(URL, chat.local("/memory") or "")
+            self.assertEqual(chat.history_size, 1)
+        with open_session(self.profile, chat=True) as later:
+            later.local("/resume")
+            request = later.request("дальше")
+            self.assertIn("Исправление", request.instructions)
+            self.assertEqual([t.answer for t in request.history], ["накладная"])
+            with self.assertRaises(MemoryErrorLocal):
+                later.local("/cite 1 Подмена")
+
+    def test_brief_lock_contention_is_retried(self) -> None:
+        with patch("agent.storage.fcntl.flock", side_effect=[BlockingIOError, None]) as lock:
+            with locked(self.home):
+                self.assertEqual(lock.call_count, 2)
+        with patch("agent.storage.fcntl.flock", side_effect=BlockingIOError) as lock:
+            with self.assertRaises(BlockingIOError), locked(self.home):
+                self.fail("Lock acquired unexpectedly")
+            self.assertEqual(lock.call_count, 3)
 
     def test_manual_notes_permissions_conflicts_and_isolation(self) -> None:
         first = Memory("a")

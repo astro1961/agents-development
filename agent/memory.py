@@ -25,7 +25,7 @@ class Memory:
     def __init__(self, profile_id: str, seed: Path | None = None) -> None:
         self.path = profile_path(profile_id)
         self.notes = private_dir(self.path / "memory")
-        self.pending: tuple[str, str] | None = None
+        self.pending: tuple[str, str, str] | None = None
         self.question = ""
         with locked(self.path):
             if seed:
@@ -125,7 +125,7 @@ class Memory:
                 raise MemoryErrorLocal("Введите /accept или /reject без аргументов.")
             if not self.pending:
                 return "Нет предложения для подтверждения."
-            key, proposal = self.pending
+            key, proposal, _ = self.pending
             self.pending = None
             if cmd == "/reject":
                 return "Предложение отклонено."
@@ -139,18 +139,20 @@ class Memory:
             return "Пропущено. Нужна точная цитата текущего сообщения пользователя."
         try:
             quote = _check(quote)
+            proposal = _check(text_arg(args, "summary", quote))
         except MemoryErrorLocal:
             return "Нельзя предлагать эту запись."
-        if any(t == quote for _, _, t in self.entries().values()):
+        if any(t == proposal for _, _, t in self.entries().values()):
             return "Запись уже есть."
-        self.pending = (key, quote)
+        self.pending = (key, proposal, quote)
         return "Отложено до подтверждения пользователем. Продолжай отвечать на вопрос."
 
     def suggestion(self) -> str:
         if not self.pending:
             return ""
-        key, text = self.pending
-        return f"Запомнить в {_FILES[key]} «{text}»?   /accept или /reject"
+        key, text, quote = self.pending
+        origin = f"Цитата «{quote}»\n" if quote != text else ""
+        return origin + f"Запомнить в {_FILES[key]} «{text}»?   /accept или /reject"
 
     def search(self, args: Arguments, timeout: float) -> str:
         if self.notes.is_symlink():
@@ -165,11 +167,14 @@ class Memory:
             Tool(
                 ToolSpec(
                     "memory_propose",
-                    "Предложи сохранить точную цитату из текущего "
+                    "Предложи сохранить факт. Приведи точную цитату из текущего "
                     "вопроса. target: user (предпочтение) или fact (факт).",
                     {
                         "target": Parameter("enum", "Раздел памяти", choices=("user", "fact")),
                         "quote": Parameter(description="Дословная цитата из запроса"),
+                        "summary": Parameter(
+                            description="Краткая запись по цитате без домыслов", required=False
+                        ),
                     },
                 ),
                 self.propose,

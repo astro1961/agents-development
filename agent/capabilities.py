@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
 from .hooks import Hook
-from .memory import Memory
+from .memory import Memory, MemoryErrorLocal
 from .policies import Isolation, MemoryHook, SkillHook, WebPolicy
 from .providers import Answer
 from .skills import Skills
 from .tools import Tool, ToolCall
-from .web import Web
+from .web import Web, public_url
 
 if TYPE_CHECKING:
     from .harness import Session
@@ -90,6 +90,8 @@ class MemoryCapability(Capability):
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
         self.memory = Memory(profile.profile_id, profile.folder("memory"))
+        if "web" in profile.toolsets:
+            self.commands = {**self.commands, "/cite": "сохранить факт со ссылкой · /cite 1 текст"}
         if profile.provider != "demo":
             self.hints += ("Профиль и загруженные заметки входят в запрос к модели.",)
 
@@ -103,9 +105,20 @@ class MemoryCapability(Capability):
         self.memory.reload()
 
     def local(self, session: "Session", line: str) -> str | None:
+        command, _, rest = line.partition(" ")
+        ident, _, text = rest.strip().partition(" ")
+        if command.casefold() == "/cite" and session.web:
+            source = session.web.sources.get(ident)
+            if not source or not text.strip() or not (url := public_url(source.url)):
+                raise MemoryErrorLocal("Укажите номер из /sources и текст факта.")
+            return self.memory.command(f"/remember fact {text.strip()} · {url}")
+        if command.casefold().rstrip(":,") not in {"/edit", "/forget"}:
+            return self.memory.command(line)
+        old = self.memory.entries().get(ident.upper())
+        before = self.memory.files.copy()
         result = self.memory.command(line)
-        if result and line.partition(" ")[0].casefold() in {"/edit", "/forget"}:
-            session.clear_history()
+        if old and before != self.memory.files:
+            session.forget_context(old[2].split(" · http")[0])
         return result
 
     def context(self) -> str:
