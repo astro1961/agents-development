@@ -95,7 +95,7 @@ flowchart TD
 | `config.py`, `default.toml` | Загрузка одиночного TOML через `read_md` или [папки харнесса](docs/adr/0011-bundle.md), проверка инструкций, разрешений и верхних/нижних границ лимитов |
 | `chat.py` | Цикл prompt_toolkit, сессия, регистронезависимые команды, безопасный вывод и усечённое подтверждение, освобождение `Recovery` и статистика в памяти |
 | `credentials.py` | Чтение разрешённых ключей через `O_DIRECTORY\|O_NOFOLLOW` с привязкой зарезервированных имён и блокировкой `TAVILY_API_KEY`/системных env без экспорта |
-| `nvidia.py`, `nvidia.toml`, `local.toml`, `alibaba.toml`, `cloudflare.toml` | [Общий клиент Chat Completions](docs/adr/0012-compatible.md), HTTP/1.1 keep-alive, `ensure_ascii=False`, реальный wall-clock дедлайн, сборка и нормализация вызовов (Workers AI, `stop`+`tool_calls`, разреженные индексы) из JSON и SSE, сохранение `usage`/`reasoning_chars` при ошибках и причины остановки |
+| `nvidia.py`, `nvidia.toml`, `local.toml`, `alibaba.toml`, `cloudflare.toml` | [Общий клиент Chat Completions](docs/adr/0012-compatible.md), HTTP/1.1 keep-alive (с дочитыванием хвоста chunked SSE и проверкой `response.isclosed()`), `ensure_ascii=False`, реальный wall-clock дедлайн, сборка и нормализация вызовов (Workers AI, `stop`+`tool_calls`, разреженные индексы) из JSON и SSE, сохранение `usage`/`reasoning_chars` при ошибках и причины остановки |
 | `harness.py` | Одна сессия на профиль, единая маршрутизация локальных команд с разбором по пробельным символам Unicode, очистка архива при `/forget` и сборка запроса |
 | `skills.py`, `builtin_skills/` | Каталог SKILL.md с проверкой на невидимые символы/block-скаляры и подключение инструкции к задаче по [ADR-0007](docs/adr/0007-skills.md) |
 | `conversation.py` | Инкрементальный архив диалога с нормализацией `\r\n`/`\r`, stat-кэш `revision`, перезапись при `/forget` и ограничение истории для модели |
@@ -109,11 +109,11 @@ flowchart TD
 | `runtime.py` | Выбор фабрик по профилю, проверка разрешений и освобождение ресурсов сессии |
 | `capabilities.py` | Контракт расширения, встроенные группы basic, web, memory, skills, learning и subagents |
 | `web.py` | Запуск Tavily в минимальном окружении с потоковым лимитом 4 МБ, IDNA/IPv6-проверка `public_url()`, RFC 1123 `_SITE`, ограниченный выбор фрагментов `excerpt()`, нумерация и проверка цитат |
-| `search.py` | Полнотекстовый поиск FTS5 по строкам Markdown с потокобезопасным in-memory LRU-кэшем по `stat`, `AND` + `OR` fallback (до 1000 кандидатов, свёртывание диакритики) и устойчивостью к повреждённым файлам |
+| `search.py` | Полнотекстовый поиск FTS5 по строкам Markdown с потокобезопасным in-memory LRU-кэшем по `stat`, `AND` + `OR` fallback (до 1000 кандидатов, латинское свёртывание диакритики без порчи `й`/`ё`, третий уровень по русским основам) и устойчивостью к повреждённым файлам |
 | `memory.py` | Чтение профиля, локальные правки Markdown, `mutating` предложения с минимальной цитатой и поиск в заметках с пометкой недоверенных данных |
 | `research.toml` | Наборы web, memory и skills, калькулятор и лимиты исследования |
 | `trace.py` | Отбор безопасных метаданных попыток и сохранение траектории задачи с ротацией `runs/` (`AGENT_TRACE_MAX_RUNS`) |
-| `observability.py` | Формат событий, общая очистка вывода терминала `safe()` с сохранением NBSP как пробела, права `0700`/`0600` (`O_NONBLOCK`, `st_nlink==1`) и ротация журнала приложения |
+| `observability.py` | Формат событий, общая очистка вывода терминала `safe()` с нормализацией пробелов Unicode `Zs` (`\u00a0`, `\u202f` и др.) в обычный пробел, права `0700`/`0600` (`O_NONBLOCK`, `st_nlink==1`) и ротация журнала приложения |
 | `budget.py`, `sdk.py`, `api.py` | Потокобезопасный общий бюджет без мутации `token_cap`, SDK v1 с SQLite WAL, O(1)-таблицей `daily_usage` (триггеры + миграция), защитой `reconcile()` и глобальным `running`; WSGI-адаптер с pre-auth проверкой |
 
 ## Как проходит запрос «вакансии Python»

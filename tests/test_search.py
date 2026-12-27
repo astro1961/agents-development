@@ -95,3 +95,27 @@ class SearchTests(unittest.TestCase):
         note.write_text("Новый текст заметок")
         self.assertIn("Новый", self.memory.search({"query": "новый"}, 2))
         self.assertFalse(list(self.home.rglob("*.db")))
+
+    def test_cyrillic_folding_and_russian_inflection_fallback(self) -> None:
+        (self.memory.notes / "stand.md").write_text(
+            "Тестовый стенд: порт 8080, сборка 42.\nЁлка и гирлянда готовы к празднику."
+        )
+        (self.memory.notes / "cafe.md").write_text(
+            "Встреча команды в café на проспекте назначена на пятницу."
+        )
+        # Cyrillic й and ё must not be stripped by Latin diacritic folding in OR fallback.
+        self.assertIn("8080", self.memory.search({"query": "тестовый стенд вопрос"}, 2))
+        self.assertIn("гирлянда", self.memory.search({"query": "ёлка гирлянда среда"}, 2))
+        # Inflected Russian queries find base forms via Tier 3 stem fallback.
+        self.assertIn(
+            "8080",
+            self.memory.search({"query": "порт номер сборки тестового стенда"}, 2),
+        )
+        self.assertIn(
+            "пятницу",
+            self.memory.search({"query": "день встречи cafe проспект"}, 2),
+        )
+        # Single-word Russian inflection works without weakening multi-word negatives.
+        self.assertIn("8080", self.memory.search({"query": "стенда"}, 2))
+        self.assertIn("совпадений нет", self.memory.search({"query": "стенда 99"}, 2))
+        self.assertIn("совпадений нет", self.memory.search({"query": "стенда OR неизвестно"}, 2))

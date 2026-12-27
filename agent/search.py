@@ -27,11 +27,95 @@ class _CachedIndex:
 _CACHE_LOCK = Lock()
 _CACHE: OrderedDict[_Signature, _CachedIndex] = OrderedDict()
 
+_RU_ENDINGS = (
+    "иями",
+    "ями",
+    "ами",
+    "его",
+    "ого",
+    "ему",
+    "ому",
+    "ими",
+    "ыми",
+    "ее",
+    "ие",
+    "ые",
+    "ое",
+    "ей",
+    "ий",
+    "ый",
+    "ой",
+    "ем",
+    "им",
+    "ым",
+    "ом",
+    "их",
+    "ых",
+    "ую",
+    "юю",
+    "ая",
+    "яя",
+    "ов",
+    "ев",
+    "ам",
+    "ям",
+    "ах",
+    "ях",
+    "ия",
+    "ья",
+    "ье",
+    "ии",
+    "ию",
+    "ью",
+    "а",
+    "е",
+    "и",
+    "о",
+    "у",
+    "ы",
+    "ь",
+    "ю",
+    "я",
+)
+
 
 def _fold(text: str) -> str:
-    return "".join(
-        c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)
-    )
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFC", text.casefold()):
+        decomposed = unicodedata.normalize("NFKD", ch)
+        if len(decomposed) > 1 and "a" <= decomposed[0] <= "z":
+            out.append("".join(c for c in decomposed if not unicodedata.combining(c)))
+        elif not unicodedata.combining(ch):
+            out.append(ch)
+    return "".join(out)
+
+
+def _stem(word: str) -> str:
+    if len(word) < 5 or not all("а" <= c <= "я" or c == "ё" for c in word):
+        return word
+    for end in _RU_ENDINGS:
+        if word.endswith(end) and len(word) - len(end) >= 4:
+            return word[: -len(end)]
+    return word
+
+
+def _relaxed_hits(db: sqlite3.Connection, terms: list[str]) -> list[tuple[int, str, str]]:
+    if len(terms) < 2:
+        return []
+    relaxed = " OR ".join(f'"{term}"*' for term in terms)
+    candidates = db.execute(
+        "SELECT rowid, source, body, snippet(lines, 0, '', '', '…', 32) "
+        "FROM lines WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 1000",
+        (relaxed,),
+    ).fetchall()
+    scored: list[tuple[int, int, tuple[int, str, str]]] = []
+    for pos, (row, source, body, match) in enumerate(candidates):
+        tokens = re.findall(r"[^\W_]+", _fold(body))
+        matched = sum(any(tok.startswith(term) for tok in tokens) for term in terms)
+        if matched >= 2:
+            scored.append((-matched, pos, (row, source, match)))
+    scored.sort()
+    return [item for _, _, item in scored[:25]]
 
 
 def _snapshot(files: list[Path], limit: int, archive: bool) -> tuple[_Signature, list[Path]]:
@@ -144,23 +228,18 @@ def search_files(
                 ).fetchall()
                 if not hits:
                     significant = list(dict.fromkeys(_fold(w) for w in words if len(w) >= 3))
-                    if len(significant) >= 2:
-                        relaxed = " OR ".join(f'"{word}"*' for word in significant)
-                        candidates = db.execute(
-                            "SELECT rowid, source, body, snippet(lines, 0, '', '', '…', 32) "
-                            "FROM lines WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 1000",
-                            (relaxed,),
-                        ).fetchall()
-                        scored: list[tuple[int, int, tuple[int, str, str]]] = []
-                        for pos, (row, source, body, match) in enumerate(candidates):
-                            tokens = re.findall(r"[^\W_]+", _fold(body))
-                            matched = sum(
-                                any(tok.startswith(word) for tok in tokens) for word in significant
-                            )
-                            if matched >= 2:
-                                scored.append((-matched, pos, (row, source, match)))
-                        scored.sort()
-                        hits = [item for _, _, item in scored[:25]]
+                    hits = _relaxed_hits(db, significant)
+                    if not hits:
+                        stems = list(dict.fromkeys(_stem(w) for w in significant))
+                        if stems != significant:
+                            if len(words) == 1 and len(stems) == 1:
+                                hits = db.execute(
+                                    "SELECT rowid, source, snippet(lines, 0, '', '', '…', 32) "
+                                    "FROM lines WHERE lines MATCH ? ORDER BY rank, rowid LIMIT 25",
+                                    (f'"{stems[0]}"*',),
+                                ).fetchall()
+                            else:
+                                hits = _relaxed_hits(db, stems)
                 shown: list[tuple[str, int]] = []
                 for row, source, match in hits:
                     if any(source == file and abs(row - prev) <= 2 for file, prev in shown):

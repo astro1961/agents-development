@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import stat
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -25,8 +26,13 @@ def public_status(value: str) -> str:
 
 
 def safe(text: str) -> str:
-    text = text.replace("\u00a0", " ")
-    return "".join(c for c in text if c.isprintable() or c in "\n\t")
+    out: list[str] = []
+    for c in text:
+        if c.isprintable() or c in "\n\t":
+            out.append(c)
+        elif unicodedata.category(c) == "Zs":
+            out.append(" ")
+    return "".join(out)
 
 
 LOG_PATH = Path(".logs/agent.jsonl")

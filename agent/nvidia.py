@@ -10,6 +10,7 @@ from dataclasses import replace
 from http.client import (
     BadStatusLine,
     HTTPConnection,
+    HTTPException,
     HTTPResponse,
     HTTPSConnection,
     RemoteDisconnected,
@@ -187,6 +188,27 @@ def _read_body(response: HTTPResponse, sock: object, deadline: float) -> bytes:
     if len(buf) > 1048576:
         raise ProviderFailure("invalid_response")
     return bytes(buf)
+
+
+def _drain_stream_tail(response: HTTPResponse, sock: object, deadline: float) -> bool:
+    if response.isclosed():
+        return True
+    drain_deadline = min(deadline, time.monotonic() + 0.1)
+    drained = 0
+    try:
+        while not response.isclosed() and drained < 4096:
+            remaining = drain_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if isinstance(sock, socket.socket):
+                sock.settimeout(remaining)
+            chunk = response.read1(4096 - drained)
+            if not chunk:
+                break
+            drained += len(chunk)
+        return response.isclosed()
+    except (TimeoutError, OSError, HTTPException):
+        return False
 
 
 def _iter_sse_lines(
@@ -464,6 +486,7 @@ class OpenAICompatibleProvider:
             if status != 200:
                 raise ProviderFailure("provider_error")
             workers_ai = self.url.hostname == "api.cloudflare.com"
+            tail_ok = True
             if self.emit:
                 result = read_stream(
                     response,
@@ -472,12 +495,16 @@ class OpenAICompatibleProvider:
                     workers_ai=workers_ai,
                     sock=conn.sock,
                 )
+                if isinstance(response, HTTPResponse) and not response.will_close:
+                    tail_ok = _drain_stream_tail(response, conn.sock, deadline)
             else:
                 raw = _read_body(response, conn.sock, deadline)
                 result = decode(raw, workers_ai=workers_ai)
             keep_alive = (
-                isinstance(conn, HTTPConnection)
+                tail_ok
+                and isinstance(conn, HTTPConnection)
                 and isinstance(response, HTTPResponse)
+                and response.isclosed()
                 and not response.will_close
                 and conn.sock is not None
             )

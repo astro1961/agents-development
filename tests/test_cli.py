@@ -190,6 +190,8 @@ class CliTests(unittest.TestCase):
         from agent.observability import safe
 
         self.assertEqual(safe("100\u00a0000"), "100 000")
+        self.assertEqual(safe("345\u202f383"), "345 383")
+        self.assertEqual(safe("a\u2009b\u202ec"), "a bc")
 
     def test_chat_json_rejected_and_stdin_bounded(self) -> None:
         with patch("agent.cli.provider_for") as provider:

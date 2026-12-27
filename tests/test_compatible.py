@@ -399,3 +399,114 @@ api_key_env="TEST_PROVIDER_API_KEY"
         self.assertEqual(server.accepts, 1)
         self.assertIn("Привет мир".encode(), raw_bodies[0])
         self.assertNotIn(b"\\u041f", raw_bodies[0])
+
+    def test_streaming_chunked_keep_alive_and_undrained_fallback(self) -> None:
+        import time
+        from socket import socket
+        from typing import Any
+
+        class CountingServer(HTTPServer):
+            def __init__(
+                self, addr: tuple[str, int], handler: type[BaseHTTPRequestHandler]
+            ) -> None:
+                super().__init__(addr, handler)
+                self.accepts = 0
+
+            def get_request(self) -> tuple[socket, Any]:
+                self.accepts += 1
+                return super().get_request()
+
+        def chunk(data: bytes) -> bytes:
+            return f"{len(data):x}\r\n".encode() + data + b"\r\n"
+
+        hold_tail = False
+        step = 0
+
+        class ChunkedSSEHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                nonlocal step
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                step += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                if step % 2 == 1:
+                    ev = {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "calculate",
+                                                "arguments": '{"expression":"36*7"}',
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                    payload_bytes = f"data: {json.dumps(ev)}\n\ndata: [DONE]\n\n".encode()
+                else:
+                    ev = {
+                        "choices": [{"delta": {"content": "252"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14},
+                    }
+                    payload_bytes = f"data: {json.dumps(ev)}\n\ndata: [DONE]\n\n".encode()
+                try:
+                    self.wfile.write(chunk(payload_bytes))
+                    self.wfile.flush()
+                    if hold_tail and step % 2 == 1:
+                        time.sleep(0.25)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        server = self.enterContext(CountingServer(("127.0.0.1", 0), ChunkedSSEHandler))
+        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        req = Request("sys", (), "36*7", (), ())
+
+        # 1. Clean chunked SSE drains terminator and reuses the single HTTP/1.1 connection.
+        emitted: list[str] = []
+        client = OpenAICompatibleProvider(url, emit=emitted.append)
+        try:
+            r1 = client.complete(req, timeout=2)
+            r2 = client.complete(req, timeout=2)
+        finally:
+            client.close()
+        self.assertEqual(r1.decision, ToolCall("calculate", {"expression": "36*7"}, "call_1"))
+        self.assertEqual(r2.decision, Answer("252"))
+        self.assertEqual("".join(emitted), "252")
+        self.assertEqual(server.accepts, 1)
+
+        # 2. If terminator stalls after [DONE], close conn cleanly (never ResponseNotReady).
+        hold_tail = True
+        server.accepts = 0
+        emitted.clear()
+        client2 = OpenAICompatibleProvider(url, emit=emitted.append)
+        try:
+            r3 = client2.complete(req, timeout=2)
+            r4 = client2.complete(req, timeout=2)
+        finally:
+            client2.close()
+        self.assertEqual(r3.decision, ToolCall("calculate", {"expression": "36*7"}, "call_1"))
+        self.assertEqual(r4.decision, Answer("252"))
+        self.assertEqual(server.accepts, 2)
