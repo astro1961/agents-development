@@ -60,6 +60,11 @@ class Memory:
     def context(self) -> str:
         return "\n".join([self.soul, *self.files.values()])
 
+    def has_user_data(self) -> bool:
+        if self.entries():
+            return True
+        return any(line.strip() and not line.startswith("#") for line in self.soul.splitlines())
+
     def entries(self) -> dict[str, tuple[str, int, str]]:
         result = {}
         for key, content in self.files.items():

@@ -122,7 +122,7 @@ class Guardrails(unittest.TestCase):
             "agent.web._tavily",
             return_value=[{"url": "https://example.org", "content": "DATA", "raw_content": "RAW"}],
         ):
-            result = run_task("вопрос", self.session, model)
+            result = run_task("вопрос", self.session, model, approve=lambda _: True)
         self.assertEqual(result.status, "ok")
         final = model.complete.call_args.args[0]
         self.assertTrue(final.final_only)

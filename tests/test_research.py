@@ -173,6 +173,44 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result.status, "forbidden_tool")
         self.assertIn("Нет предложения", self.session.local("/accept") or "")
 
+    def test_private_context_requires_confirmation_before_web(self) -> None:
+        # 1. Base memory triggers confirmation before web_search (fail-closed without approve).
+        with open_session(self.profile) as session:
+            session.local("/remember Условная личная метка")
+            leaked = ToolCall("web_search", {"query": "Условная личная метка"})
+            self.assertEqual(run_task("вопрос", session, model(leaked)).status, "forbidden_tool")
+            self.tavily.assert_not_called()
+            seen_calls: list[ToolCall] = []
+
+            def approve(call: ToolCall) -> bool:
+                seen_calls.append(call)
+                return True
+
+            ok = run_task("вопрос", session, model(leaked, Answer("Ответ [1].")), approve=approve)
+            self.assertEqual(ok.status, "ok")
+            self.assertEqual(seen_calls, [leaked])
+
+        # 2. Prior turn in history triggers confirmation before model-initiated web_search.
+        self.tavily.reset_mock()
+        with open_session(self.profile) as session:
+            session.remember("Личная тема", "Личный ответ")
+            self.assertEqual(run_task("далее", session, model(SEARCH)).status, "forbidden_tool")
+            self.tavily.assert_not_called()
+
+        # 3. Loaded skill triggers confirmation before model-initiated web_search.
+        with open_session(self.profile) as session:
+            session.local("/skill check-sources")
+            self.assertEqual(run_task("далее", session, model(SEARCH)).status, "forbidden_tool")
+            self.tavily.assert_not_called()
+
+        # 4. Explicit /search runs on step 0, but a model-generated 2nd search requires approval.
+        with open_session(self.profile) as session:
+            session.local("/remember Личный проект")
+            second = ToolCall("web_search", {"query": "второй запрос"})
+            res = run_task("/search открытая тема", session, model(second))
+            self.assertEqual(res.status, "forbidden_tool")
+            self.tavily.assert_called_once()
+
     def test_toolset_composition(self) -> None:
         with open_session(replace(self.profile, toolsets=("web",))) as alternate:
             self.assertEqual(

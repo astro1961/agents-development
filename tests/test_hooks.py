@@ -213,6 +213,7 @@ class HookTests(unittest.TestCase):
             self.assertNotIn("web_search", names)
             self.assertIn("web_extract", names)
 
+            session.reset()
             self.provider.complete.side_effect = [
                 first,
                 ToolBatch((first, extract)),
