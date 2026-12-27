@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from typing import Any
 
@@ -14,6 +15,9 @@ from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatc
 from .tools import ToolCall
 
 MODEL = DEFAULT_MODEL
+_READONLY_BATCH_TOOLS = frozenset(
+    {"calculate", "search_demo_jobs", "memory_search", "web_search", "web_extract"}
+)
 
 
 def _tool_messages(request: Request) -> list[dict[str, Any]]:
@@ -107,7 +111,33 @@ def _reasoning_size(message: dict[str, Any]) -> int:
     return len(value) if isinstance(value, str) else 0
 
 
-def decode(raw: bytes, *, reasoning_chars: int = 0) -> ModelResponse:
+def _normalize_batch(
+    batch: tuple[ToolCall, ...], *, workers_ai: bool
+) -> tuple[ToolCall, ...] | None:
+    ids = [call.call_id for call in batch if call.call_id]
+    if len(set(ids)) == len(ids):
+        return batch
+    if (
+        not workers_ai
+        or any(call.name not in _READONLY_BATCH_TOOLS for call in batch)
+        or len({(c.name, json.dumps(dict(c.arguments), sort_keys=True)) for c in batch})
+        != len(batch)
+    ):
+        return None
+    seen: set[str] = set()
+    cleaned: list[ToolCall] = []
+    for call in batch:
+        if call.call_id and call.call_id in seen:
+            cleaned.append(replace(call, call_id=None))
+        else:
+            if call.call_id:
+                seen.add(call.call_id)
+            cleaned.append(call)
+    return tuple(cleaned)
+
+
+def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) -> ModelResponse:
+    counts: dict[str, int] = {}
     try:
         data = json.loads(raw)
         usage = data.get("usage") or {}
@@ -129,21 +159,37 @@ def decode(raw: bytes, *, reasoning_chars: int = 0) -> ModelResponse:
         if reason == "length":
             return ModelResponse(None, counts, reason, reasoning_chars)
         calls = message.get("tool_calls")
+        content = message.get("content")
+        empty_text = content is None or (isinstance(content, str) and not content.strip())
         if not calls and reason == "stop":
-            answer = message["content"]
-            if isinstance(answer, str) and answer.strip():
-                return ModelResponse(Answer(answer), counts, reason, reasoning_chars)
-        if reason == "tool_calls" and isinstance(calls, list) and calls:
+            if isinstance(content, str) and content.strip():
+                return ModelResponse(Answer(content), counts, reason, reasoning_chars)
+        if (
+            isinstance(calls, list)
+            and calls
+            and (reason == "tool_calls" or (reason == "stop" and empty_text))
+        ):
             batch = tuple(_call(call) for call in calls)
-            ids = [call.call_id for call in batch if call.call_id]
-            if len(set(ids)) != len(ids):
-                raise ProviderFailure("invalid_response")
+            normalized = _normalize_batch(batch, workers_ai=workers_ai)
+            if normalized is None:
+                raise ProviderFailure(
+                    "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+                )
             return ModelResponse(
-                batch[0] if len(batch) == 1 else ToolBatch(batch), counts, reason, reasoning_chars
+                normalized[0] if len(normalized) == 1 else ToolBatch(normalized),
+                counts,
+                "tool_calls",
+                reasoning_chars,
             )
+    except ProviderFailure as exc:
+        if counts and not exc.usage:
+            raise ProviderFailure(
+                exc.status, usage=counts, reasoning_chars=reasoning_chars
+            ) from None
+        raise
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         pass
-    raise ProviderFailure("invalid_response")
+    raise ProviderFailure("invalid_response", usage=counts, reasoning_chars=reasoning_chars)
 
 
 def read_stream(
@@ -214,7 +260,11 @@ def read_stream(
                     fragment["id"] = None
             message["tool_calls"] = calls
         result = {"choices": [{"message": message, "finish_reason": finish}], "usage": counts}
-        return decode(json.dumps(result).encode(), reasoning_chars=reasoning_chars)
+        return decode(
+            json.dumps(result).encode(),
+            reasoning_chars=reasoning_chars,
+            workers_ai=workers_ai,
+        )
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise ProviderFailure("invalid_response") from None
 
@@ -270,7 +320,7 @@ class OpenAICompatibleProvider:
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ProviderFailure("invalid_response")
-            return decode(raw)
+            return decode(raw, workers_ai=self.url.hostname == "api.cloudflare.com")
         finally:
             conn.close()
             LOG.info(

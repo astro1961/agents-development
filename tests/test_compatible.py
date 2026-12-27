@@ -161,3 +161,86 @@ api_key_env="TEST_PROVIDER_API_KEY"
             self.assertEqual(payload(replace(req, final_only=True))["reasoning_effort"], "none")
             native = payload(replace(req, model=Model(thinking=level)))
             self.assertTrue(native["chat_template_kwargs"]["enable_thinking"])
+
+    def test_workers_duplicate_ids_and_stop_tool_call_and_error_usage(self) -> None:
+        from agent.nvidia import decode
+        from agent.providers import ToolBatch
+
+        distinct_dup = json.dumps(
+            {
+                "usage": {"prompt_tokens": 300, "completion_tokens": 85, "total_tokens": 385},
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "same_id",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "calculate",
+                                        "arguments": '{"expression":"10-3"}',
+                                    },
+                                },
+                                {
+                                    "id": "same_id",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "calculate",
+                                        "arguments": '{"expression":"20-5"}',
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        ).encode()
+        # Workers AI normalizes distinct safe calls with duplicate IDs.
+        workers_resp = decode(distinct_dup, workers_ai=True)
+        self.assertIsInstance(workers_resp.decision, ToolBatch)
+        assert isinstance(workers_resp.decision, ToolBatch)
+        self.assertEqual(workers_resp.decision.calls[0].call_id, "same_id")
+        self.assertIsNone(workers_resp.decision.calls[1].call_id)
+        # Non-Workers AI keeps strict rejection AND preserves measured usage on error.
+        with self.assertRaises(ProviderFailure) as err:
+            decode(distinct_dup, workers_ai=False)
+        self.assertEqual(err.exception.status, "invalid_response")
+        self.assertEqual(err.exception.usage["total_tokens"], 385)
+        # Identical duplicate calls on Workers AI are still rejected.
+        identical_dup = distinct_dup.replace(b"20-5", b"10-3")
+        with self.assertRaises(ProviderFailure) as same_err:
+            decode(identical_dup, workers_ai=True)
+        self.assertEqual(same_err.exception.usage["total_tokens"], 385)
+        # Narrow stop + empty content + valid tool call is normalized.
+        stop_call = json.dumps(
+            {
+                "usage": {"total_tokens": 50},
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "calculate",
+                                        "arguments": '{"expression":"2+2"}',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ).encode()
+        resp = decode(stop_call)
+        self.assertEqual(resp.decision, ToolCall("calculate", {"expression": "2+2"}, "c1"))
+        # Ambiguous stop with both non-empty content and tool_calls stays rejected.
+        ambiguous = stop_call.replace(b'"content": ""', b'"content": "answer"')
+        with self.assertRaises(ProviderFailure) as amb_err:
+            decode(ambiguous)
+        self.assertEqual(amb_err.exception.usage["total_tokens"], 50)

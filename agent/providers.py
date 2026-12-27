@@ -102,8 +102,17 @@ class ModelResponse:
 
 
 class ProviderFailure(Exception):
-    def __init__(self, status: str) -> None:
+    def __init__(
+        self,
+        status: str,
+        *,
+        usage: dict[str, int] | None = None,
+        reasoning_chars: int = 0,
+    ) -> None:
+        super().__init__(status)
         self.status = status
+        self.usage = dict(usage) if usage else {}
+        self.reasoning_chars = reasoning_chars
 
 
 class Provider(Protocol):

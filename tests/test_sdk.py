@@ -138,6 +138,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.service.usage("first-credential")["failed"], 1)
         self.assertGreater(self.service.usage("first-credential")["tokens"], 0)
 
+    def test_invalid_response_preserves_measured_usage_in_result_and_sdk(self) -> None:
+        provider = Mock()
+        provider.complete.side_effect = ProviderFailure(
+            "invalid_response",
+            usage={"prompt_tokens": 300, "completion_tokens": 85, "total_tokens": 385},
+        )
+        self.service.executor = lambda _: provider
+        receipt = self.service.run("first-credential", "math", "hi")
+        self.assertEqual(receipt.result.status, "invalid_response")
+        self.assertEqual(receipt.result.tool_calls, 0)
+        self.assertEqual(receipt.result.usage["total_tokens"], 385)
+        self.assertEqual(self.service.usage("first-credential")["tokens"], 385)
+
     def test_wsgi_contract(self) -> None:
         payload = {"profile": "math", "request_id": "new", "question": "4+2"}
 

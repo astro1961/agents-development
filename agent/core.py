@@ -189,7 +189,15 @@ def run_task(
                 ctx.step += 1
                 ctx.start_attempt()
                 LOG.debug("provider_call", extra={"steps": ctx.step})
-                response = provider.complete(request, timeout=timeout)
+                try:
+                    response = provider.complete(request, timeout=timeout)
+                except ProviderFailure as exc:
+                    if exc.usage:
+                        budget.settle(reserved, exc.usage)
+                        ctx.responses.append(
+                            ModelResponse(None, exc.usage, "error", exc.reasoning_chars)
+                        )
+                    raise
                 if not isinstance(response, ModelResponse):
                     # Existing local providers may still return just the decision.
                     if not isinstance(response, (Answer, ToolCall, ToolBatch)):

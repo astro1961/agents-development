@@ -135,6 +135,10 @@ def ask(profile: Profile, exp: Probe, instruction: str, context: dict[str, objec
         if not isinstance(reply.decision, Answer) or reply.finish_reason != "stop":
             raise ProviderFailure("invalid_response")
         return json.loads(reply.decision.text)
+    except ProviderFailure as exc:
+        if exc.usage:
+            exp.budget.settle(reserved, exc.usage)
+        raise
     except (OSError, TimeoutError) as exc:
         raise ProviderFailure(
             "timeout" if isinstance(exc, TimeoutError) else "provider_error"
