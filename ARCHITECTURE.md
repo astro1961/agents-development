@@ -165,3 +165,15 @@ sequenceDiagram
 - [Правила проекта](AGENTS.md)
 - [Реестр решений](docs/adr/README.md)
 - [Открытые вопросы и аудит среды](docs/TODO.md)
+
+## Сравнение профилей
+
+`probe.py` запускает базовый профиль и варианты через обычный runtime. `budget.py` задаёт общие лимиты. Описание метрик и каталога отчёта находится в [PROBE.md](docs/PROBE.md).
+
+```mermaid
+flowchart LR
+    CLI --> Probe --> Workers[ThreadPoolExecutor]
+    Workers --> Sessions[Изолированные сессии] --> Core[run_task]
+    Core --> Budget
+    Core --> TraceHook --> Diff[diff_runs] --> Report[report.json]
+```

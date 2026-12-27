@@ -1,0 +1,169 @@
+"""Compare isolated executions on one task without persisting the prompt or answers."""
+
+import json
+import re
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from uuid import uuid4
+
+from .budget import Budget
+from .config import Profile, load_profile
+from .core import Result, run_task
+from .observability import LOG
+from .providers import Provider, ProviderFailure
+from .runtime import open_session, provider_for
+from .storage import isolated_home, private_dir, profile_path, read_md, write_md
+from .trace import TraceHook
+
+Executor = Callable[[Profile], Provider]
+
+
+@dataclass(frozen=True)
+class Run:
+    name: str
+    result: Result
+    trace_id: str
+    metrics: dict[str, int | None]
+    evidence: frozenset[str]
+
+
+def diff_runs(base: Run, other: Run) -> dict[str, int | None]:
+    delta: dict[str, int | None] = {}
+    for key, before in base.metrics.items():
+        after = other.metrics[key]
+        delta[key] = None if after is None or before is None else after - before
+    return delta
+
+
+class Probe:
+    def __init__(
+        self,
+        bundle: Path,
+        question: str,
+        budget: Budget,
+        *,
+        require: Sequence[str] = (),
+        executor: Executor = provider_for,
+        workers: int = 2,
+    ) -> None:
+        if not bundle.is_dir() or not question.strip() or not 1 <= workers <= 8:
+            raise ValueError("Invalid probe")
+        self.profile = load_profile(bundle)
+        self.config = read_md(bundle / "harness.toml", 32000)
+        self.question = question
+        self.budget = budget
+        self.executor = executor
+        self.workers = workers
+        self.require = tuple(dict.fromkeys(s.strip().casefold() for s in require if s.strip()))
+        runs = private_dir(profile_path(self.profile.profile_id) / "probes")
+        self.path = private_dir(runs / uuid4().hex)
+        LOG.info("probe_started", extra={"rows": workers})
+
+    def run(self, name: str, bundle: Path) -> Run:
+        if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", name) or not bundle.is_dir():
+            raise ValueError("Invalid candidate")
+        if read_md(bundle / "harness.toml", 32000) != self.config:
+            raise ValueError("Candidate changed harness.toml")
+        profile = load_profile(bundle)
+        target = private_dir(self.path / name)
+        with (
+            TemporaryDirectory() as root,
+            isolated_home(Path(root)),
+            open_session(profile) as session,
+        ):
+            trace = next((h for h in session.hooks.entries if isinstance(h, TraceHook)), None)
+            if trace is None:
+                trace = TraceHook(profile.profile_id, session.tools)
+                session.hooks.entries = (trace, *session.hooks.entries)
+            result = run_task(self.question, session, self.executor(profile), budget=self.budget)
+            data = trace.last
+            events = data["events"]
+            answer = result.answer or ""
+            links = answer.partition("\n\nИсточники\n")[2] if session.web else ""
+            citations = len(set(re.findall(r"(?m)^\[(\d+)\]", links)))
+            covered = sum(s in answer.casefold() for s in self.require)
+            evidence = frozenset(
+                e["tool"] for e in events if e["event"] == "tool" and e["status"] == "ok"
+            )
+            usage = result.usage
+            tokens = usage.get("total_tokens")
+            if tokens is None and {"prompt_tokens", "completion_tokens"} <= usage.keys():
+                tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+            metrics: dict[str, int | None] = {
+                "steps": result.steps,
+                "calls": result.tool_calls,
+                "retries": sum(e["status"] in {"invalid_arguments", "retry"} for e in events),
+                "errors": sum(
+                    e["status"] not in {"ok", "cached", "synthesize", "retry"} for e in events
+                ),
+                "tokens": tokens,
+                "duration_ms": result.duration_ms,
+                "citations": citations,
+                "coverage": 100 * covered // len(self.require)
+                if self.require
+                else 100 * bool(answer),
+            }
+            write_md(target / "trajectory.json", json.dumps(data, indent=2) + "\n")
+            return Run(name, result, data["id"], metrics, evidence)
+
+    def compare(self, variants: dict[str, Path]) -> list[Run]:
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            return list(pool.map(self.run, variants.keys(), variants.values()))
+
+    def report(self, runs: Sequence[Run], selected: str = "H0") -> dict[str, object]:
+        rows = [
+            {
+                "name": r.name,
+                "status": r.result.status,
+                "id": r.trace_id,
+                "metrics": r.metrics,
+                "diff": diff_runs(runs[0], r),
+            }
+            for r in runs
+        ]
+        report: dict[str, object] = {
+            "runs": rows,
+            "selected": selected,
+            "remaining": {"steps": self.budget.steps, "calls": self.budget.calls},
+        }
+        write_md(self.path / "report.json", json.dumps(report, indent=2) + "\n")
+        LOG.info("probe_finished", extra={"rows": len(runs)})
+        return report
+
+
+def probe_main(argv: Sequence[str]) -> int:
+    from .cli import Parser
+
+    parser = Parser(prog="python3 -m agent probe", allow_abbrev=False)
+    parser.add_argument("question")
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--candidate", action="append", type=Path, default=[])
+    parser.add_argument("--require", action="append", default=[])
+    parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--calls", type=int, default=16)
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if not 0 < args.timeout <= 3600 or len(args.candidate) > 16:
+        raise ValueError("Invalid probe limits")
+    budget = Budget(args.steps, args.calls, monotonic() + args.timeout)
+    exp = Probe(args.profile, args.question, budget, require=args.require, workers=args.workers)
+    try:
+        runs = [exp.run("H0", args.profile)]
+        runs.extend(exp.compare({f"H{i}": p for i, p in enumerate(args.candidate, 1)}))
+    except ProviderFailure as exc:
+        print(json.dumps({"status": exc.status}) if args.json else exc.status)
+        return 1
+    report = exp.report(runs)
+    if args.json:
+        print(json.dumps({**report, "path": str(exp.path)}))
+    else:
+        for run in runs:
+            print(run.name, run.result.status, run.metrics, "Δ", diff_runs(runs[0], run))
+        print(exp.path)
+    return int(any(r.result.status != "ok" for r in runs))

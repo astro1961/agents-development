@@ -7,6 +7,7 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 SECRET = re.compile(
@@ -60,9 +61,21 @@ def private_dir(path: Path) -> Path:
     return path
 
 
+_home: ContextVar[Path | None] = ContextVar("agent_home", default=None)
+
+
+@contextmanager
+def isolated_home(path: Path) -> Iterator[None]:
+    token = _home.set(path)
+    try:
+        yield
+    finally:
+        _home.reset(token)
+
+
 def profile_path(profile_id: str) -> Path:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    root = Path(os.environ.get("AGENT_HOME") or state / "agents-development")
+    root = _home.get() or Path(os.environ.get("AGENT_HOME") or state / "agents-development")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", profile_id):
         raise MemoryErrorLocal("Неверное имя профиля.")
     if root.is_symlink() or (root / "profiles").is_symlink():

@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from .hooks import Attempt, Hook, TaskContext
@@ -18,7 +18,7 @@ _STATUSES = frozenset(
     "ok retry declined synthesize cached invalid_arguments invalid_citations web_unavailable "
     "auth_error rate_limit unknown_tool forbidden_tool hook_error step_limit tool_limit "
     "result_too_large timeout cancelled no_progress tool_error provider_error invalid_response "
-    "output_limit context_limit".split()
+    "output_limit context_limit budget_limit".split()
 )
 _TOKENS = {"prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"}
 
@@ -34,6 +34,7 @@ def _status(value: str) -> str:
 class TraceHook(Hook):
     def __init__(self, profile_id: str, tools: tuple[ToolSpec, ...]) -> None:
         self.profile_id = profile_id
+        self.last: dict[str, Any] = {}
         self.parameters = {
             t.name: {p for p in t.parameters if not SECRET.search(p)}
             for t in tools
@@ -83,7 +84,7 @@ class TraceHook(Hook):
             ctx.end_attempt(result.status)
         trace_id = uuid4().hex
         events = [self._event(ctx, item) for item in ctx.attempts or ()]
-        data = {
+        self.last = {
             "version": 1,
             "id": trace_id,
             "status": _status(result.status),
@@ -96,7 +97,7 @@ class TraceHook(Hook):
         try:
             runs = private_dir(profile_path(self.profile_id) / "runs")
             directory = private_dir(runs / trace_id)
-            write_md(directory / "trajectory.json", json.dumps(data, indent=2) + "\n")
+            write_md(directory / "trajectory.json", json.dumps(self.last, indent=2) + "\n")
         except (OSError, MemoryErrorLocal):
             LOG.warning("trace_write_failed")
             return

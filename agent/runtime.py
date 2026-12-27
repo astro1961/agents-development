@@ -1,5 +1,6 @@
 """Compose only selected capabilities and manage their per-session resources."""
 
+import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -8,11 +9,26 @@ from dataclasses import replace
 from .capabilities import BUILTINS, Factory, implicit
 from .config import Profile
 from .conversation import Archive
+from .demo import DemoProvider
 from .harness import Session
 from .hooks import Hook
+from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG
+from .providers import Provider, ProviderFailure
 from .storage import MemoryErrorLocal, read_md
 from .tools import Registry, Tool
+
+
+def provider_for(profile: Profile) -> Provider:
+    if profile.provider == "demo":
+        return DemoProvider()
+    if profile.provider == "nvidia":
+        if key := os.environ.get("NVIDIA_API_KEY", "").strip():
+            return NVIDIAProvider(key)
+    elif profile.provider == "openai_compatible":
+        if remote := compatible_provider(profile.model):
+            return remote
+    raise ProviderFailure("missing_key")
 
 
 @contextmanager

@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -12,13 +11,11 @@ from typing import NoReturn
 
 from .config import DEFAULT_PROFILE, load_profile
 from .core import Result, run_task
-from .demo import DemoProvider
 from .harness import Session
 from .memory import MemoryErrorLocal
-from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG, logging_session
-from .providers import Provider
-from .runtime import open_session
+from .providers import ProviderFailure
+from .runtime import open_session, provider_for
 
 _ERRORS = {
     "web_unavailable": "Поиск недоступен. Проверьте tavily-search и доступ к Tavily.",
@@ -45,6 +42,7 @@ _ERRORS = {
     "tool_error": "Ошибка выполнения инструмента.",
     "provider_error": "Ошибка обращения к модели.",
     "invalid_response": "Некорректный ответ модели.",
+    "budget_limit": "Исчерпан общий бюджет запросов или действий.",
     "context_limit": "Контекст переполнен. Сократите ввод или увеличьте limits.context_chars.",
     "output_limit": "Достигнут лимит генерации. Сократите запрос или увеличьте model.max_tokens.",
 }
@@ -103,19 +101,11 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
         return Result("memory_error", None, 0, 0, 0)
     if local is not None:
         return Result("ok", local, 0, 0, 0)
-    provider: Provider = DemoProvider()
-    if session.profile.provider == "nvidia":
-        key = os.environ.get("NVIDIA_API_KEY", "").strip()
-        if not key:
-            LOG.warning("missing_key")
-            return Result("missing_key", None, 0, 0, 0)
-        provider = NVIDIAProvider(key)
-    elif session.profile.provider == "openai_compatible":
-        remote = compatible_provider(session.profile.model)
-        if remote is None:
-            LOG.warning("missing_key")
-            return Result("missing_key", None, 0, 0, 0)
-        provider = remote
+    try:
+        provider = provider_for(session.profile)
+    except ProviderFailure as exc:
+        LOG.warning("missing_key")
+        return Result(exc.status, None, 0, 0, 0)
     return run_task(task, session, provider)
 
 
@@ -126,6 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         chat = bool(argv and argv[0] == "chat" and not json_mode)
         with logging_session(json_mode, chat=chat):
+            if argv and argv[0] == "probe":
+                from .probe import probe_main
+
+                return probe_main(argv[1:])
             if chat:
                 from .chat import chat_main
 

@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
+from .budget import Budget
 from .harness import Session
 from .hooks import Approval, Cached, Deny, FinishTools, TaskContext
 from .observability import LOG
@@ -37,10 +38,13 @@ def run_task(
     provider: Provider,
     *,
     approve: Approval | None = None,
+    budget: Budget | None = None,
 ) -> Result:
     limits = session.profile.limits
     started = time.monotonic()
-    ctx = TaskContext(question.strip(), started, started + limits.timeout_seconds)
+    budget = budget or Budget(limits.max_steps, limits.max_tool_calls)
+    deadline = min(started + limits.timeout_seconds, budget.deadline)
+    ctx = TaskContext(question.strip(), started, deadline)
     repairs = 0
     phase = "hook"
 
@@ -118,10 +122,12 @@ def run_task(
             phase = "tool"
             LOG.debug("tool_call", extra={"tool_calls": ctx.tool_calls + 1})
             timeout = remaining()
+            budget.reserve(tool=True)
             ctx.tool_calls += 1
             try:
                 text = tool.execute(call.arguments, timeout)
             except InvalidArguments:
+                budget.refund_tool()
                 ctx.tool_calls -= 1
                 raise
             ctx.tool_ms = (timeout - remaining()) * 1000
@@ -154,6 +160,7 @@ def run_task(
                 request = session.request(ctx)
                 phase = "provider"
                 timeout = remaining()
+                budget.reserve()
                 ctx.step += 1
                 ctx.start_attempt()
                 LOG.debug("provider_call", extra={"steps": ctx.step})
