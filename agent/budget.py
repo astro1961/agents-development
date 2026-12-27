@@ -38,6 +38,9 @@ class Budget:
         step_reserved: bool = False,
         task_charged: int | None = None,
     ) -> tuple[Request, int]:
+        # Pre-compute payload byte estimate outside the shared lock to avoid blocking peers.
+        body = payload(request) if (self.token_cap or limit) else None
+        initial_estimate = len(json.dumps(body, ensure_ascii=False).encode()) if body else 0
         with self._lock:
             if self._stopped:
                 raise ProviderFailure(self._stopped)
@@ -52,8 +55,8 @@ class Budget:
             reserved = 0
             if remaining_caps:
                 # shortcut: conservative byte estimate, use the model tokenizer when available.
-                body = payload(request)
-                estimate = len(json.dumps(body, ensure_ascii=False).encode())
+                assert body is not None
+                estimate = initial_estimate
                 remaining = min(remaining_caps)
                 if request.history and not request.require_history and estimate >= remaining:
                     # Two JSON brackets cost as much as the separator after a pair.

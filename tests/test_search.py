@@ -84,3 +84,14 @@ class SearchTests(unittest.TestCase):
         (self.memory.notes / "broken.md").write_bytes(b"\xff\xfe\x00")
         (self.memory.notes / "huge.md").write_text("x" * 40000)
         self.assertIn("согласованы", self.memory.search({"query": "согласованы"}, 2))
+
+    def test_in_memory_cache_reuses_unchanged_and_invalidates_on_change(self) -> None:
+        note = self.memory.notes / "cached.md"
+        note.write_text("Проект Кеширование готов")
+        self.assertIn("Кеширование", self.memory.search({"query": "кешир"}, 2))
+        with patch("agent.search.read_md", side_effect=AssertionError("must hit cache")):
+            self.assertIn("Кеширование", self.memory.search({"query": "готов"}, 2))
+        # Modifying file content invalidates the cache immediately.
+        note.write_text("Новый текст заметок")
+        self.assertIn("Новый", self.memory.search({"query": "новый"}, 2))
+        self.assertFalse(list(self.home.rglob("*.db")))

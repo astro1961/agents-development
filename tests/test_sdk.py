@@ -260,7 +260,40 @@ class ServiceTests(unittest.TestCase):
             row = db.execute(
                 "SELECT status, tokens FROM tasks WHERE tenant='a' AND request_id='inflight'"
             ).fetchone()
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+            daily = db.execute(
+                "SELECT requests, tokens FROM daily_usage WHERE tenant='a'"
+            ).fetchone()
         self.assertEqual(row, ("aborted", 77))
+        self.assertEqual(mode.lower(), "wal")
+        self.assertGreaterEqual(daily[0], 3)
+
+        # Backfill migration: pre-existing tasks DB without daily_usage populates counters cleanly.
+        legacy_root = self.root / "legacy"
+        legacy_svc = legacy_root / "agent-service"
+        legacy_svc.mkdir(parents=True, mode=0o700)
+        legacy_db = legacy_svc / "audit.sqlite3"
+        with closing(sqlite3.connect(legacy_db)) as db:
+            db.execute("""CREATE TABLE tasks (
+                tenant TEXT, request_id TEXT, subject TEXT, profile TEXT, day TEXT,
+                status TEXT, steps INTEGER, calls INTEGER, tokens INTEGER, duration_ms INTEGER,
+                PRIMARY KEY (tenant,request_id))""")
+            db.execute(
+                "INSERT INTO tasks VALUES ('a','old1','u','math','2026-12-27','ok',2,1,500,10)"
+            )
+            db.commit()
+        os.chmod(legacy_db, 0o600)
+        with (
+            patch("agent.sdk._day", return_value="2026-12-27"),
+            AgentService(
+                legacy_root,
+                authenticate=self.clients.get,
+                profiles={"math": load_profile()},
+                quotas={"a": Quota(10, 40, 20, 60000)},
+            ) as migrated,
+        ):
+            self.assertEqual(migrated.usage("first-credential")["tokens"], 500)
+            self.assertEqual(migrated.usage("first-credential")["requests"], 1)
 
     def test_wsgi_contract(self) -> None:
         payload = {"profile": "math", "request_id": "new", "question": "4+2"}

@@ -106,3 +106,9 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(result.answer, "22")
         self.assertIn("trace_write_failed", log.output[0])
         self.assertFalse(list(self.runs.glob("*/trajectory.json")))
+
+    def test_trace_retention_prunes_oldest_runs(self) -> None:
+        with patch.dict(os.environ, AGENT_TRACE_MAX_RUNS="2"), open_session(self.profile) as sess:
+            for q in ("1+1", "2+2", "3+3", "4+4"):
+                run_task(q, sess, DemoProvider())
+        self.assertEqual(len(list(self.runs.glob("*/trajectory.json"))), 2)

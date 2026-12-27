@@ -3,10 +3,17 @@
 import json
 import re
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from http.client import (
+    BadStatusLine,
+    HTTPConnection,
+    HTTPResponse,
+    HTTPSConnection,
+    RemoteDisconnected,
+)
 from typing import Any
 
 from .config import DEFAULT_MODEL, Model, endpoint
@@ -44,7 +51,10 @@ def _tool_messages(request: Request) -> list[dict[str, Any]]:
             actions: list[dict[str, Any]] = []
             # Workers AI requires a string even for a tool-only assistant message.
             messages.append({"role": "assistant", "content": "", "tool_calls": actions})
-        function = {"name": call.name, "arguments": json.dumps(dict(call.arguments))}
+        function = {
+            "name": call.name,
+            "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
+        }
         actions.append({"id": identifier, "type": "function", "function": function})
         messages.append({"role": "tool", "tool_call_id": identifier, "content": item.result})
     return messages
@@ -377,6 +387,21 @@ class OpenAICompatibleProvider:
         self.url = endpoint(base_url)
         self._key = key
         self.emit = emit
+        self._local = threading.local()
+
+    def __copy__(self) -> "OpenAICompatibleProvider":
+        copied = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
+        copied.url = self.url
+        copied._key = self._key
+        copied.emit = self.emit
+        copied._local = threading.local()
+        return copied
+
+    def close(self) -> None:
+        conn: HTTPConnection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            self._local.conn = None
+            conn.close()
 
     def complete(self, request: Request, *, timeout: float) -> ModelResponse:
         start = time.monotonic()
@@ -384,24 +409,51 @@ class OpenAICompatibleProvider:
             raise TimeoutError
         deadline = start + timeout
         transport = HTTPSConnection if self.url.scheme == "https" else HTTPConnection
-        conn = transport(self.url.netloc, timeout=timeout)
         headers = {"Content-Type": "application/json"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
+        path = self.url.path.rstrip("/") + "/chat/completions"
+        body = payload(request)
+        if self.emit:
+            body.update(stream=True, stream_options={"include_usage": True})
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         status = 0
         LOG.info("model_request")
-        try:
-            body = payload(request)
-            if self.emit:
-                body.update(stream=True, stream_options={"include_usage": True})
-            conn.request(
-                "POST",
-                self.url.path.rstrip("/") + "/chat/completions",
-                json.dumps(body).encode(),
-                headers,
-            )
+        cached: HTTPConnection | None = getattr(self._local, "conn", None)
+        reused = (
+            cached is not None
+            and type(cached) is transport
+            and isinstance(cached, HTTPConnection)
+            and cached.sock is not None
+        )
+        if reused:
+            assert cached is not None
+            self._local.conn = None
+            conn = cached
+            conn.timeout = timeout
             _set_timeout(conn.sock, deadline)
-            response = conn.getresponse()
+        else:
+            if cached is not None:
+                self._local.conn = None
+                cached.close()
+            conn = transport(self.url.netloc, timeout=timeout)
+        keep_alive = False
+        try:
+            try:
+                conn.request("POST", path, encoded, headers)
+                _set_timeout(conn.sock, deadline)
+                response = conn.getresponse()
+            except (RemoteDisconnected, ConnectionResetError, BrokenPipeError, BadStatusLine):
+                if not reused:
+                    raise
+                conn.close()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError from None
+                conn = transport(self.url.netloc, timeout=remaining)
+                conn.request("POST", path, encoded, headers)
+                _set_timeout(conn.sock, deadline)
+                response = conn.getresponse()
             status = response.status
             if status in (401, 403):
                 raise ProviderFailure("auth_error")
@@ -413,17 +465,28 @@ class OpenAICompatibleProvider:
                 raise ProviderFailure("provider_error")
             workers_ai = self.url.hostname == "api.cloudflare.com"
             if self.emit:
-                return read_stream(
+                result = read_stream(
                     response,
                     self.emit,
                     deadline,
                     workers_ai=workers_ai,
                     sock=conn.sock,
                 )
-            raw = _read_body(response, conn.sock, deadline)
-            return decode(raw, workers_ai=workers_ai)
+            else:
+                raw = _read_body(response, conn.sock, deadline)
+                result = decode(raw, workers_ai=workers_ai)
+            keep_alive = (
+                isinstance(conn, HTTPConnection)
+                and isinstance(response, HTTPResponse)
+                and not response.will_close
+                and conn.sock is not None
+            )
+            return result
         finally:
-            conn.close()
+            if keep_alive:
+                self._local.conn = conn
+            else:
+                conn.close()
             LOG.info(
                 "model_finished",
                 extra={"status": status, "duration_ms": int((time.monotonic() - start) * 1000)},

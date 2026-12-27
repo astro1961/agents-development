@@ -80,12 +80,10 @@ def _running(db: sqlite3.Connection, tenant: str) -> int:
 
 def _usage(db: sqlite3.Connection, tenant: str, day: str) -> dict[str, int]:
     row = db.execute(
-        """SELECT count(*),coalesce(sum(steps),0),coalesce(sum(calls),0),
-        coalesce(sum(tokens),0),coalesce(sum(status NOT IN ('running','ok')),0)
-        FROM tasks WHERE tenant=? AND day=?""",
+        "SELECT requests, steps, calls, tokens, failed FROM daily_usage WHERE tenant=? AND day=?",
         (tenant, day),
     ).fetchone()
-    requests, steps, calls, tokens, failed = row
+    requests, steps, calls, tokens, failed = row if row else (0, 0, 0, 0, 0)
     return {
         "requests": requests,
         "steps": steps,
@@ -124,12 +122,62 @@ class AgentService:
             private_dir(self.root / "tenants")
             self._prepare_db()
             with self._db() as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
                 db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                     tenant TEXT, request_id TEXT, subject TEXT, profile TEXT, day TEXT,
                     status TEXT, steps INTEGER, calls INTEGER, tokens INTEGER, duration_ms INTEGER,
                     PRIMARY KEY (tenant,request_id))""")
                 db.execute("CREATE INDEX IF NOT EXISTS daily ON tasks(tenant,day)")
                 db.execute("CREATE INDEX IF NOT EXISTS active_tasks ON tasks(tenant,status)")
+                db.execute("""CREATE TABLE IF NOT EXISTS daily_usage (
+                    tenant TEXT NOT NULL, day TEXT NOT NULL,
+                    requests INTEGER NOT NULL, steps INTEGER NOT NULL, calls INTEGER NOT NULL,
+                    tokens INTEGER NOT NULL, failed INTEGER NOT NULL,
+                    PRIMARY KEY (tenant, day))""")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS tasks_ai AFTER INSERT ON tasks BEGIN
+                    INSERT INTO daily_usage (tenant, day, requests, steps, calls, tokens, failed)
+                    VALUES (
+                        NEW.tenant, NEW.day, 1, NEW.steps, NEW.calls, NEW.tokens,
+                        CASE WHEN NEW.status NOT IN ('running','ok') THEN 1 ELSE 0 END
+                    )
+                    ON CONFLICT(tenant, day) DO UPDATE SET
+                        requests = requests + 1,
+                        steps = steps + excluded.steps,
+                        calls = calls + excluded.calls,
+                        tokens = tokens + excluded.tokens,
+                        failed = failed + excluded.failed;
+                END""")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS tasks_au AFTER UPDATE ON tasks BEGIN
+                    UPDATE daily_usage SET
+                        steps = steps + (NEW.steps - OLD.steps),
+                        calls = calls + (NEW.calls - OLD.calls),
+                        tokens = tokens + (NEW.tokens - OLD.tokens),
+                        failed = failed
+                            + (CASE WHEN NEW.status NOT IN ('running','ok') THEN 1 ELSE 0 END)
+                            - (CASE WHEN OLD.status NOT IN ('running','ok') THEN 1 ELSE 0 END)
+                    WHERE tenant = NEW.tenant AND day = NEW.day;
+                END""")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS tasks_ad AFTER DELETE ON tasks BEGIN
+                    UPDATE daily_usage SET
+                        requests = requests - 1,
+                        steps = steps - OLD.steps,
+                        calls = calls - OLD.calls,
+                        tokens = tokens - OLD.tokens,
+                        failed = failed
+                            - (CASE WHEN OLD.status NOT IN ('running','ok') THEN 1 ELSE 0 END)
+                    WHERE tenant = OLD.tenant AND day = OLD.day;
+                END""")
+                # Backfill daily_usage once if opening a pre-existing database without counters.
+                if (
+                    db.execute("SELECT 1 FROM daily_usage LIMIT 1").fetchone() is None
+                    and db.execute("SELECT 1 FROM tasks LIMIT 1").fetchone() is not None
+                ):
+                    db.execute("""INSERT INTO daily_usage
+                        SELECT tenant, day, count(*), coalesce(sum(steps),0),
+                               coalesce(sum(calls),0), coalesce(sum(tokens),0),
+                               coalesce(sum(status NOT IN ('running','ok')),0)
+                        FROM tasks GROUP BY tenant, day""")
             LOG.info("service_started", extra={"rows": len(self.profiles)})
             self._stack = stack.pop_all()
         return self

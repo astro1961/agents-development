@@ -1,7 +1,10 @@
 """Opt-in private trajectories. Only known metadata crosses the disk boundary."""
 
 import json
+import os
+import shutil
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -15,6 +18,23 @@ if TYPE_CHECKING:
     from .core import Result
 
 _TOKENS = {"prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"}
+_DEFAULT_MAX_RUNS = 200
+
+
+def _max_runs() -> int:
+    raw = os.environ.get("AGENT_TRACE_MAX_RUNS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return _DEFAULT_MAX_RUNS
+
+
+def _prune_runs(runs: Path, limit: int) -> None:
+    entries = [p for p in runs.iterdir() if not p.is_symlink() and p.is_dir()]
+    if len(entries) <= limit:
+        return
+    entries.sort(key=lambda p: p.lstat().st_mtime_ns, reverse=True)
+    for stale in entries[limit:]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def _counts(usage: dict[str, int]) -> dict[str, int]:
@@ -98,6 +118,7 @@ class TraceHook(Hook):
             runs = private_dir(profile_path(self.profile_id) / "runs")
             directory = private_dir(runs / trace_id)
             write_md(directory / "trajectory.json", json.dumps(self.last, indent=2) + "\n")
+            _prune_runs(runs, _max_runs())
         except (OSError, MemoryErrorLocal):
             LOG.warning("trace_write_failed")
             return

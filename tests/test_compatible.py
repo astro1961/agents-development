@@ -346,3 +346,56 @@ api_key_env="TEST_PROVIDER_API_KEY"
             with self.assertRaises(TimeoutError):
                 OpenAICompatibleProvider(url, emit=emit).complete(req, timeout=0.25)
             self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_keep_alive_reuses_connection_and_utf8_cyrillic_not_escaped(self) -> None:
+        raw_bodies: list[bytes] = []
+        handled: list[int] = []
+
+        from socket import socket
+        from typing import Any
+
+        class KeepAliveServer(HTTPServer):
+            def __init__(
+                self, addr: tuple[str, int], handler: type[BaseHTTPRequestHandler]
+            ) -> None:
+                super().__init__(addr, handler)
+                self.accepts = 0
+
+            def get_request(self) -> tuple[socket, Any]:
+                self.accepts += 1
+                return super().get_request()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                raw_bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                handled.append(1)
+                reply = json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": "Привет"}}]}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(reply)
+
+        server = self.enterContext(KeepAliveServer(("127.0.0.1", 0), Handler))
+        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        client = OpenAICompatibleProvider(f"http://127.0.0.1:{server.server_port}/v1")
+        req = Request("инструкция", (), "Привет мир", (), ())
+        try:
+            self.assertEqual(client.complete(req, timeout=2).decision, Answer("Привет"))
+            self.assertEqual(client.complete(req, timeout=2).decision, Answer("Привет"))
+        finally:
+            client.close()
+        self.assertEqual(len(handled), 2)
+        self.assertEqual(server.accepts, 1)
+        self.assertIn("Привет мир".encode(), raw_bodies[0])
+        self.assertNotIn(b"\\u041f", raw_bodies[0])

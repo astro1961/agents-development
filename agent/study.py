@@ -367,6 +367,9 @@ def study_main(argv: Sequence[str]) -> int:
     ):
         raise ValueError("Invalid study parameters")
     document = read_md(args.document, 64000) if args.document else ""
+    scores_data: dict[str, object] | None = (
+        json.loads(read_md(args.scores, 4000000)) if "auto" in strategies and args.scores else None
+    )
     budget = Budget(args.steps, args.calls, monotonic() + args.timeout, tokens=args.tokens)
     stronger = load_profile(args.escalate) if args.escalate else None
     groups = [[i] for i in range(len(profiles))] if args.compare_profiles else []
@@ -382,7 +385,11 @@ def study_main(argv: Sequence[str]) -> int:
                 continue
             for _ in range(args.repeat):
                 name = (
-                    choose(args.scores, args.question, budget.steps)
+                    choose(
+                        scores_data if scores_data is not None else args.scores,
+                        args.question,
+                        budget.steps,
+                    )
                     if strategy == "auto"
                     else strategy
                 )

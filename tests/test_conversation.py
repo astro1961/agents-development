@@ -115,6 +115,14 @@ class ConversationTests(unittest.TestCase):
         reopened.local("/resume")
         self.assertEqual(reopened.history_size, 2)
         self.assertEqual(reopened.request("next").history[0].question, "строка1\nстрока2\nстрока3")
+        # Stat-cached revision matches without re-reading disk and detects external edits.
+        assert reopened.archive
+        rev1 = reopened.archive.revision
+        with patch("agent.conversation._read_raw", side_effect=AssertionError("must hit stat")):
+            self.assertEqual(reopened.archive.revision, rev1)
+        (reopened.archive.path / f"{reopened.archive.id}.md").write_text("# Диалог\n\nизменено\n")
+        with self.assertRaises(MemoryErrorLocal):
+            _ = reopened.archive.revision
 
     def test_failed_task_commands_and_private_mode_do_not_save(self) -> None:
         session = self.chat()

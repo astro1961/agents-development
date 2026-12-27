@@ -1,6 +1,9 @@
 """Recent turns and an extractive digest are independent of the optional transcript."""
 
+import errno
+import os
 import re
+import stat
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -111,6 +114,34 @@ def _unblock(block: str) -> str:
     return "\n".join(line[4:] for line in lines)
 
 
+def _stat_key(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def _read_raw(path: Path, limit: int) -> tuple[str, tuple[int, int, int, int] | None]:
+    """Read an existing archive file without re-running SECRET scan for equality checks."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "", None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MemoryErrorLocal("Ссылки в каталоге профиля запрещены.") from None
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise MemoryErrorLocal("Нужен обычный файл Markdown.")
+        data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise MemoryErrorLocal("Проверьте размер и содержимое файла профиля.")
+        return data, _stat_key(info)
+
+
+def _format_turn(turn: Turn) -> str:
+    return f"\n\n## Вопрос\n\n{_block(turn.question)}\n\n## Ответ\n\n{_block(turn.answer)}"
+
+
 class Archive:
     """One chat transcript. A stale writer must never overwrite another terminal."""
 
@@ -124,14 +155,43 @@ class Archive:
         self.id = ""
         self.turns: list[Turn] = []
         self._saved = ""
+        self._saved_hash = sha256(b"").hexdigest()
+        self._saved_stat: tuple[int, int, int, int] | None = None
         self._cut = 0
         self.warning = ""
 
+    def _record_saved(self, path: Path, data: str) -> None:
+        self._saved = data
+        self._saved_hash = sha256(data.encode()).hexdigest()
+        try:
+            info = path.lstat()
+            self._saved_stat = (
+                _stat_key(info) if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+            )
+        except OSError:
+            self._saved_stat = None
+
     @property
     def revision(self) -> str:
-        if self.id and read_md(self.path / f"{self.id}.md", _MAX_CHARS) != self._saved:
+        if not self.id:
+            return self._saved_hash
+        path = self.path / f"{self.id}.md"
+        try:
+            info = path.lstat()
+            if (
+                self._saved_stat is not None
+                and stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and _stat_key(info) == self._saved_stat
+            ):
+                return self._saved_hash
+        except OSError:
+            pass
+        disk, key = _read_raw(path, _MAX_CHARS)
+        if disk != self._saved:
             raise MemoryErrorLocal("Диалог изменён в другом терминале.")
-        return sha256(self._saved.encode()).hexdigest()
+        self._saved_stat = key
+        return self._saved_hash
 
     def _latest(self) -> list[Path]:
         if self.path.is_symlink():
@@ -189,7 +249,8 @@ class Archive:
             if cut and i == cut + 1 and limits.history_chars:
                 history.compact()
         self.reset()
-        self.id, self.turns, self._saved, self._cut = name, turns, data, cut
+        self.id, self.turns, self._cut = name, turns, cut
+        self._record_saved(self.path / f"{name}.md", data)
         LOG.info("archive_resumed", extra={"rows": len(turns)})
         return history
 
@@ -204,22 +265,27 @@ class Archive:
             self._cut = len(self.turns) - 1
         if not self.id:
             self.id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]
-        data = f"# Диалог\n\nСжато вручную до пары {self._cut}"
-        data += (
-            "".join(
-                f"\n\n## Вопрос\n\n{_block(t.question)}\n\n## Ответ\n\n{_block(t.answer)}"
-                for t in self.turns
-            )
-            + "\n"
-        )
+        header = f"# Диалог\n\nСжато вручную до пары {self._cut}"
+        if turn and self._saved:
+            chunk = _format_turn(turn)
+            check_text = chunk
+            data = self._saved[:-1] + chunk + "\n"
+        elif not turn and self._saved:
+            _, sep, rest = self._saved.partition("\n\n## Вопрос\n\n")
+            data = f"{header}{sep}{rest}" if sep else header + "\n"
+            check_text = ""
+        else:
+            data = header + "".join(_format_turn(t) for t in self.turns) + "\n"
+            check_text = data
         path = self.path / f"{self.id}.md"
         try:
             if len(data) > _MAX_CHARS or len(self.turns) > _MAX_TURNS:
                 raise MemoryErrorLocal("Достигнут предел файла.")
-            if has_secret(data):
+            if check_text and has_secret(check_text):
                 raise MemoryErrorLocal("Обнаружен возможный секрет.")
             with locked(self.path):
-                if read_md(path, _MAX_CHARS) != self._saved:
+                disk, _ = _read_raw(path, _MAX_CHARS)
+                if disk != self._saved:
                     raise MemoryErrorLocal("Файл изменён в другой сессии.")
                 write_md(path, data)
         except (OSError, ValueError) as exc:
@@ -228,7 +294,7 @@ class Archive:
             self.warning = f"{reason} Изменения не сохранены. До /new или /resume запись отключена."
             LOG.warning("archive_write_failed")
             return
-        self._saved = data
+        self._record_saved(path, data)
         LOG.info("archive_saved", extra={"rows": len(self.turns)})
 
     def rewrite(self, turns: list[Turn]) -> None:
@@ -242,7 +308,8 @@ class Archive:
         path = self.path / f"{self.id}.md"
         try:
             with locked(self.path):
-                if read_md(path, _MAX_CHARS) != self._saved:
+                disk, _ = _read_raw(path, _MAX_CHARS)
+                if disk != self._saved:
                     raise MemoryErrorLocal("Файл изменён в другой сессии.")
                 if not turns:
                     path.unlink(missing_ok=True)
@@ -250,12 +317,9 @@ class Archive:
                     LOG.info("archive_saved", extra={"rows": 0})
                     return
                 cut = min(self._cut, len(turns) - 1)
-                data = f"# Диалог\n\nСжато вручную до пары {cut}"
-                data += (
-                    "".join(
-                        f"\n\n## Вопрос\n\n{_block(t.question)}\n\n## Ответ\n\n{_block(t.answer)}"
-                        for t in turns
-                    )
+                data = (
+                    f"# Диалог\n\nСжато вручную до пары {cut}"
+                    + "".join(_format_turn(t) for t in turns)
                     + "\n"
                 )
                 if len(data) > _MAX_CHARS or len(turns) > _MAX_TURNS:
@@ -271,5 +335,5 @@ class Archive:
             return
         self.turns = list(turns)
         self._cut = cut
-        self._saved = data
+        self._record_saved(path, data)
         LOG.info("archive_saved", extra={"rows": len(self.turns)})

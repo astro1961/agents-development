@@ -124,7 +124,12 @@ def excerpt(value: object, question: str, limit: int) -> str:
     text = _clean(value[:500_000], 500_000)
     if len(text) <= limit or limit < 600:
         return text[:limit]
-    words = set(re.findall(r"\w{4,}", question.casefold())) - {"search", "https", "ответь", "найди"}
+    words = sorted(
+        set(re.findall(r"\w{4,}", question[:2000].casefold()))
+        - {"search", "https", "ответь", "найди"},
+        key=len,
+        reverse=True,
+    )[:64]
     if not words:
         return text[:limit]
     width = min(1100, limit - 10)
