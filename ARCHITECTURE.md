@@ -28,6 +28,7 @@ flowchart TD
     Walkthrough["make demo · четыре команды"] --> Chat
     CLI -->|chat| Chat["chat.chat_main"]
     Chat --> Runtime["runtime.open_session"]
+    Chat -->|--recover| Recovery["recovery.Recovery · временный снимок"] --> Hooks
     CLI --> Runtime
     WSGI["api.API · HTTP v1"] --> SDK["sdk.AgentService"]
     SDK --> Auth["Проверка Grant на хосте"]

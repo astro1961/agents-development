@@ -2,6 +2,7 @@
 
 import re
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -114,6 +115,12 @@ class Archive:
         self._saved = ""
         self._cut = 0
         self.warning = ""
+
+    @property
+    def revision(self) -> str:
+        if self.id and read_md(self.path / f"{self.id}.md", _MAX_CHARS) != self._saved:
+            raise MemoryErrorLocal("Диалог изменён в другом терминале.")
+        return sha256(self._saved.encode()).hexdigest()
 
     def _latest(self) -> list[Path]:
         if self.path.is_symlink():

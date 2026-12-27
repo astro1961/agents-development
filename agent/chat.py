@@ -31,6 +31,7 @@ from .memory import MemoryErrorLocal
 from .nvidia import NVIDIAProvider, compatible_provider
 from .observability import LOG
 from .providers import Observation, Provider, Request
+from .recovery import Recovery
 from .runtime import open_session
 from .tools import ToolCall
 
@@ -110,12 +111,21 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", type=Path, default=Path(__file__).with_name("nvidia.toml"))
     mode.add_argument("--demo", action="store_true", help="локальный показ")
+    parser.add_argument("--recover", action="store_true", help="сохранять прерванные запросы")
     args = parser.parse_args(argv)
     if args.demo:
         args.profile = DEMO_PROFILE
     with ExitStack() as stack:
         try:
             session = stack.enter_context(open_session(load_profile(args.profile), chat=True))
+            if args.recover and not session.archive:
+                print("Для --recover нужен профиль с sessions = true.", file=sys.stderr)
+                return 1
+            recovery = (
+                Recovery(session.archive, session.profile)
+                if args.recover and session.archive
+                else None
+            )
         except MemoryErrorLocal:
             LOG.error("memory_open_failed")
             print(errors["memory_error"], file=sys.stderr)
@@ -124,16 +134,31 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             LOG.error("profile_failed")
             print(errors["config_error"], file=sys.stderr)
             return 1
-        return chat_loop(session, errors, demo=args.demo)
+        return chat_loop(session, errors, demo=args.demo, recovery=recovery)
 
 
-def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -> int:
+def chat_loop(
+    session: Session,
+    errors: dict[str, str],
+    *,
+    demo: bool = False,
+    recovery: Recovery | None = None,
+) -> int:
     profile = session.profile
     cloud = profile.provider != "demo"
     model = profile.model.name if cloud else "DemoProvider"
     commands = COMMANDS.copy()
     for capability in session.capabilities.values():
         commands.update(capability.commands)
+    if recovery:
+        commands.update(
+            {
+                "/pending": "прерванные задачи",
+                "/continue": "продолжить задачу по ID",
+                "/discard": "удалить снимок по ID",
+            }
+        )
+        print("Восстановление включено · /pending   /continue ID   /discard ID")
     if session.archive:
         commands.update(SESSION_COMMANDS)
     if profile.limits.history_chars:
@@ -290,7 +315,17 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
         if not line:
             continue
         try:
+            command, _, arg = line.partition(" ")
+            if recovery and command == "/pending":
+                print(recovery.listing())
+                continue
+            if recovery and command == "/discard":
+                print(recovery.restore(arg.strip(), discard=True))
+                continue
             local = session.local(line)
+        except OSError:
+            print(errors["memory_error"])
+            continue
         except MemoryErrorLocal as exc:
             print(str(exc))
             continue
@@ -341,10 +376,14 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
                         f"  Рассуждения по данным API · символов: {stats.reasoning_chars or '—'}"
                         f" · токенов: {stats.reasoning_tokens or '—'}"
                     )
-        elif line.startswith("/") and not any(
-            line.startswith(cmd + " ")
-            for cap in session.capabilities.values()
-            for cmd in cap.task_commands
+        elif (
+            line.startswith("/")
+            and not (recovery and command == "/continue")
+            and not any(
+                line.startswith(cmd + " ")
+                for cap in session.capabilities.values()
+                for cmd in cap.task_commands
+            )
         ):
             for name, desc in commands.items():
                 print(f"  {name:8}  {desc}")
@@ -353,7 +392,15 @@ def chat_loop(session: Session, errors: dict[str, str], *, demo: bool = False) -
             writing = False
             measured = stats.measured
             entries = session.hooks.entries
-            session.hooks.entries = (*entries, display)
+            if recovery and command == "/continue":
+                try:
+                    line = recovery.restore(arg.strip())
+                except MemoryErrorLocal as exc:
+                    print(str(exc))
+                    continue
+            session.hooks.entries = (
+                (*entries, display, recovery) if recovery else (*entries, display)
+            )
             try:
                 result = run_task(line, session, provider, approve=approve if tty else None)
             finally:
