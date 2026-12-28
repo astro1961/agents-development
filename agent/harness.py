@@ -1,17 +1,25 @@
 """Bind profile permissions, memory and current task evidence to one session."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .capabilities import Capability
 from .config import Model, Profile
 from .conversation import Archive, History
-from .hooks import Hook, Hooks, TaskContext
+from .hooks import ActionRecord, Hook, Hooks, TaskContext
 from .observability import LOG
 from .policies import ApprovalHook, DateHook, LanguageHook, PolicyGate, Telemetry
 from .providers import Observation, Request, Turn
 from .storage import MemoryErrorLocal
 from .tools import Registry, Tool, ToolCall, ToolSpec
+
+
+@dataclass(frozen=True)
+class InterruptedTask:
+    question: str
+    status: str
+    observations: tuple[Observation, ...]
+    actions: tuple[ActionRecord, ...] = ()
 
 
 class Session:
@@ -29,6 +37,7 @@ class Session:
         self._tools = registry.allowed(profile.tools)
         self._history = History(profile.limits)
         self.last_context_chars = 0
+        self.interrupted: InterruptedTask | None = None
         self.archive = archive
         self.capabilities = dict(capabilities or {})
         # Preserve the Python accessors used by clients of the original three toolsets.
@@ -90,6 +99,7 @@ class Session:
     def clear_history(self) -> None:
         self._history = History(self.profile.limits)
         self.last_context_chars = 0
+        self.interrupted = None
         if self.archive:
             self.archive.reset(private=not self.archive.enabled)
 
@@ -98,6 +108,7 @@ class Session:
             capability.reset()
         self._history = History(self.profile.limits)
         self.last_context_chars = 0
+        self.interrupted = None
         if self.archive:
             self.archive.reset(private=private)
         self.hooks.on_session_reset()
@@ -128,6 +139,7 @@ class Session:
                 capability.reset()
             self._history = self.archive.resume(arg, self.profile.limits)
             self.last_context_chars = 0
+            self.interrupted = None
             self.hooks.on_session_reset()
             if self.archive.turns:
                 self.hooks.on_history_restored()

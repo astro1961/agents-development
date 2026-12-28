@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .budget import Budget
-from .harness import Session
+from .harness import InterruptedTask, Session
 from .hooks import ActionRecord, Approval, Cached, Deny, FinishTools, TaskContext
 from .observability import LOG, public_status, safe
 from .providers import (
@@ -74,6 +74,7 @@ def run_task(
     *,
     approve: Approval | None = None,
     budget: Budget | None = None,
+    initial_observations: tuple[Observation, ...] = (),
 ) -> Result:
     limits = session.profile.limits
     started = time.monotonic()
@@ -84,7 +85,7 @@ def run_task(
     parent = active.get(None)
     if parent:
         deadline = min(deadline, parent.ctx.deadline)
-    ctx = TaskContext(question.strip(), started, deadline)
+    ctx = TaskContext(question.strip(), started, deadline, observations=initial_observations)
     execution = Execution(session, ctx, provider, budget)
     repairs = 0
     phase = "hook"
@@ -119,7 +120,22 @@ def run_task(
         )
         if session.archive and not session.archive.enabled:
             ctx.flags.add("private")
-        if status != "ok":
+        if status == "ok":
+            session.interrupted = None
+        else:
+            interrupted_statuses = {
+                "output_limit",
+                "step_limit",
+                "tool_limit",
+                "no_progress",
+                "timeout",
+                "budget_limit",
+                "cancelled",
+            }
+            if status in interrupted_statuses and ctx.observations:
+                session.interrupted = InterruptedTask(
+                    question, status, ctx.observations, tuple(ctx.actions)
+                )
             succeeded = [
                 _mutation_target(a.call)[1] for a in ctx.actions if a.mutating and a.status == "ok"
             ]
@@ -129,18 +145,7 @@ def run_task(
                     f"Выполненные изменения: {', '.join(dict.fromkeys(succeeded))}.]"
                 )
                 session.remember(question, note)
-            elif (
-                status
-                in {
-                    "step_limit",
-                    "tool_limit",
-                    "no_progress",
-                    "timeout",
-                    "budget_limit",
-                    "output_limit",
-                }
-                and ctx.actions
-            ):
+            elif status in interrupted_statuses and ctx.actions:
                 items: list[str] = []
                 for act in ctx.actions[-8:]:
                     path_arg = act.call.arguments.get("path")
@@ -328,7 +333,17 @@ def run_task(
                 if last_step_wrap:
                     ctx.final_only = True
                 request = session.request(ctx)
-                if last_step_wrap:
+                if "output_retry" in ctx.flags:
+                    request, _ = replace(
+                        request,
+                        instructions=request.instructions
+                        + "\nПредыдущий ответ превысил лимит длины генерации. "
+                        "Выдай полный, чётко структурированный и ёмкий итог по уже собранным "
+                        "данным без лишних повторов.",
+                        final_only=True,
+                        tools=(),
+                    ).fit_context(limits.context_chars)
+                elif last_step_wrap:
                     request, _ = replace(
                         request,
                         instructions=request.instructions
@@ -369,6 +384,17 @@ def run_task(
                 task_charged += budget.settle(reserved, response.usage)
                 ctx.responses.append(response)
                 if response.finish_reason == "length":
+                    if (
+                        ctx.observations
+                        and "output_retry" not in ctx.flags
+                        and ctx.total_steps < limits.max_steps
+                        and (step_reserved or budget.has_step())
+                    ):
+                        ctx.flags.add("output_retry")
+                        ctx.final_only = True
+                        LOG.warning("output_limit_retry")
+                        ctx.end_attempt("retry")
+                        continue
                     return finish("output_limit")
                 raw = response.decision
                 if not isinstance(raw, (ToolCall, ToolBatch, Answer)) or (

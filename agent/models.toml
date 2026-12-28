@@ -3,7 +3,7 @@
 [models.nvidia]
 provider = "nvidia"
 name = "nvidia/nemotron-3.5-lightning-30b-a3b"
-max_tokens = 2048
+max_tokens = 8192
 final_thinking = false
 
 [models.alibaba]
@@ -11,7 +11,7 @@ provider = "openai_compatible"
 name = "qwen-flash"
 base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 api_key_env = "ALIBABA_API_KEY"
-max_tokens = 2048
+max_tokens = 8192
 temperature = 0
 
 [models.cloudflare]
@@ -19,14 +19,14 @@ provider = "openai_compatible"
 name = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
 api_key_env = "CLOUDFLARE_API_TOKEN"
-max_tokens = 2048
+max_tokens = 8192
 temperature = 0
 
 [models.local]
 provider = "openai_compatible"
 name = "qwen3:8b"
 base_url = "http://127.0.0.1:11434/v1"
-max_tokens = 2048
+max_tokens = 4096
 temperature = 0
 thinking = false
 

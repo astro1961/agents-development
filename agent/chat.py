@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -64,6 +65,7 @@ COMMANDS = {
     "/model": "показать или переключить модель (/model имя)",
     "/think": "показать/скрыть рассуждения модели (/think on|off)",
     "/settings": "текущие сохранённые настройки чата",
+    "/continue": "продолжить прерванную задачу с опорой на уже выполненные шаги",
     "/help": "справка",
     "/exit": "выход",
 }
@@ -80,6 +82,21 @@ STYLE = Style.from_dict(
         "rule": "#3b5563",
     }
 )
+
+
+_CONTINUE_PHRASE = re.compile(
+    r"^\s*(?:продолж(?:ай|и|ить)|додела(?:й|ть)|допиш(?:и|ите)|дальше|continue|resume)"
+    r"(?:[\s,!?.:-]+(.*))?$",
+    re.IGNORECASE,
+)
+
+
+def _continuation_extra(line: str) -> str | None:
+    """Return optional refinement text when user asks to continue an interrupted task."""
+    match = _CONTINUE_PHRASE.match(line.strip())
+    if not match:
+        return None
+    return (match.group(1) or "").strip()
 
 
 def _cloud_presets() -> tuple[str, ...]:
@@ -995,9 +1012,7 @@ class _ChatApp:
         if cmd == "/stats":
             self._handle_stats()
             return "handled"
-        if not (self.recovery and command.casefold() == "/continue") and (
-            denied := self.session.rejected_command(line)
-        ):
+        if command.casefold() != "/continue" and (denied := self.session.rejected_command(line)):
             if line.startswith("/"):
                 if command.casefold() != "/help":
                     print(denied)
@@ -1013,16 +1028,47 @@ class _ChatApp:
             return "handled"
         return None
 
+    def _prepare_continuation(self, extra: str) -> tuple[str, tuple[Observation, ...]]:
+        assert self.session.interrupted is not None
+        interrupted = self.session.interrupted
+        extra_note = f"\nУточнение пользователя: {extra}" if extra else ""
+        prompt = (
+            f"{interrupted.question}{extra_note}\n"
+            f"[Предыдущая попытка прервалась ({interrupted.status}). "
+            "Все результаты инструментов выше уже собраны — не читай заново "
+            "те же фрагменты без необходимости, продолжи и заверши ответ.]"
+        )
+        print(
+            f"  Продолжаю прерванную задачу · подхвачено результатов: "
+            f"{len(interrupted.observations)}"
+        )
+        return prompt, interrupted.observations
+
     def _run_turn(self, line: str, command: str, arg: str, display: Hook) -> int | None:
         self.view.reset_turn()
         measured = self.stats.measured
         entries = self.session.hooks.entries
-        if self.recovery and command.casefold() == "/continue":
-            try:
-                line = self.recovery.restore(arg)
-            except MemoryErrorLocal as exc:
-                print(str(exc))
+        initial_observations: tuple[Observation, ...] = ()
+        is_continue_cmd = command.casefold() == "/continue"
+        if is_continue_cmd:
+            if self.recovery and (arg or self.session.interrupted is None):
+                try:
+                    line = self.recovery.restore(arg)
+                except MemoryErrorLocal as exc:
+                    if self.session.interrupted is None:
+                        print(str(exc))
+                        return None
+                    line, initial_observations = self._prepare_continuation(arg)
+            elif self.session.interrupted is not None:
+                line, initial_observations = self._prepare_continuation(arg)
+            else:
+                print("Нет прерванной задачи для продолжения.")
                 return None
+        elif (
+            self.session.interrupted is not None
+            and (extra := _continuation_extra(line)) is not None
+        ):
+            line, initial_observations = self._prepare_continuation(extra)
         self.session.hooks.entries = (
             (*entries, display, self.recovery) if self.recovery else (*entries, display)
         )
@@ -1032,6 +1078,7 @@ class _ChatApp:
                 self.session,
                 self.provider,
                 approve=self.view.approve if self.tty else None,
+                initial_observations=initial_observations,
             )
         finally:
             self.session.hooks.entries = entries
@@ -1054,6 +1101,13 @@ class _ChatApp:
                 print(
                     "  Внимание: до сбоя уже выполнены изменения: "
                     + ", ".join(self.view.completed_mutations)
+                )
+            if self.session.interrupted is not None:
+                count = len(self.session.interrupted.observations)
+                print(
+                    f"  Сохранены результаты шагов ({count}). "
+                    "Введите /continue [уточнение] или «продолжай», чтобы продолжить без "
+                    "повторного чтения."
                 )
         elif not self.view.writing:
             self.view.render_answer(result.answer)

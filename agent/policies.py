@@ -250,7 +250,11 @@ class PolicyGate(ToolPolicy):
         if (
             spec.sends_external
             and ctx.step > 0
-            and (self.session_private or "private_context" in ctx.flags)
+            and (
+                self.session_private
+                or "private_context" in ctx.flags
+                or any(s.reads_private for s in seen)
+            )
         ):
             return AskUser()
         if spec.mutating:
@@ -270,14 +274,24 @@ class PolicyGate(ToolPolicy):
         return observation.result
 
     def on_task_end(self, ctx: TaskContext, result: "Result") -> None:
-        if result.status == "ok" and (
-            "private_context" in ctx.flags
-            or any(
-                not o.error
-                and (spec := self._specs.get(o.call.name)) is not None
-                and spec.reads_private
-                for o in ctx.observations
-            )
+        has_private = "private_context" in ctx.flags or any(
+            not o.error
+            and (spec := self._specs.get(o.call.name)) is not None
+            and spec.reads_private
+            for o in ctx.observations
+        )
+        if has_private and (
+            result.status == "ok"
+            or result.status
+            in {
+                "output_limit",
+                "step_limit",
+                "tool_limit",
+                "no_progress",
+                "timeout",
+                "budget_limit",
+                "cancelled",
+            }
         ):
             self.session_private = True
 

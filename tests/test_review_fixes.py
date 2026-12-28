@@ -709,6 +709,111 @@ class Step4NavigationLargeFilesAndWrapUpTests(unittest.TestCase):
         self.assertIn("найди отчёт", follow_req.history[0].question)
         self.assertIn("no_progress", follow_req.history[0].answer)
 
+    def test_output_limit_auto_retries_with_final_only_and_higher_model_max_tokens(self) -> None:
+        from agent.config import load_models
+
+        presets = load_models()
+        for key in ("nvidia", "alibaba", "cloudflare"):
+            self.assertEqual(presets[key].model.max_tokens, 8192, key)
+
+        reader = Mock(return_value="содержимое отчёта")
+        tool = Tool(ToolSpec("lookup", "Lookup", ("q",)), reader)
+        profile = Profile("test", frozenset({"lookup"}), Limits(max_steps=5, max_tool_calls=5))
+        session = Session(profile, Registry(tool))
+        client = Mock()
+        client.complete.side_effect = [
+            ModelResponse(ToolCall("lookup", {"q": "report"})),
+            ModelResponse(None, {"completion_tokens": 2048}, finish_reason="length"),
+            ModelResponse(Answer("Краткий итог по отчёту.")),
+        ]
+        res = run_task("проверь отчёт", session, client)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.answer, "Краткий итог по отчёту.")
+        retry_req = client.complete.call_args_list[2].args[0]
+        self.assertTrue(retry_req.final_only)
+        self.assertEqual(retry_req.tools, ())
+        self.assertIn("превысил лимит длины", retry_req.instructions)
+
+    def test_interrupted_task_continue_reuses_observations_and_preserves_privacy_taint(
+        self,
+    ) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.cli import main
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            (work / "doc.md").write_text("# Doc\nВажный факт альфа.\n", encoding="utf-8")
+
+            seen_obs_counts: list[int] = []
+
+            def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object:
+                step_calls = [
+                    ModelResponse(ToolCall("file_read", {"path": "doc.md"})),
+                    ModelResponse(None, {}, finish_reason="length"),
+                    ModelResponse(None, {}, finish_reason="length"),
+                    # On continuation ("продолжай"), model sees the cached file_read observation!
+                    ModelResponse(Answer("Продолжение: в doc.md найден важный факт альфа.")),
+                ]
+                idx = {"n": 0}
+
+                class Fake:
+                    def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                        from agent.providers import Request
+
+                        assert isinstance(request, Request)
+                        seen_obs_counts.append(len(request.observations))
+                        out = step_calls[idx["n"]]
+                        idx["n"] += 1
+                        return out
+
+                    def close(self) -> None:
+                        pass
+
+                return Fake()
+
+            out = io.StringIO()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                patch("sys.stdin", io.StringIO("изучи doc.md\nпродолжай\n/exit\n")),
+                redirect_stdout(out),
+            ):
+                code = main(["chat", "--workspace", str(work)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("Сохранены результаты шагов (1)", text)
+            self.assertIn("Продолжаю прерванную задачу · подхвачено результатов: 1", text)
+            self.assertIn("важный факт альфа", text)
+            # Last call (continuation) started with observation already loaded!
+            self.assertEqual(seen_obs_counts[-1], 1)
+
+            # Verify privacy taint is preserved across an interrupted file_read!
+            with isolated_home(home), open_session(_agent_profile(work)) as session:
+                llm_interrupt = Mock()
+                llm_interrupt.complete.side_effect = [
+                    ModelResponse(ToolCall("file_read", {"path": "doc.md"})),
+                    ModelResponse(None, {}, finish_reason="length"),
+                    ModelResponse(None, {}, finish_reason="length"),
+                ]
+                r1 = run_task("прочитай", session, llm_interrupt)
+                self.assertEqual(r1.status, "output_limit")
+                self.assertIsNotNone(session.interrupted)
+                assert session.interrupted is not None
+                # Attempting web_search on continuation without approval MUST be blocked!
+                r2 = run_task(
+                    "продолжи",
+                    session,
+                    _stub(ToolCall("web_search", {"query": "альфа"})),
+                    initial_observations=session.interrupted.observations,
+                )
+                self.assertEqual(r2.status, "forbidden_tool")
+
 
 if __name__ == "__main__":
     unittest.main()
