@@ -261,6 +261,62 @@ class ChatTests(unittest.TestCase):
         self.assertIn("#e5c07b", styles)
         self.assertIn("bold #e0af68", styles)
 
+        # Wide tables wrap cell text across lines instead of truncating with "…".
+        wide_table = (
+            "Обзор фильмов:\n"
+            "| Название | Год | Описание |\n"
+            "| --- | ---: | --- |\n"
+            "| **Всё везде и сразу** | 2022 | Абсурдная фантастическая комедия о мультивселенной "
+            "и семейных отношениях, которая получила семь премий Оскар.<br>Рекомендуется смотреть "
+            "вечером. |\n"
+            "| Главный герой | 2021 | Лёгкая комедия про NPC внутри видеоигры, осознавшего себя. |"
+        )
+        wide_plain = "".join(item[1] for item in render_markdown(wide_table, width=72))
+        self.assertNotIn("…", wide_plain)
+        self.assertNotIn("<br>", wide_plain)
+        wide_words = " ".join(wide_plain.split())
+        self.assertIn("семь премий Оскар.", wide_words)
+        self.assertIn("вечером.", wide_words)
+        self.assertIn("осознавшего себя.", wide_words)
+        self.assertIn("┄┼┄", wide_plain)
+        self.assertIn("Обзор фильмов:\n\n", wide_plain)
+
+        # Ultra-wide tables with many columns automatically fall back to readable cards.
+        many_cols = (
+            "| Проект | Стек | Статус | Команда | Бюджет | Примечания |\n"
+            "| --- | --- | --- | --- | --- | --- |\n"
+            "| Альфа | Python, SQLite | В работе | Бэкенд и аналитика | 120 000 ₽ | "
+            "Нужно завершить интеграцию и документацию до конца месяца |"
+        )
+        card_plain = "".join(item[1] for item in render_markdown(many_cols, width=72))
+        self.assertNotIn("…", card_plain)
+        self.assertIn("1. Альфа", card_plain)
+        self.assertIn("Примечания:", card_plain)
+        self.assertIn("до конца месяца", " ".join(card_plain.split()))
+
+        # Inline markdown extensions without mangling snake_case or Python dunders.
+        inline_md = (
+            "# Главный заголовок\n"
+            "Текст с ***жирным курсивом***, __двойным подчёркиванием__, _курсивом_, "
+            "~~устаревшим~~, `foo_bar`, snake_case_name и __init__.\n"
+            "Конец строки с **акцентом**, который не отрывает запятую."
+        )
+        inline_rendered = render_markdown(inline_md, width=60)
+        inline_plain = "".join(item[1] for item in inline_rendered)
+        inline_styles = {item[0] for item in inline_rendered if item[0]}
+        self.assertIn("Главный заголовок\n─────────────────\n\n", inline_plain)
+        self.assertIn("жирным курсивом", inline_plain)
+        self.assertIn("двойным подчёркиванием", inline_plain)
+        self.assertIn("курсивом", inline_plain)
+        self.assertIn("устаревшим", inline_plain)
+        self.assertIn("snake_case_name", inline_plain)
+        self.assertIn("__init__", inline_plain)
+        self.assertNotIn("__двойным", inline_plain)
+        self.assertNotIn("~~устаревшим~~", inline_plain)
+        self.assertIn("акцентом,", inline_plain)
+        self.assertIn("bold italic", inline_styles)
+        self.assertTrue(any("strike" in s for s in inline_styles))
+
         # approve() handles short "д" and recovers from UnicodeDecodeError without hook_error.
         from agent.chat import chat_loop
         from agent.config import load_profile

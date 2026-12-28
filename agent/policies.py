@@ -115,43 +115,30 @@ class DateHook(Hook):
 
 
 class LanguageHook(Hook):
-    """Keep replies in the same language as the user's question with one graceful retry."""
+    """Zero-overhead language guard: intervenes with one retry only on script drift."""
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
+        if "language_retry" not in ctx.flags:
+            return request
         lang = detect_language(ctx.question)
-        retrying = "language_retry" in ctx.flags
-        if retrying:
-            ctx.final_only = True
-            if lang == "ru":
-                note = (
-                    "\nПредыдущий ответ был на неверном языке. Перепиши весь ответ строго "
-                    "на русском языке, сохранив все факты и ссылки [1]."
-                )
-            elif lang == "en":
-                note = (
-                    "\nYour previous draft used the wrong language. Rewrite the entire answer "
-                    "in English matching the user's question, preserving all facts and citations."
-                )
-            else:
-                note = "\nПерепиши ответ на том же языке, на котором задан вопрос пользователя."
-            return replace(
-                request,
-                instructions=request.instructions + note,
-                final_only=True,
-            )
+        ctx.final_only = True
         if lang == "ru":
             note = (
-                "\nЯзык ответа: строго русский (язык вопроса пользователя). "
-                "Не переходи на английский, даже если источники или файлы на английском."
+                "\nПредыдущий ответ был на неверном языке. Перепиши весь ответ строго "
+                "на русском языке, сохранив все факты и ссылки [1]."
             )
         elif lang == "en":
             note = (
-                "\nResponse language: strictly match the language of the user's message "
-                "(do not switch to Russian)."
+                "\nYour previous draft used the wrong language. Rewrite the entire answer "
+                "in English matching the user's question, preserving all facts and citations."
             )
         else:
-            note = "\nОтвечай на том же языке, на котором задан вопрос пользователя."
-        return replace(request, instructions=request.instructions + note)
+            note = "\nПерепиши ответ на том же языке, на котором задан вопрос пользователя."
+        return replace(
+            request,
+            instructions=request.instructions + note,
+            final_only=True,
+        )
 
     def after_model(self, ctx: TaskContext, reply: Decision, *, last: bool) -> Decision | None:
         if not isinstance(reply, Answer):

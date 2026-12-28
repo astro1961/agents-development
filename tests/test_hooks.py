@@ -351,7 +351,13 @@ class HookTests(unittest.TestCase):
             res = run_task("Посоветуй фантастическую комедию", session, llm)
             self.assertEqual((res.status, res.steps), ("ok", 2))
             self.assertIn("фантастические комедии", res.answer or "")
-            self.assertTrue(llm.complete.call_args_list[1].args[0].final_only)
+            # First call must not bloat system instructions with dynamic per-turn language text.
+            first_req = llm.complete.call_args_list[0].args[0]
+            second_req = llm.complete.call_args_list[1].args[0]
+            self.assertNotIn("Язык ответа", first_req.instructions)
+            self.assertNotIn("Response language", first_req.instructions)
+            self.assertTrue(second_req.final_only)
+            self.assertIn("неверном языке", second_req.instructions)
 
             # English question + Russian drift -> 1 retry, then English answer accepted.
             session.reset()

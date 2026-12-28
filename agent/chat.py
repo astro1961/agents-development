@@ -469,12 +469,14 @@ class _ChatView:
         return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
 
     def render_answer(self, answer: str) -> None:
-        if self.had_intermediate:
-            print(flush=True)
         if self.tty:
+            print(flush=True)
             width = shutil.get_terminal_size().columns
             print_formatted_text(render_markdown(answer, width=width))
+            print(flush=True)
         else:
+            if self.had_intermediate:
+                print(flush=True)
             print(safe(answer))
 
     def display_hook(self, get_stats: Callable[[], Stats]) -> Hook:
