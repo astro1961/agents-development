@@ -979,6 +979,7 @@ class Workspace:
         needle = query.casefold()
         hits: list[str] = []
         scanned = 0
+        vocab: dict[str, str] = {}
         for rel, is_dir, size in entries:
             if time.monotonic() >= deadline:
                 raise TimeoutError
@@ -1002,10 +1003,36 @@ class Workspace:
                     file_hits += 1
                     if file_hits >= 5 or len(hits) >= 25:
                         break
+            if not hits and len(vocab) < 4000:
+                for tok in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9_]{4,48}", content):
+                    key = tok.casefold()
+                    if key not in vocab:
+                        vocab[key] = tok
+                        if len(vocab) >= 4000:
+                            break
             if len(hits) >= 25:
                 break
         LOG.info("file_searched", extra={"rows": len(hits)})
         if not hits:
+            suggestions: list[str] = []
+            probes = (
+                [needle]
+                if " " not in needle and len(needle) >= 4
+                else [w for w in words if len(w) >= 4][:3]
+            )
+            vocab_keys = list(vocab)
+            for probe in probes:
+                for match in difflib.get_close_matches(probe, vocab_keys, n=3, cutoff=0.62):
+                    orig = vocab[match]
+                    if orig not in suggestions:
+                        suggestions.append(orig)
+            if suggestions:
+                return self.wrap_data(
+                    f"Поиск по файлам (проверено: {scanned})",
+                    "Точных совпадений не найдено. Похожие слова в файлах: "
+                    + ", ".join(suggestions[:5])
+                    + ".",
+                )
             return self.wrap_data(
                 f"Поиск по файлам (проверено: {scanned})", "Совпадений не найдено."
             )

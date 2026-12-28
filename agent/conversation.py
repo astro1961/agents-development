@@ -84,6 +84,19 @@ class History:
         while len(self.recent) > 1:
             self._fold()
 
+    def compact_with_summary(self, summary: str) -> None:
+        if len(self.recent) < 2:
+            return
+        budget = min(2400, max(512, self.limits.history_chars // 3))
+        cleaned = _clip(summary.strip(), budget)
+        if not cleaned:
+            self.compact()
+            return
+        dropped = len(self.recent) - 1
+        self.recent = self.recent[-1:]
+        self.notes = [line.strip() for line in cleaned.splitlines() if line.strip()]
+        self.compacted += dropped
+
     def add(self, turn: Turn) -> None:
         count, limit = self.limits.history_turns, self.limits.history_chars
         if not count:

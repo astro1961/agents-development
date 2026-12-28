@@ -74,6 +74,32 @@ class Session:
     def history_size(self) -> int:
         return len(self._history.recent)
 
+    def context_fill_ratio(self) -> float:
+        ratios: list[float] = []
+        if self.profile.limits.context_chars > 0 and self.last_context_chars > 0:
+            ratios.append(self.last_context_chars / self.profile.limits.context_chars)
+        if self.profile.limits.history_chars > 0:
+            ratios.append(self._history.size() / self.profile.limits.history_chars)
+        return max(ratios, default=0.0)
+
+    def compact_source(self) -> str:
+        """Return older turns (excluding the latest pair) formatted for model summarization."""
+        if not self.profile.limits.history_chars or self.history_size < 2:
+            return ""
+        parts: list[str] = []
+        if self._history.notes:
+            parts.append("Ранее сжато:\n" + "\n".join(self._history.notes))
+        for idx, turn in enumerate(self._history.recent[:-1], start=1):
+            parts.append(f"Ход {idx}\nПользователь: {turn.question}\nАссистент: {turn.answer}")
+        return "\n\n".join(parts)[:12_000]
+
+    def apply_compact_summary(self, summary: str) -> str:
+        self._history.compact_with_summary(summary)
+        if self.archive:
+            self.archive.save()
+        LOG.info("history_compacted", extra={"rows": self._history.compacted})
+        return "Сжатая сводка диалога\n" + "\n".join(self._history.notes)
+
     def forget_context(self, text: str) -> None:
         def related(turn: Turn) -> bool:
             return any(text.casefold() in s.casefold() for s in (turn.question, turn.answer))

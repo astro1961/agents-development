@@ -1018,5 +1018,117 @@ class Step5HermesImprovementsTests(unittest.TestCase):
                     session.local("/accept")
 
 
+class Step6Stage1UXTests(unittest.TestCase):
+    def test_smart_compact_uses_model_and_falls_back_on_error(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.cli import main
+
+        replies: list[ModelResponse | Exception] = [
+            ModelResponse(Answer("Первый ответ про проект Омега.")),
+            ModelResponse(Answer("Второй ответ про релиз.")),
+            ModelResponse(Answer("• Обсудили проект Омега и сроки релиза.")),
+            ModelResponse(Answer("Третий ответ.")),
+            ProviderFailure("provider_error"),
+        ]
+        idx = {"n": 0}
+
+        def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object:
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    item = replies[idx["n"]]
+                    idx["n"] += 1
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            out = io.StringIO()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            cmds = "Ход 1 про Омега\nХод 2 про релиз\n/compact\nХод 3\n/compact\n/exit\n"
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                patch("sys.stdin", io.StringIO(cmds)),
+                redirect_stdout(out),
+            ):
+                code = main(["chat", "--workspace", str(work)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("Сжатая сводка диалога", text)
+            self.assertIn("Обсудили проект Омега", text)
+            # Second /compact hit provider_error -> seamlessly fell back to local digest!
+            self.assertIn("Выдержки из диалога", text)
+
+    def test_stats_ctx_warning_and_chat_typo_and_ru_layout_guards(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.chat import Stats
+        from agent.cli import main
+
+        st = Stats(context=1200, incoming=1200, outgoing=100, measured=1, requests=1)
+        normal = st.fragments("nvidia", fill_ratio=0.4)
+        warn = st.fragments("nvidia", fill_ratio=0.80)
+        crit = st.fragments("nvidia", fill_ratio=0.95)
+        self.assertEqual(normal[0][0], "class:bottom-toolbar")
+        self.assertEqual(warn[0][0], "class:bottom-toolbar-warn")
+        self.assertIn("80% · /compact", warn[0][1])
+        self.assertEqual(crit[0][0], "class:bottom-toolbar-crit")
+        self.assertIn("95% · /compact", crit[0][1])
+
+        calls = {"n": 0}
+
+        def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object:
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    calls["n"] += 1
+                    return ModelResponse(Answer("unexpected"))
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            out = io.StringIO()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                patch("sys.stdin", io.StringIO("/mdoel\n.учше\n/exit\n")),
+                redirect_stdout(out),
+            ):
+                code = main(["chat", "--workspace", str(work)])
+            self.assertEqual(code, 0)
+            self.assertEqual(calls["n"], 0)
+            text = out.getvalue()
+            self.assertIn("Возможно, имелось в виду: /model", text)
+            self.assertIn("введите /exit", text)
+
+    def test_file_search_fuzzy_fallback_on_typo_term(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "mod.py").write_text("class PolicyGate:\n    pass\n", encoding="utf-8")
+            ws = Workspace(work, 4000)
+            res = ws.file_search({"query": "PolcyGate"}, 5.0)
+            self.assertIn("Похожие слова в файлах:", res)
+            self.assertIn("PolicyGate", res)
+
+
 if __name__ == "__main__":
     unittest.main()
