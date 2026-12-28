@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass, replace
 from datetime import date
+from hashlib import sha256
 
 from .observability import LOG, safe
 from .storage import MemoryErrorLocal, has_secret, locked, profile_path, read_md, write_md
@@ -145,6 +146,7 @@ class Tasks:
     def __init__(self, profile_id: str, max_result_chars: int = 5500) -> None:
         self.path = profile_path(profile_id)
         self.file = self.path / "tasks.md"
+        self.last_write: tuple[str, str] | None = None
         self.max_result_chars = max(512, max_result_chars)
         with locked(self.path):
             if not self.file.exists() and not self.file.is_symlink():
@@ -196,11 +198,11 @@ class Tasks:
         return items, extra, next_id, duplicates
 
     def _save_unlocked(
-        self, items: list[TaskItem], extra: list[str] | None = None, next_id: int | None = None
+        self, items: list[TaskItem], extra: list[str], *, next_id: int, changed_id: str
     ) -> None:
         if len(items) > _MAX_TASKS:
             raise MemoryErrorLocal(f"Список задач заполнен (максимум {_MAX_TASKS}).")
-        counter = max(next_id or 1, max((it.num for it in items), default=0) + 1)
+        counter = max(next_id, max((it.num for it in items), default=0) + 1)
         lines = [_HEADER, f"<!-- next_id: {counter} -->", "", *(item.render_md() for item in items)]
         if extra:
             lines.extend(["", *extra])
@@ -208,7 +210,12 @@ class Tasks:
         if len(content.encode("utf-8")) > _MAX_FILE_BYTES:
             raise MemoryErrorLocal("Файл задач превысил допустимый размер.")
         write_md(self.file, content)
+        self.last_write = (changed_id, sha256(content.encode()).hexdigest())
         LOG.info("tasks_updated", extra={"rows": len(items)})
+
+    def revision(self) -> str:
+        with locked(self.path):
+            return sha256(read_md(self.file, _MAX_FILE_BYTES).encode()).hexdigest()
 
     def _sorted(self, items: list[TaskItem]) -> list[TaskItem]:
         return sorted(
@@ -271,7 +278,7 @@ class Tasks:
                 return None, "Такая открытая задача уже есть."
             created = TaskItem(f"T{next_id}", False, priority, clean_due, clean_tag, clean_text)
             items.append(created)
-            self._save_unlocked(items, extra, next_id=next_id + 1)
+            self._save_unlocked(items, extra, next_id=next_id + 1, changed_id=created.ident)
         return created, f"Добавлена задача {created.ident}: {created.text}"
 
     def update_item(
@@ -308,7 +315,7 @@ class Tasks:
                 )
             idx = next((i for i, it in enumerate(items) if it.ident == ident), None)
             if idx is None:
-                return f"Задача {ident} не найдена."
+                return ActionError(f"Задача {ident} не найдена.")
             cur = items[idx]
             updated = replace(
                 cur,
@@ -319,7 +326,7 @@ class Tasks:
                 tag="" if clear_tag else (clean_tag or cur.tag),
             )
             items[idx] = updated
-            self._save_unlocked(items, extra, next_id=next_id)
+            self._save_unlocked(items, extra, next_id=next_id, changed_id=ident)
         state = "выполнена" if updated.done else "открыта"
         return f"Обновлена задача {updated.ident} ({state}): {updated.text}"
 
@@ -334,8 +341,8 @@ class Tasks:
                 )
             kept = [it for it in items if it.ident != ident]
             if len(kept) == len(items):
-                return f"Задача {ident} не найдена."
-            self._save_unlocked(kept, extra, next_id=next_id)
+                return ActionError(f"Задача {ident} не найдена.")
+            self._save_unlocked(kept, extra, next_id=next_id, changed_id=ident)
         return f"Задача {ident} удалена."
 
     def listing(
@@ -445,14 +452,14 @@ class Tasks:
             )
         except MemoryErrorLocal as exc:
             return ActionError(str(exc))
-        return ActionError(msg) if "не найдена" in msg else msg
+        return msg
 
     def tool_delete(self, args: Arguments, timeout: float) -> str:
         try:
             msg = self.delete_item(text_arg(args, "task_id"), for_tool=True)
         except MemoryErrorLocal as exc:
             return ActionError(str(exc))
-        return ActionError(msg) if "не найдена" in msg else msg
+        return msg
 
     def tools(self) -> tuple[Tool, ...]:
         return (

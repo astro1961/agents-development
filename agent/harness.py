@@ -1,9 +1,11 @@
 """Bind profile permissions, capabilities, and unified Transcript to one session."""
 
 from collections.abc import Callable, Mapping
+from copy import copy
 from dataclasses import replace
 
 from .capabilities import Capability
+from .checkpoint import Checkpoint
 from .config import Model, Profile
 from .conversation import Archive, Transcript
 from .guard import PermissionGate, build_system_prompt
@@ -28,6 +30,7 @@ class Session:
         self.transcript = Transcript(profile.limits)
         self.last_context_chars = 0
         self.archive = archive
+        self.checkpoint: Checkpoint | None = None
         self.capabilities = dict(capabilities or {})
         self.web = getattr(self.capabilities.get("web"), "web", None)
         self.memory = getattr(self.capabilities.get("memory"), "memory", None)
@@ -129,17 +132,20 @@ class Session:
             ]
             if len(kept) != len(self.archive.turns):
                 self.archive.rewrite(kept)
+                self.checkpoint = self.archive.pending
                 changed = True
         if changed:
             self.last_context_chars = 0
 
     def clear_history(self) -> None:
+        self.checkpoint = None
         self.transcript = Transcript(self.profile.limits)
         self.last_context_chars = 0
         if self.archive:
             self.archive.reset(private=not self.archive.enabled)
 
     def reset(self, *, private: bool = False) -> None:
+        self.checkpoint = None
         for capability in self.capabilities.values():
             capability.reset()
         self.transcript = Transcript(self.profile.limits)
@@ -175,17 +181,33 @@ class Session:
             self.reset(private=True)
             return "Новый диалог без записи истории на диск. Сообщения по-прежнему получает модель."
         if cmd == "/resume":
+            # Validate before discarding the current transcript or resetting its policy.
+            candidate = copy(self.archive)
+            history = candidate.resume(arg, self.profile.limits)
+            if candidate.pending:
+                candidate.pending.verify(self)
             for capability in self.capabilities.values():
                 capability.reset()
-            self.transcript = self.archive.resume(arg, self.profile.limits)
+            self.archive = candidate
+            self.checkpoint = candidate.pending
+            self.transcript = history
             self.last_context_chars = 0
             self.guard.reset()
             if self.archive.turns:
                 self.guard.mark_private()
             last = self.archive.turns[-1]
+            hint = ""
+            if self.checkpoint:
+                interrupted = self.archive.turns[self.archive.pending_index]
+                if interrupted is not last:
+                    hint = f"\n{interrupted.answer}"
+                hint += (
+                    f"\nПроверено изменений: {len(self.checkpoint.done)}. "
+                    "Чтобы продолжить, напишите «продолжи»."
+                )
             return (
                 f"Восстановлен диалог {self.archive.id} · пар: {len(self.archive.turns)}\n"
-                f"Вы: {last.question}\nАссистент: {last.answer}"
+                f"Вы: {last.question}\nАссистент: {last.answer}{hint}"
             )
         return None
 

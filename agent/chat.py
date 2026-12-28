@@ -70,7 +70,7 @@ COMMANDS = {
 SESSION_COMMANDS = {
     "/sessions": "последние диалоги профиля",
     "/recall": "локальный поиск по архиву диалогов",
-    "/resume": "продолжить последний диалог или /resume ID",
+    "/resume": "открыть последний диалог или /resume ID и проверить прерванные записи",
     "/private": "новый диалог без записи истории на диск",
 }
 STYLE = Style.from_dict(
@@ -1222,6 +1222,12 @@ class _ChatApp:
                     "  Внимание: до сбоя уже выполнены изменения: "
                     + ", ".join(self.view.completed_mutations)
                 )
+            if self.session.checkpoint and result.status != "recovery_conflict":
+                archive = self.session.archive
+                if self.session.checkpoint.uncertain:
+                    print("  Результат записи неизвестен. Проверьте его вручную перед повтором.")
+                elif archive and archive.enabled and archive.pending:
+                    print(f"  Для проверки и продолжения после перезапуска — /resume {archive.id}")
         elif not self.view.writing:
             self.view.render_answer(result.answer)
         self._show_warning()

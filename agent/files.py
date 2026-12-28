@@ -18,6 +18,7 @@ import zipfile
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -413,6 +414,7 @@ class Workspace:
 
     def __init__(self, root: Path, max_result_chars: int = 5500) -> None:
         self.root = resolve_workspace(root)
+        self.last_write: tuple[str, str] | None = None
         self.max_result_chars = max(512, max_result_chars)
 
     def wrap_data(self, header: str, body: str) -> str:
@@ -683,6 +685,7 @@ class Workspace:
                 create_only=(mode == "create"),
                 target_mode=target_mode,
             )
+            self.last_write = ("/".join(parts), sha256(final_bytes).hexdigest())
         return "/".join(parts), len(final_bytes)
 
     def patch_text(self, raw_path: str, old_text: str, new_text: str) -> tuple[str, int]:
@@ -743,6 +746,7 @@ class Workspace:
             self._publish_bytes(
                 parent_fd, leaf, final_bytes, create_only=False, target_mode=target_mode
             )
+            self.last_write = ("/".join(parts), sha256(final_bytes).hexdigest())
         return "/".join(parts), len(final_bytes)
 
     def _list_immediate(self, parts: tuple[str, ...], limit: int = 60) -> list[tuple[str, bool]]:

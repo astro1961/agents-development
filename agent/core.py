@@ -8,6 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .budget import Budget
+from .checkpoint import FILE_TOOLS, TASK_TOOLS, Checkpoint, Receipt, operation_key, workspace_id
 from .guard import Approval, Deny, StepStatus, TaskEvents
 from .harness import Session
 from .observability import LOG, public_status, safe
@@ -19,8 +20,9 @@ from .providers import (
     Provider,
     ProviderFailure,
     ToolBatch,
+    Turn,
 )
-from .storage import mask_secrets
+from .storage import MemoryErrorLocal, mask_secrets
 from .tools import (
     ActionError,
     InvalidArguments,
@@ -107,6 +109,7 @@ def run_task(
     completed_ok_calls: dict[tuple[str, tuple[tuple[str, str | int | bool], ...]], str] = {}
     mutated_ok_keys: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     declined_tools: set[str] = set()
+    declined_labels: list[str] = []
     unresolved_failures: dict[tuple[str, str], tuple[str, str]] = {}
     final_only = False
     output_retried = False
@@ -117,6 +120,12 @@ def run_task(
     step_reserved = False
     reserved_calls = 0
     known = {spec.name: spec for spec in session.tools}
+    recovered = session.checkpoint
+    verified_id: str | None = None
+    staged = False
+    retry_seen = False
+    labels: tuple[str, ...] = ()
+    recorded_todo: tuple[str, ...] = ()
     used_ids = {
         c.call_id for msg in session.transcript.messages for c in msg.tool_calls if c.call_id
     }
@@ -165,12 +174,23 @@ def run_task(
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
             return f"Ошибка аргументов ({reason}). Исправь параметры по описанию."
 
-    def close_dangling_tools() -> None:
+    def close_dangling_tools() -> tuple[str, ...]:
+        remaining_labels = labels[-len(pending_tool_ids) :] if pending_tool_ids else ()
         while pending_tool_ids:
             cid, name = pending_tool_ids.pop(0)
+            verified = cid == verified_id
+            if verified:
+                remaining_labels = remaining_labels[1:]
             session.transcript.append(
-                Message("tool", "Прервано.", tool_call_id=cid, tool_name=name, error=True)
+                Message(
+                    "tool",
+                    "Запись проверена и выполнена." if verified else "Прервано.",
+                    tool_call_id=cid,
+                    tool_name=name,
+                    error=not verified,
+                )
             )
+        return remaining_labels
 
     def close_plan() -> None:
         if plan:
@@ -179,8 +199,29 @@ def run_task(
             if events and events.on_plan_done:
                 events.on_plan_done(outcomes)
 
+    def record(state: Checkpoint, todo: tuple[str, ...]) -> None:
+        nonlocal staged, recorded_todo
+        session.checkpoint = state
+        recorded_todo = todo
+        if session.archive and session.archive.enabled:
+            session.archive.save(
+                Turn(text_q, state.summary(todo)), pending=state, replace_last=staged
+            )
+            if not session.archive.enabled:
+                raise MemoryErrorLocal("Не удалось сохранить состояние операции.")
+            staged = True
+        LOG.info("checkpoint_recorded", extra={"rows": len(state.done)})
+
+    def update_progress(remaining_labels: tuple[str, ...]) -> None:
+        state = session.checkpoint
+        if staged and state and not state.uncertain:
+            failed = (label for label, _ in unresolved_failures.values())
+            todo = (*failed, *declined_labels, *remaining_labels)
+            if todo != recorded_todo:
+                record(state, todo)
+
     def finish(status: str, answer: str | None = None) -> Result:
-        close_dangling_tools()
+        remaining_labels = close_dangling_tools()
         close_plan()
         elapsed = int((time.monotonic() - started) * 1000)
         usage: dict[str, int] = {}
@@ -197,11 +238,17 @@ def run_task(
                 answer = f"{answer.rstrip()}{_UNRESOLVED_HEADER}{details}"
             session.transcript.append(Message("assistant", answer))
             session.transcript.trim_to_limits()
+            # An informational follow-up (e.g. "what happened?") is not a retry.
+            keep = recovered if not retry_seen and session.checkpoint is recovered else None
             if session.archive:
-                from .providers import Turn
-
-                session.archive.save(Turn(text_q, answer))
+                session.archive.save(Turn(text_q, answer), pending=keep, replace_last=staged)
+            session.checkpoint = keep
         else:
+            if status != "recovery_conflict":
+                try:
+                    update_progress(remaining_labels)
+                except MemoryErrorLocal:
+                    LOG.warning("checkpoint_update_failed")
             if session.memory:
                 session.memory.pending = None
             session.transcript.trim_to_limits()
@@ -244,7 +291,7 @@ def run_task(
     def execute_call(
         call: ToolCall, tool: Tool, *, direct: bool = False, plan_index: int | None = None
     ) -> tuple[str, bool]:
-        nonlocal tool_calls, final_only, reserved_calls
+        nonlocal tool_calls, final_only, reserved_calls, retry_seen, verified_id
         spec = tool.spec
         if final_only:
             return failure(call, "Инструменты отключены до завершения задачи.")
@@ -252,6 +299,21 @@ def run_task(
             return "Ошибка: вызов отклонён в этом ходе. Продолжи без этого инструмента.", True
 
         call_key = canonical_call(call)
+        tracked = spec.mutating and (
+            (call.name in FILE_TOOLS and "files" in session.capabilities)
+            or (call.name in TASK_TOOLS and "tasks" in session.capabilities)
+        )
+        if tracked and recovered:
+            try:
+                key = operation_key(call)
+            except InvalidArguments:
+                return failure(call, "Путь запрещён политикой.")
+            if any(r.key == key for r in recovered.done):
+                assert session.checkpoint
+                session.checkpoint.verify(session)
+                retry_seen = True
+                LOG.info("checkpoint_duplicate_skipped")
+                return "Изменение уже выполнено до сбоя и проверено. Повтор пропущен.", False
         if spec.mutating and call_key in mutated_ok_keys:
             return "Операция с этими аргументами уже выполнена. Не повторяй вызов.", True
         if not spec.mutating and call_key in completed_ok_calls:
@@ -292,6 +354,12 @@ def run_task(
                 True,
             )
 
+        state = None
+        todo = labels[plan_index:] if tracked and plan_index is not None else ()
+        if tracked:
+            state = session.checkpoint or Checkpoint(workspace_id(session))
+            state.prepare(session, call)
+            record(replace(state, uncertain=True), todo)
         timeout = remaining()
         if direct:
             budget.reserve_tool()
@@ -306,20 +374,39 @@ def run_task(
             LOG.debug("tool_call", extra={"tool_calls": tool_calls})
             raw_out = tool.execute(call.arguments, timeout)
         except RejectedArguments:
+            if state:
+                record(state, todo)
             return failure(call, "Ошибка безопасности: путь или аргумент запрещён политикой.")
         except InvalidArguments as exc:
+            if state:
+                record(state, todo)
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
             return failure(call, f"Ошибка аргументов ({reason}). Исправь параметры и повтори.")
         except ToolFailure as exc:
+            if state:
+                raise MemoryErrorLocal("Результат записи не подтверждён.") from exc
             return failure(call, f"Ошибка инструмента ({public_status(exc.status)}).")
         except (TimeoutError, KeyboardInterrupt):
             raise
         except Exception as exc:
             LOG.error("call_failed", extra={"status": "tool_error", "exc_type": type(exc).__name__})
+            if state:
+                raise MemoryErrorLocal("Результат записи не подтверждён.") from exc
             return failure(call, "Ошибка выполнения инструмента.")
         finally:
             active.reset(token)
 
+        if state:
+            if not isinstance(raw_out, str):
+                raise MemoryErrorLocal("Результат записи не подтверждён.")
+            if isinstance(raw_out, ActionError):
+                record(state, todo)
+            else:
+                receipt = Receipt.capture(session, call)
+                verified_id = call.call_id
+                if plan and plan_index is not None:
+                    plan[plan_index] = "done"
+                record(replace(state, done=(*state.done, receipt)), todo[1:])
         remaining()
         elapsed_ms = (time.monotonic() - t0) * 1000
         if not isinstance(raw_out, str):
@@ -341,6 +428,14 @@ def run_task(
             events.on_tool_done(call, elapsed_ms, is_err)
         return failure(call, content) if is_err else (content, False)
 
+    if recovered:
+        try:
+            recovered.verify(session)
+            if session.archive and session.archive.enabled:
+                _ = session.archive.revision
+        except (OSError, ValueError):
+            LOG.warning("checkpoint_conflict")
+            return Result("recovery_conflict", None, 0, 0, 0)
     LOG.info("task_started")
     session.begin_task(text_q)
     session.transcript.append(Message("user", text_q))
@@ -496,6 +591,7 @@ def run_task(
             for c in calls:
                 assert c.call_id is not None
                 pending_tool_ids.append((c.call_id, c.name))
+            labels = tuple(_mutation_target(c)[1] if c.name in known else "?" for c in stored_calls)
 
             # Validate all schemas before the first write. Policy is still checked at
             # dispatch time because earlier reads can change the permission gate.
@@ -532,6 +628,8 @@ def run_task(
                     out_text, is_err = failure(stored, item)
                 else:
                     out_text, is_err = execute_call(*item, plan_index=index)
+                    if is_err and c.name in declined_tools and item[1].spec.mutating:
+                        declined_labels.append(f"{labels[index]} (отклонено, не повторяй)")
                     if plan and plan[index] == "unconfirmed":
                         plan[index] = "failed" if is_err else "done"
                 pending_tool_ids.pop(0)
@@ -549,6 +647,7 @@ def run_task(
                 else:
                     consecutive_errors = 0
 
+            update_progress(())
             close_plan()
             budget.refund_tools(reserved_calls)
             reserved_calls = 0
@@ -562,6 +661,9 @@ def run_task(
         return finish("timeout")
     except KeyboardInterrupt:
         return finish("cancelled")
+    except MemoryErrorLocal:
+        LOG.warning("checkpoint_conflict")
+        return finish("recovery_conflict")
     except Exception as exc:
         LOG.error("call_failed", extra={"status": "engine_error", "exc_type": type(exc).__name__})
         return finish("error")

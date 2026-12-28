@@ -10,6 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from .checkpoint import Checkpoint
 from .config import Limits
 from .observability import LOG
 from .providers import (
@@ -294,6 +295,8 @@ class Archive:
 
     def reset(self, *, private: bool = False) -> None:
         self.enabled = not private
+        self.pending: Checkpoint | None = None
+        self.pending_index = -1
         self.id = ""
         self.turns: list[Turn] = []
         self._saved = ""
@@ -371,6 +374,13 @@ class Archive:
         with locked(self.path):
             data = read_md(self.path / f"{name}.md", _MAX_CHARS)
         header, *pairs = data.split("\n\n## Вопрос\n\n")
+        header, sep, metadata = header.partition("\nНезавершено ")
+        pending, pending_index = None, -1
+        if sep:
+            index, _, payload = metadata.partition(" ")
+            if not re.fullmatch(r"[0-9]{1,4}", index) or int(index) >= len(pairs):
+                raise MemoryErrorLocal("Повреждена ссылка на прерванный ход.")
+            pending, pending_index = Checkpoint.parse(payload), int(index)
         match = re.fullmatch(r"# Диалог\n\nСжато вручную до пары ([0-9]{1,4})", header)
         if not match or not 0 < len(pairs) <= _MAX_TURNS or not data.endswith("\n"):
             raise MemoryErrorLocal("Диалог не найден или файл повреждён.")
@@ -391,24 +401,46 @@ class Archive:
             if cut and i == cut + 1 and limits.history_chars:
                 history.compact()
         self.reset()
+        self.pending, self.pending_index = pending, pending_index
         self.id, self.turns, self._cut = name, turns, cut
         self._record_saved(self.path / f"{name}.md", data)
         LOG.info("archive_resumed", extra={"rows": len(turns)})
         return history
 
-    def save(self, turn: Turn | None = None) -> None:
+    def _header(self, cut: int) -> str:
+        header = f"# Диалог\n\nСжато вручную до пары {cut}"
+        if self.pending:
+            header += f"\nНезавершено {self.pending_index} {self.pending.dump()}"
+        return header
+
+    def save(
+        self,
+        turn: Turn | None = None,
+        *,
+        pending: Checkpoint | None = None,
+        replace_last: bool = False,
+    ) -> None:
         if not self.enabled:
             return
+        was_pending = self.pending is not None
         if turn:
-            self.turns.append(turn)
+            if replace_last:
+                if not was_pending:
+                    raise MemoryErrorLocal("Нет прерванного хода для замены.")
+                self.turns[-1] = turn
+            else:
+                self.turns.append(turn)
+            if pending is not self.pending:
+                self.pending_index = len(self.turns) - 1 if pending else -1
+                self.pending = pending
         else:
             if not self.turns:
                 return
             self._cut = len(self.turns) - 1
         if not self.id:
             self.id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]
-        header = f"# Диалог\n\nСжато вручную до пары {self._cut}"
-        if turn and self._saved:
+        header = self._header(self._cut)
+        if turn and self._saved and not was_pending and not pending:
             chunk = _format_turn(turn)
             check_text = chunk
             data = self._saved[:-1] + chunk + "\n"
@@ -459,11 +491,15 @@ class Archive:
                     LOG.info("archive_saved", extra={"rows": 0})
                     return
                 cut = min(self._cut, len(turns) - 1)
-                data = (
-                    f"# Диалог\n\nСжато вручную до пары {cut}"
-                    + "".join(_format_turn(t) for t in turns)
-                    + "\n"
-                )
+                if self.pending:
+                    # Informational turns may follow the interrupted turn.
+                    interrupted = self.turns[self.pending_index]
+                    self.pending_index = next(
+                        (i for i, t in enumerate(turns) if t is interrupted), -1
+                    )
+                    if self.pending_index < 0:
+                        self.pending = None
+                data = self._header(cut) + "".join(_format_turn(t) for t in turns) + "\n"
                 if len(data) > _MAX_CHARS or len(turns) > _MAX_TURNS:
                     raise MemoryErrorLocal("Достигнут предел файла.")
                 if has_secret(data):
