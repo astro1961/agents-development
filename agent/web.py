@@ -265,17 +265,15 @@ class Web:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.sources: dict[str, Source] = {}
-        self.question = ""
-        self.searches = 0
-        self.extracts = 0
+        self.current_ids: list[str] = []
+        self.begin("")
 
     def reset(self) -> None:
         self.sources.clear()
-        self.question = ""
-        self.searches = 0
-        self.extracts = 0
+        self.begin("")
 
     def begin(self, question: str) -> None:
+        self.current_ids.clear()
         self.question = question
         self.searches = 0
         self.extracts = 0
@@ -342,10 +340,13 @@ class Web:
             if not url or not snippet or url in used:
                 continue
             title = _clean(row.get("title"), 140)
-            key = self._register(url, title)
-            header = f"[{key}] {title} ({urlsplit(url).netloc})\nURL: {url}"
-            if size + len(header) + 20 >= self.limit:
+            info = f"{title} ({urlsplit(url).netloc})\nURL: {url}"
+            if size + len(info) + len(str(len(self.sources) + 1)) + 23 >= self.limit:
                 break
+            key = self._register(url, title)
+            if key not in self.current_ids:
+                self.current_ids.append(key)
+            header = f"[{key}] {info}"
             text = f"{header}\n{snippet}"[: self.limit - size]
             chunks.append(text)
             used.add(url)
@@ -376,8 +377,39 @@ class Web:
             title = _clean(row.get("title"), 140) or (source.title if source else "")
             key = self._register(url, title)
             self.sources[key] = Source(self.sources[key].title, returned)
+            if key not in self.current_ids:
+                self.current_ids.append(key)
             return f"[{key}] {self.sources[key].title}\nURL: {returned}\n{content}"[: self.limit]
         return "Текст страницы недоступен. Используй другие результаты или уточни запрос."
+
+    def answer(self, text: str) -> str | None:
+        """Check visible references against this task. None requests a single rewrite."""
+        if not self.used:
+            return text
+        ids = list(dict.fromkeys(re.findall(r"\[\s*(\d+)\s*\]", text)))
+        if any(key not in self.current_ids for key in ids):
+            return None
+        if re.search(r"\[\s*\d+\s*[,;–—-]", text):
+            return None
+        allowed = {self.sources[key].url for key in (ids or self.current_ids)}
+        urls = re.findall(r"""(?i)(?:https?://|\bwww\.)[^\s<>"']+""", text)
+        cited = set()
+        for token in urls:
+            url = token if token in allowed else token.rstrip(".,;:!?)»*")
+            if url not in allowed:
+                return None
+            cited.add(url)
+        for key, target in re.findall(r"\[\s*(\d+)\s*\]\(\s*([^\s)]+)", text):
+            if self.sources[key].url != target:
+                return None
+        if re.search(r"(?i)\]\(\s*(?!https?://)\S", text):
+            return None
+        if not self.current_ids:
+            return text.rstrip() + "\n\nВеб-поиск не дал подходящих источников."
+        missing = [key for key in (ids or self.current_ids) if self.sources[key].url not in cited]
+        if not missing or (cited and not ids):
+            return text
+        return text.rstrip() + "\n\nИсточники\n" + self.links(missing)
 
     def links(self, ids: list[str] | None = None) -> str:
         keys = list(self.sources) if ids is None else ids

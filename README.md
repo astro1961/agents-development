@@ -57,7 +57,7 @@ smith
 
 ```bash
 make check               # unittest, ruff check, ruff format --check, mypy --strict
-make eval                # 18 автономных сценариев поведения ядра и политик
+make eval                # 20 автономных сценариев поведения ядра и политик
 make retrieval-benchmark # оценка качества поиска FTS5 по заметкам
 make live-eval           # ручной прогон реальных сценариев на облачной модели
 ```

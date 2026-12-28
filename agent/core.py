@@ -110,6 +110,7 @@ def run_task(
     unresolved_failures: dict[tuple[str, str], tuple[str, str]] = {}
     final_only = False
     output_retried = False
+    citation_retry = False
     consecutive_errors = 0
     pending_tool_ids: list[tuple[str, str]] = []
     step_reserved = False
@@ -185,13 +186,6 @@ def run_task(
                     f"- {label}: {reason}" for label, reason in unresolved_failures.values()
                 )
                 answer = f"{answer.rstrip()}{_UNRESOLVED_HEADER}{details}"
-            if (
-                session.web is not None
-                and session.web.used
-                and session.web.sources
-                and "https://" not in answer
-            ):
-                answer = answer.rstrip() + "\n\nИсточники\n" + session.web.links()
             session.transcript.append(Message("assistant", answer))
             session.transcript.trim_to_limits()
             if session.archive:
@@ -380,6 +374,13 @@ def run_task(
                 final_only = True
 
             req = session.request(final_only=final_only)
+            if citation_retry:
+                req = replace(
+                    req,
+                    instructions=req.instructions
+                    + "\nИсправь ссылки. Укажи только номера [N] из результатов текущего поиска. "
+                    "Не пиши URL, программа добавит проверенные ссылки.",
+                )
             try:
                 fitted, ctx_chars = req.fit_context(limits.context_chars)
             except ProviderFailure as exc:
@@ -448,7 +449,14 @@ def run_task(
             if isinstance(decision, Answer):
                 if not isinstance(decision.text, str) or not decision.text.strip():
                     return finish("invalid_response")
-                return finish("ok", decision.text)
+                answer = session.web.answer(decision.text) if session.web else decision.text
+                if answer is None:
+                    if citation_retry or steps >= limits.max_steps or not budget.has_step():
+                        return finish("invalid_citations")
+                    citation_retry = final_only = True
+                    LOG.warning("citation_retry")
+                    continue
+                return finish("ok", answer)
 
             if not isinstance(decision, (ToolCall, ToolBatch)):
                 return finish("invalid_response")

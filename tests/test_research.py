@@ -100,6 +100,45 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result.tool_calls, 1)
         self.tavily.assert_called_once()
 
+    def test_only_current_evidence_can_be_cited_but_old_pages_can_be_reopened(self) -> None:
+        other = URL + "-other"
+        self.tavily.side_effect = [
+            [HIT],
+            [],
+            [{**HIT, "url": other}],
+            [{"url": URL, "raw_content": "detail"}],
+        ]
+        first = run_task("/search a", self.session, model(Answer("A [1].")))
+        self.assertIn(URL, first.answer or "")
+        empty = run_task("/search b", self.session, model(Answer("Нет.")))
+        self.assertNotIn(URL, empty.answer or "")
+        self.assertIn("Нет.", empty.answer or "")
+        self.assertIn("не дал", empty.answer or "")
+        self.assertIn(URL, self.session.local("/sources") or "")
+        client = model(Answer(f"Старое [1] {URL}"), Answer("Новое [2]."))
+        current = run_task("/search c", self.session, client)
+        self.assertTrue(client.complete.call_args.args[0].final_only)
+        self.assertEqual(current.steps, 2)
+        self.assertIn(other, current.answer or "")
+        self.assertNotIn("[1]", current.answer or "")
+        reopened = run_task("открой первый", self.session, model(READ, Answer("Подробности [1].")))
+        self.assertIn(URL, reopened.answer or "")
+        self.assertNotIn(other, reopened.answer or "")
+
+    def test_invalid_source_id_url_and_retry_do_not_pollute_transcript(self) -> None:
+        for bad in ("См. [1, 99]", "См. [1](https://example.org/fake)", "См. [99] " + URL):
+            with self.subTest(bad=bad):
+                self.session.reset()
+                client = model(Answer(bad), Answer(bad))
+                result = run_task("/search a", self.session, client)
+                self.assertEqual((result.status, result.steps), ("invalid_citations", 2))
+                self.assertIsNone(result.answer)
+                self.assertNotIn(bad, [m.content for m in self.session.transcript.messages])
+        valid = run_task("/search a", self.session, model(Answer(f"См. [1]({URL})")))
+        self.assertEqual((valid.status, valid.answer), ("ok", f"См. [1]({URL})"))
+        plain = run_task("покажи массив", self.session, model(Answer("[99]")))
+        self.assertEqual(plain.answer, "[99]")
+
     def test_explicit_site_is_enforced_on_refinement(self) -> None:
         self.tavily.return_value = [HIT, {**HIT, "url": "https://docs.example.org.fake.org/test"}]
         llm = model(Answer("Факт [1]."))
