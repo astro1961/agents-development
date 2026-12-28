@@ -883,25 +883,24 @@ class _ChatApp:
         ws = getattr(files_cap, "workspace", None)
         ws_part = f" · папка: {safe(ws.root.name)}" if ws is not None else ""
         print(f"◆ Agent · {self.model_badge} ({self.model_name}){ws_part} · /help")
-        parts: list[str] = []
+        items: list[str] = []
         if "files" in self.session.capabilities:
-            parts.append("Файлы (/files)")
+            items.append("Файлы (/files)")
         if "tasks" in self.session.capabilities:
-            parts.append("Задачи (/tasks)")
+            items.append("Задачи (/tasks)")
         if self.session.memory:
-            parts.append("Память (/memory)")
+            items.append("Память (/memory)")
         if self.session.web:
-            parts.append("Веб: готов" if _web_ready() else "Веб: tavily-search не найден")
+            items.append("Веб: готов" if _web_ready() else "Веб: tavily-search не найден")
         if self.cloud:
-            parts.append(f"Модели (/model {'|'.join(self.presets)})")
-        if parts:
-            print("  " + " · ".join(parts))
-        if self.cloud:
-            resume_part = " · /resume — прошлый чат" if self.session.archive else ""
-            print(
-                f"  Alt+Enter — перенос · /model — смена модели{resume_part} · "
-                "Ctrl+C×2 или /exit — выход"
-            )
+            items.append(f"Модели (/model {'|'.join(self.presets)})")
+            items.append("Alt+Enter — перенос")
+            items.append("/model — смена модели")
+            if self.session.archive:
+                items.append("/resume — прошлый чат")
+            items.append("Ctrl+C×2 или /exit — выход")
+        for item in items:
+            print(f"◆ {item}")
 
     def _persist_setting(self, key: str, value: object) -> bool:
         if self.demo or not self.cloud:

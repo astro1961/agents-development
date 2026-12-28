@@ -392,3 +392,39 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(S_IMODE(hist_path.stat().st_mode), 0o600)
             loaded = _PrivateFileHistory(hist_path).load_history_strings()
             self.assertEqual(loaded, ["второй запрос", "первый запрос"])
+
+    def test_startup_banner_renders_each_item_on_its_own_line(self) -> None:
+        from agent.chat import _ChatApp
+        from agent.config import DEFAULT_PROFILE, load_profile
+        from agent.runtime import open_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, ws = root / "home", root / "astro"
+            home.mkdir()
+            ws.mkdir()
+            with (
+                patch.dict(os.environ, {"AGENT_HOME": str(home), "AGENT_WORKSPACE": str(ws)}),
+                open_session(load_profile(DEFAULT_PROFILE), chat=True) as session,
+                patch("agent.chat._web_ready", return_value=True),
+            ):
+                app = _ChatApp(session, {}, demo=False)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    app._print_banner()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(
+            lines,
+            [
+                f"◆ Agent · {app.model_badge} ({app.model_name}) · папка: astro · /help",
+                "◆ Файлы (/files)",
+                "◆ Задачи (/tasks)",
+                "◆ Память (/memory)",
+                "◆ Веб: готов",
+                f"◆ Модели (/model {'|'.join(app.presets)})",
+                "◆ Alt+Enter — перенос",
+                "◆ /model — смена модели",
+                "◆ /resume — прошлый чат",
+                "◆ Ctrl+C×2 или /exit — выход",
+            ],
+        )
