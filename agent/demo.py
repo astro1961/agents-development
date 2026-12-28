@@ -276,9 +276,12 @@ class DemoProvider(Provider):
         )
 
     def _decide(self, request: Request) -> Answer | ToolCall:
-        if request.observations:
-            return Answer(request.observations[-1].result)
-        text = request.question.strip()
+        if request.messages and request.messages[-1].role == "tool":
+            return Answer(request.messages[-1].content)
+        text = next(
+            (m.content.strip() for m in reversed(request.messages) if m.role == "user"),
+            "",
+        )
         if _looks_like_math(text):
             return ToolCall("calculate", {"expression": text})
         search = re.fullmatch(r"вакансии\s+(.+)", text, re.IGNORECASE)

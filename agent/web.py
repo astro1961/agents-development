@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .observability import LOG
 from .storage import has_secret
-from .tools import Arguments, RejectedArguments, Tool, ToolFailure, ToolSpec, text_arg
+from .tools import Arguments, Parameter, RejectedArguments, Tool, ToolFailure, ToolSpec, text_arg
 
 _IPV6_EMBEDDED = (
     ipaddress.IPv6Network("::/96"),
@@ -265,19 +265,17 @@ class Web:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.sources: dict[str, Source] = {}
-        self.previous_sources: dict[str, Source] = {}
-        self.begin("")
+        self.question = ""
+        self.searches = 0
+        self.extracts = 0
 
     def reset(self) -> None:
         self.sources.clear()
-        self.previous_sources.clear()
-        self.begin("")
+        self.question = ""
+        self.searches = 0
+        self.extracts = 0
 
     def begin(self, question: str) -> None:
-        if self.sources:
-            self.previous_sources = dict(self.sources)
-        self.sources.clear()
-        self.cited: tuple[str, ...] = ()
         self.question = question
         self.searches = 0
         self.extracts = 0
@@ -291,8 +289,12 @@ class Web:
             Tool(
                 ToolSpec(
                     "web_search",
-                    "Поиск. Для первоисточника используй query вида site:example.org запрос.",
-                    ("query",),
+                    "Веб-поиск через Tavily.",
+                    {
+                        "query": Parameter(
+                            description="Поисковый запрос (site:домен только для docs)"
+                        )
+                    },
                     sends_external=True,
                     untrusted_output=True,
                     domain="web",
@@ -302,8 +304,8 @@ class Web:
             Tool(
                 ToolSpec(
                     "web_extract",
-                    "source — номер результата или публичный URL из вопроса.",
-                    ("source",),
+                    "Прочитать страницу по номеру [N] из поиска или публичному URL.",
+                    {"source": Parameter(description="Номер [N] или URL")},
                     sends_external=True,
                     untrusted_output=True,
                     domain="web",
@@ -340,11 +342,11 @@ class Web:
             if not url or not snippet or url in used:
                 continue
             title = _clean(row.get("title"), 140)
-            prefix = f"{title} ({urlsplit(url).netloc})"
-            if size + len(prefix) + 20 >= self.limit:
-                break
             key = self._register(url, title)
-            text = f"[{key}] {prefix}\n{snippet}"[: self.limit - size]
+            header = f"[{key}] {title} ({urlsplit(url).netloc})\nURL: {url}"
+            if size + len(header) + 20 >= self.limit:
+                break
+            text = f"{header}\n{snippet}"[: self.limit - size]
             chunks.append(text)
             used.add(url)
             size += len(text) + 2
@@ -354,10 +356,8 @@ class Web:
         ref = text_arg(args, "source").strip()
         marker = re.fullmatch(r"\[(\d+)\]", ref)
         key_ref = marker[1] if marker else ref
-        source = self.sources.get(key_ref) or self.previous_sources.get(key_ref)
-        known_urls = {s.url for s in self.sources.values()} | {
-            s.url for s in self.previous_sources.values()
-        }
+        source = self.sources.get(key_ref)
+        known_urls = {s.url for s in self.sources.values()}
         url = source.url if source else public_url(ref)
         if not url or (
             not source
@@ -376,66 +376,9 @@ class Web:
             title = _clean(row.get("title"), 140) or (source.title if source else "")
             key = self._register(url, title)
             self.sources[key] = Source(self.sources[key].title, returned)
-            return f"[{key}] {self.sources[key].title}\n{content}"[: self.limit]
+            return f"[{key}] {self.sources[key].title}\nURL: {returned}\n{content}"[: self.limit]
         return "Текст страницы недоступен. Используй другие результаты или уточни запрос."
 
     def links(self, ids: list[str] | None = None) -> str:
         keys = list(self.sources) if ids is None else ids
         return "\n".join(f"[{k}] {self.sources[k].title}\n    {self.sources[k].url}" for k in keys)
-
-    def has_fabricated_refs(self, text: str) -> bool:
-        """True if prose contains unknown citation IDs, multi-citations, or raw URLs."""
-        prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
-        ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
-        if any(i not in self.sources for i in ids):
-            return True
-        if re.search(r"(?i)https?://|www\.|\]\(", text):
-            return True
-        return bool(
-            re.search(r"(?<!\w)\[\d+\s*[,;–—\-\s]\s*\d+", prose)
-            or re.search(r"(?<!\w)\[\d+\s*[,;–—-]", prose)
-        )
-
-    def answer(self, text: str) -> str | None:
-        """Validate references in prose and render web links only from current evidence."""
-        if self.used and not self.sources:
-            return "Не удалось найти подходящие источники. Попробуйте уточнить запрос."
-        if not self.used:
-            stripped = text.strip()
-            if stripped.startswith(("[", "{")):
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError:
-                    parsed = None
-                if isinstance(parsed, (list, dict)):
-                    return text
-        prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
-        if not self.used:
-            prose = re.sub(r"(?i)https?://[^\s<>]+", " ", prose)
-            # Ignore explicit local document references like "пункт [1]", "приложения [1] и [2]",
-            # "разделы [1], [2] и [3]", or "sections [1] and [2]".
-            prose = re.sub(
-                r"(?i)\b(?:пункт[а-яё]*|п\.|раздел[а-яё]*|приложени[а-яё]*|глав[а-яё]*|"
-                r"строк[а-яё]*|таблиц[а-яё]*|рисун[а-яё]*|параграф[а-яё]*|элемент[а-яё]*|"
-                r"индекс[а-яё]*|section[s]?|appendix|appendices|annex(?:es)?|item[s]?|"
-                r"line[s]?|row[s]?|table[s]?|figure[s]?)"
-                r"\s*\[\d+(?:\s*[,–—-]\s*\d+)*\](?:\s*(?:,|и|или|and|or|[–—-])\s*\[\d+\])*",
-                " ",
-                prose,
-            )
-            # Ignore inline JSON array literals like `items: [1]` or `= [1, 2]`.
-            prose = re.sub(r"[:=]\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]", " ", prose)
-        ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
-        multi = re.search(r"(?<!\w)\[\d+\s*[,;–—\-\s]\s*\d+", prose)
-        if not self.used:
-            return None if (ids or multi) else text
-        if (
-            not ids
-            or multi
-            or any(i not in self.sources for i in ids)
-            or re.search(r"(?i)https?://|www\.|\]\(", text)
-            or re.search(r"(?<!\w)\[\d+\s*[,;–—-]", prose)
-        ):
-            return None
-        self.cited = tuple(ids)
-        return text.rstrip() + "\n\nИсточники\n" + self.links(ids)

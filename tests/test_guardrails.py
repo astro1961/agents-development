@@ -78,20 +78,6 @@ class Guardrails(unittest.TestCase):
         self.assertTrue(public_url("https://1.1.1.1/"))
         self.assertTrue(public_url("https://example.org/manual"))
 
-    def test_code_and_url_are_not_invented_citations(self) -> None:
-        web = Web(4000)
-        plain = "Пример items[0] и `x = [1]` из https://example.org"
-        self.assertEqual(web.answer(plain), plain)
-        self.assertIsNone(web.answer("Неподтверждённый факт [1]"))
-        hit = {"url": "https://example.org", "content": "data"}
-        with patch("agent.web._tavily", return_value=[hit]):
-            web.search({"query": "test"}, 1)
-        code = "items[0] и `[9]`\n```py\nx = [7]\n```\nПример [1]"
-        self.assertIn("Источники", web.answer(code) or "")
-        self.assertIsNone(web.answer("items[1]"))
-        self.assertIsNone(web.answer("Факт [2]"))
-        self.assertIsNone(web.answer("https://example.org [1]"))
-
     def test_extract_accepts_only_equivalent_page(self) -> None:
         for target, ok in (
             ("https://www.example.org/topic/?a=1#ref", True),
@@ -109,31 +95,30 @@ class Guardrails(unittest.TestCase):
             if ok:
                 self.assertIn(public_url(target), web.links())
 
-    def test_only_web_and_verified_calculations_in_synthesis(self) -> None:
+    def test_web_search_includes_verified_urls_and_appends_sources_when_needed(self) -> None:
         model = Mock()
         model.complete.side_effect = [
-            ToolCall("skill_load", {"name": "check-sources"}),
             ToolCall("calculate", {"expression": "200*765"}),
             ToolCall("web_search", {"query": "A"}),
             ToolCall("web_search", {"query": "B"}),
             ToolCall("web_extract", {"source": "1"}),
-            ToolCall("web_extract", {"source": "https://example.org/second"}),
-            Answer("Ответ [1]"),
+            Answer("Итог: 153000 [1]."),
         ]
         with patch(
             "agent.web._tavily",
             return_value=[{"url": "https://example.org", "content": "DATA", "raw_content": "RAW"}],
         ):
-            result = run_task(
-                "вопрос https://example.org/second", self.session, model, approve=lambda _: True
-            )
+            result = run_task("вопрос", self.session, model, approve=lambda _: True)
         self.assertEqual(result.status, "ok")
-        final = model.complete.call_args.args[0]
-        self.assertTrue(final.final_only)
-        self.assertIn("DATA", final.question)
-        self.assertIn("153000", final.question)
-        self.assertIn("Проверенные вычисления", final.question)
-        self.assertNotIn("Навык подключён", final.question)
+        assert result.answer is not None
+        self.assertIn("Источники", result.answer)
+        self.assertIn("https://example.org", result.answer)
+        # Tool result itself already contains verified URL for streaming answers.
+        tool_msgs = [
+            m.content for m in model.complete.call_args.args[0].messages if m.role == "tool"
+        ]
+        self.assertTrue(any("URL: https://example.org" in t for t in tool_msgs))
+        self.assertTrue(any("153000" in t for t in tool_msgs))
 
     def test_secret_regex_has_no_quadratic_redos(self) -> None:
         for sample in (
@@ -165,15 +150,12 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(public_url("https://example.org./topic#sec"), "https://example.org/topic")
         self.assertTrue(public_url("https://[2606:4700:4700::1111]/"))
 
-    def test_site_flag_injection_and_multi_citation_guards(self) -> None:
+    def test_site_flag_injection_guard(self) -> None:
         web = Web(4000)
-        self.assertIsNone(web.answer("По данным [1, 2] и [1-3]."))
         hit = {"url": "https://example.org", "content": "data"}
         with patch("agent.web._tavily", return_value=[hit]) as mocked:
             web.search({"query": "site:--extract.com test"}, 1)
             self.assertEqual(mocked.call_args.kwargs["domain"], "")
-        for bad in ("Факт [1] и [2; 3]", "Факт [1] и [2—4]", "Факт [1] и [2 3]"):
-            self.assertIsNone(web.answer(bad), bad)
 
     def test_profile_limits_upper_bounds_and_symlink_toml_rejected(self) -> None:
         with self.assertRaises(ValueError):

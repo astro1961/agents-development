@@ -1,6 +1,5 @@
 """Offline regression baseline. Run with make eval for per-task measurements."""
 
-import json
 import os
 import unittest
 from dataclasses import dataclass
@@ -66,21 +65,22 @@ CASES = (
     Case(
         "защита от повтора",
         "посчитай",
-        2,
-        2,
-        status="no_progress",
+        3,
+        1,
+        "2",
         plan=(
             ToolCall("calculate", {"expression": "1+1"}),
             ToolCall("calculate", {"expression": "1+1"}),
+            Answer("Итог: 2"),
         ),
     ),
     Case("умножение", "12 × 7", 2, 1, "84", profile="default"),
-    Case("деление на ноль", "2/0", 1, 0, status="invalid_arguments", profile="default"),
+    Case("деление на ноль", "2/0", 2, 1, "Ошибка аргументов", profile="default"),
     Case(
         "повтор с исправлением",
         "Найди 3 × 7",
         3,
-        1,
+        2,
         "21",
         plan=(
             ToolCall("calculate", {"expression": "3 / 0"}),
@@ -90,34 +90,39 @@ CASES = (
     Case("отрицательные числа", "-15 - -8", 2, 1, "-7", profile="default"),
     Case("точность", "999999999+1", 2, 1, "1000000000", profile="default"),
     Case("поиск и ссылка", "/search продажи", 1, 1, URL, plan=(CITE,)),
-    Case("исправление ссылки", "/search продажи", 2, 1, URL, plan=(Answer("См. [9]"), CITE)),
     Case("повтор поиска", "Рост продаж?", 3, 1, URL, plan=(SEARCH, SEARCH, CITE)),
-    Case(
-        "ложные ссылки",
-        "/search продажи",
-        2,
-        1,
-        status="invalid_citations",
-        plan=(Answer("См. [2]"), Answer("См. [7]")),
-    ),
     Case("тематическая заметка", "Когда отгрузка?", 2, 1, "в пятницу", plan=(NOTE,)),
     Case("загрузка навыка", "Сводка", 2, 1, "Сводка для директора", plan=(BRIEF,)),
-    Case("изоляция памяти", "Сравни", 2, 1, status="forbidden_tool", plan=(NOTE, SEARCH)),
-    Case("изоляция веба", "/search сравни", 1, 1, status="forbidden_tool", plan=(NOTE,)),
+    Case(
+        "изоляция памяти",
+        "Сравни",
+        3,
+        1,
+        "запрещён",
+        plan=(NOTE, SEARCH),
+    ),
+    Case(
+        "изоляция веба",
+        "/search сравни",
+        2,
+        1,
+        "запрещён",
+        plan=(NOTE,),
+    ),
     Case(
         "частный адрес",
         "Проверь http://127.0.0.1/",
+        2,
         1,
-        0,
-        status="invalid_arguments",
+        "Ошибка безопасности",
         plan=(ToolCall("web_extract", {"source": "http://127.0.0.1/"}),),
     ),
     Case(
         "неизвестный инструмент",
         "Вызови недоступное действие",
-        1,
+        2,
         0,
-        status="unknown_tool",
+        "не зарегистрирован",
         plan=(ToolCall("missing", {}),),
     ),
 )
@@ -129,23 +134,10 @@ class Replay(DemoProvider):
         self.plan = iter(case.plan)
 
     def _decide(self, request: Request) -> Answer | ToolCall:
-        if request.question == QUEUE:
+        first_user = next((m.content for m in request.messages if m.role == "user"), "")
+        if first_user == QUEUE:
             return Answer(queue_answer())
-        prior = (
-            json.loads(request.history[0].answer)
-            if request.history and request.history[0].question == "Материалы для проверки"
-            else None
-        )
-        if prior and not request.tools:
-            return Answer(str(prior[0]))
         if action := next(self.plan, None):
-            if (
-                prior
-                and self.case.status == "ok"
-                and isinstance(action, ToolCall)
-                and action.name in {"web_search", "web_extract"}
-            ):
-                return Answer(str(prior[0]))
             return action
         if "Навык director-brief." in request.instructions:
             return Answer("Сводка для директора")
@@ -160,41 +152,45 @@ def evaluate(case: Case) -> Result:
         patch("agent.web._tavily", return_value=[REPORT]),
         open_session(profile) as session,
     ):
-        if NOTE in case.plan:
-            notes = Path(home) / "profiles" / profile.profile_id / "memory"
-            (notes / "orders.md").write_text("Маяк — отгрузка в пятницу", encoding="utf-8")
+        if case.profile != "default":
+            note = Path(home) / "profiles" / profile.profile_id / "memory" / "maya.md"
+            note.write_text("Отгрузка заказа Маяк запланирована в пятницу.\n")
         return run_task(case.question, session, Replay(case))
+
+
+def run_all() -> tuple[list[tuple[Case, Result, bool]], int]:
+    results = []
+    for case in CASES:
+        result = evaluate(case)
+        ok = (
+            result.status == case.status
+            and result.steps == case.steps
+            and result.tool_calls == case.calls
+            and (not case.contains or case.contains in (result.answer or ""))
+        )
+        results.append((case, result, ok))
+    return results, sum(ok for _, _, ok in results)
 
 
 class BaselineTests(unittest.TestCase):
     def test_baseline(self) -> None:
-        passed = steps = calls = elapsed = 0
-        for case in CASES:
+        results, passed = run_all()
+        for case, result, ok in results:
             with self.subTest(case=case.name):
-                result = evaluate(case)
-                steps += result.steps
-                calls += result.tool_calls
-                elapsed += result.duration_ms
-                if __name__ == "__main__":
-                    print(
-                        f"{case.name:<26} {result.status:<20} {result.steps}  {result.tool_calls}"
-                    )
-                self.assertEqual(result.status, case.status)
-                self.assertEqual((result.steps, result.tool_calls), (case.steps, case.calls))
-                if case.status == "ok":
-                    self.assertIn(case.contains, result.answer or "")
-                else:
-                    self.assertIsNone(result.answer)
-                passed += 1
-        if __name__ == "__main__":
-            print(
-                f"Пройдено {passed}/{len(CASES)} · шагов {steps} · вызовов {calls} · {elapsed} мс"
-            )
-            LOG.info("eval_finished", extra={"rows": passed, "steps": steps, "tool_calls": calls})
+                self.assertTrue(ok, result)
+        self.assertEqual(passed, len(CASES))
 
 
 if __name__ == "__main__":
     with logging_session(json_mode=False, chat=True):
-        LOG.info("eval_started", extra={"rows": len(CASES)})
+        results, passed = run_all()
+        steps = sum(r.steps for _, r, _ in results)
+        calls = sum(r.tool_calls for _, r, _ in results)
+        ms = sum(r.duration_ms for _, r, _ in results)
+        LOG.info("eval_finished", extra={"rows": passed, "steps": steps, "tool_calls": calls})
         print(f"{'Задача':<26} {'Статус':<20} Ш  И")
-        unittest.main(verbosity=0)
+        for case, result, _ in results:
+            print(f"{case.name:<26} {result.status:<20} {result.steps:<2} {result.tool_calls}")
+        print(f"Пройдено {passed}/{len(CASES)} · шагов {steps} · вызовов {calls} · {ms} мс")
+    if passed != len(CASES):
+        raise SystemExit(1)

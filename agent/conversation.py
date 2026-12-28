@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .config import Limits
 from .observability import LOG
-from .providers import Turn
+from .providers import Message, Turn, group_turns
 from .search import search_files
 from .storage import (
     MemoryErrorLocal,
@@ -53,66 +53,152 @@ def _excerpt(text: str, size: int) -> str:
     return _clip(key, size)
 
 
-class History:
+class Transcript:
+    """Append-only live conversation messages with atomic turn compaction."""
+
     def __init__(self, limits: Limits) -> None:
         self.limits = limits
-        self.recent: list[Turn] = []
+        self.messages: list[Message] = []
         self.notes: list[str] = []
         self.compacted = 0
 
-    def turns(self) -> tuple[Turn, ...]:
+    @property
+    def turn_count(self) -> int:
+        return sum(1 for m in self.messages if m.role == "user")
+
+    def to_messages(self) -> tuple[Message, ...]:
         if self.notes:
-            return (Turn(_LABEL, "\n".join(self.notes)), *self.recent)
-        return tuple(self.recent)
+            return (
+                Message("user", _LABEL),
+                Message("assistant", "\n".join(self.notes)),
+                *self.messages,
+            )
+        return tuple(self.messages)
 
     def size(self) -> int:
-        return sum(len(t.question) + len(t.answer) for t in self.turns())
+        total = sum(len(n) for n in self.notes) + (len(_LABEL) if self.notes else 0)
+        for m in self.messages:
+            total += len(m.content) + len(m.tool_name)
+        return total
 
-    def _fold(self) -> None:
-        turn = self.recent.pop(0)
-        budget = min(2000, self.limits.history_chars // 4)
-        width = min(160, (budget - 8) // 3)
-        self.notes.append(
-            f"• {_excerpt(turn.question, width)} → {_excerpt(turn.answer, width * 2)}"
+    def append(self, message: Message) -> None:
+        self.messages.append(message)
+
+    def add_pair(self, question: str, answer: str) -> None:
+        self.messages.append(Message("user", question))
+        self.messages.append(Message("assistant", answer))
+        self.trim_to_limits()
+
+    def _summarize_group(self, group: list[Message], width: int) -> str:
+        question = next((m.content for m in group if m.role == "user"), "")
+        answer = next(
+            (m.content for m in reversed(group) if m.role == "assistant" and m.content.strip()),
+            "",
         )
-        # Keep the original topic and the latest extracts that fit.
+        tools = [m.tool_name for m in group if m.role == "tool" and m.tool_name]
+        if not answer and tools:
+            answer = f"инструменты: {', '.join(dict.fromkeys(tools))}"
+        return f"• {_excerpt(question, width)} → {_excerpt(answer or 'без ответа', width * 2)}"
+
+    def _fold_oldest(self) -> bool:
+        groups = group_turns(self.messages)
+        if len(groups) <= 1:
+            return False
+        dropped = groups.pop(0)
+        limit = self.limits.history_chars or 16_000
+        budget = min(2400, max(64, (limit - len(_LABEL)) // 3))
+        width = max(16, min(160, (budget - 8) // 3))
+        self.notes.append(self._summarize_group(dropped, width))
         while len("\n".join(self.notes)) > budget:
             self.notes.pop(1 if len(self.notes) > 2 else 0)
+        self.messages = [m for g in groups for m in g]
         self.compacted += 1
+        return True
 
     def compact(self) -> None:
-        while len(self.recent) > 1:
-            self._fold()
+        while self._fold_oldest():
+            pass
+
+    def compact_source(self) -> str:
+        groups = group_turns(self.messages)
+        if len(groups) < 2:
+            return ""
+        parts: list[str] = []
+        if self.notes:
+            parts.append("Ранее сжато:\n" + "\n".join(self.notes))
+        for idx, group in enumerate(groups[:-1], start=1):
+            q = next((m.content for m in group if m.role == "user"), "")
+            a = next(
+                (m.content for m in reversed(group) if m.role == "assistant" and m.content.strip()),
+                "",
+            )
+            tools = [m.tool_name for m in group if m.role == "tool" and m.tool_name]
+            t_note = f" [инструменты: {', '.join(dict.fromkeys(tools))}]" if tools else ""
+            parts.append(f"Ход {idx}{t_note}\nПользователь: {q}\nАссистент: {a or '(прервано)'}")
+        return "\n\n".join(parts)[:12_000]
 
     def compact_with_summary(self, summary: str) -> None:
-        if len(self.recent) < 2:
+        groups = group_turns(self.messages)
+        if len(groups) < 2:
             return
-        budget = min(2400, max(512, self.limits.history_chars // 3))
+        limit = self.limits.history_chars or 16_000
+        budget = min(3000, max(512, limit // 3))
         cleaned = _clip(summary.strip(), budget)
         if not cleaned:
             self.compact()
             return
-        dropped = len(self.recent) - 1
-        self.recent = self.recent[-1:]
+        dropped = len(groups) - 1
+        self.messages = list(groups[-1])
         self.notes = [line.strip() for line in cleaned.splitlines() if line.strip()]
         self.compacted += dropped
 
-    def add(self, turn: Turn) -> None:
+    def trim_to_limits(self) -> None:
         count, limit = self.limits.history_turns, self.limits.history_chars
         if not count:
+            self.messages.clear()
+            self.notes.clear()
             return
-        answer = turn.answer.split("\n\nИсточники\n", 1)[0]
-        self.recent.append(Turn(turn.question, answer))
-        if not limit:
-            self.recent = self.recent[-count:]
-            return
-        while len(self.recent) > 1 and (len(self.recent) > count or self.size() > limit):
-            self._fold()
-        if self.size() > limit:
-            # A single large pair still has to fit after the digest.
-            free = limit - self.size() + len(turn.question) + len(answer)
-            qsize = min(len(turn.question), max(free // 2, free - len(answer)))
-            self.recent[-1] = Turn(_clip(turn.question, qsize), _clip(answer, free - qsize))
+        while self.turn_count > count:
+            if not self._fold_oldest():
+                break
+        if limit:
+            while self.turn_count > 1 and self.size() > limit:
+                if not self._fold_oldest():
+                    break
+            if self.size() > limit and len(self.messages) == 2:
+                while self.notes and sum(len(n) for n in self.notes) + len(_LABEL) > max(
+                    0, limit // 2
+                ):
+                    self.notes.pop(0)
+                overhead = sum(len(n) for n in self.notes) + (len(_LABEL) if self.notes else 0)
+                free = max(0, limit - overhead)
+                q, a = self.messages[0].content, self.messages[1].content
+                qsize = min(len(q), max(free // 2, free - len(a)))
+                self.messages[0] = Message("user", _clip(q, qsize))
+                self.messages[1] = Message("assistant", _clip(a, free - qsize))
+
+    def forget(self, text: str) -> bool:
+        needle = text.casefold()
+        groups = group_turns(self.messages)
+        kept = [
+            g for g in groups if not any(needle in m.content.casefold() for m in g if m.content)
+        ]
+        kept_notes = [n for n in self.notes if needle not in n.casefold()]
+        changed = len(kept) != len(groups) or len(kept_notes) != len(self.notes)
+        if changed:
+            self.messages = [m for g in kept for m in g]
+            self.notes = kept_notes
+        return changed
+
+    @classmethod
+    def from_turns(cls, turns: list[Turn], limits: Limits) -> "Transcript":
+        transcript = cls(limits)
+        for turn in turns:
+            transcript.add_pair(turn.question, turn.answer)
+        return transcript
+
+
+History = Transcript
 
 
 def _block(text: str) -> str:
@@ -258,7 +344,7 @@ class Archive:
             if not turn.question.strip() or not turn.answer.strip():
                 raise MemoryErrorLocal("Пустая реплика в диалоге.")
             turns.append(turn)
-            history.add(turn)
+            history.add_pair(turn.question, turn.answer)
             if cut and i == cut + 1 and limits.history_chars:
                 history.compact()
         self.reset()

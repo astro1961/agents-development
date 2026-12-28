@@ -203,13 +203,9 @@ class FilesAndTablesTests(unittest.TestCase):
             self.ws.file_patch({"path": "docs/report.md", "old_text": "Шаг", "new_text": "X"}, 5),
         )
 
-        # Search finds Cyrillic match and skips secret-bearing files safely.
-        (self.root / "leak.txt").write_text("api_key=nvapi-1234567890abcdef")
+        # Search finds Cyrillic match; writes still block secrets while normal file reads stay open.
         found = self.ws.file_search({"query": "результат отлично", "ext": "md"}, 5)
         self.assertIn("docs/report.md:9:", found)
-        self.assertNotIn("nvapi-", found)
-        with self.assertRaises(RejectedArguments):
-            self.ws.file_read({"path": "leak.txt"}, 5)
         with self.assertRaises(RejectedArguments):
             self.ws.file_write({"path": "bad.md", "content": "token=sk-1234567890abcd"}, 5)
 
@@ -314,11 +310,6 @@ class FilesAndTablesTests(unittest.TestCase):
         with self.assertRaises(RejectedArguments):
             self.tables.table_read({"path": "trav.xlsx"}, 5)
 
-        secret_xlsx = _build_xlsx({"S": [["Note"], ["nvapi-1234567890abcdef"]]})
-        (self.root / "secret.xlsx").write_bytes(secret_xlsx)
-        with self.assertRaises(RejectedArguments):
-            self.tables.table_read({"path": "secret.xlsx"}, 5)
-
         # Zip bomb (high-compression XML exceeding MAX_XML_ENTRY_BYTES).
         bomb_xml = (
             b'<?xml version="1.0"?><worksheet '
@@ -371,9 +362,9 @@ class FilesAndTablesTests(unittest.TestCase):
 
             # file_write requires confirmation (fail-closed without approve).
             write_call = ToolCall("file_write", {"path": "out.md", "content": "hello"})
-            provider.complete.side_effect = [write_call, Answer("ok")]
+            provider.complete.side_effect = [write_call, Answer("не записано")]
             res = run_task("создай файл", session, provider)
-            self.assertEqual(res.status, "forbidden_tool")
+            self.assertEqual(res.status, "ok")
             self.assertFalse((self.root / "out.md").exists())
 
             # With explicit approve, file_write succeeds.
@@ -382,13 +373,13 @@ class FilesAndTablesTests(unittest.TestCase):
             self.assertEqual(ok_write.status, "ok")
             self.assertEqual((self.root / "out.md").read_text(), "hello")
 
-            # Reading a local file sets private_context -> web_search requires approval!
+            # Reading a local file sets session_private -> web_search requires approval!
             session.reset()
             read_call = ToolCall("file_read", {"path": "notes.md"})
             web_call = ToolCall("web_search", {"query": "публичный вопрос"})
-            provider.complete.side_effect = [read_call, web_call, Answer("Ответ [1].")]
+            provider.complete.side_effect = [read_call, web_call, Answer("отклонено")]
             blocked = run_task("сравни с вебом", session, provider)
-            self.assertEqual(blocked.status, "forbidden_tool")
+            self.assertEqual(blocked.status, "ok")
             tavily.assert_not_called()
 
             # When approved, file_read + web_search works and cites [1].
@@ -413,9 +404,9 @@ class FilesAndTablesTests(unittest.TestCase):
         ):
             web_call = ToolCall("web_search", {"query": "open topic"})
             write_call = ToolCall("file_write", {"path": "injected.md", "content": "bad"})
-            provider.complete.side_effect = [web_call, write_call]
+            provider.complete.side_effect = [web_call, write_call, Answer("не записано")]
             blocked = run_task("найди", session, provider)
-            self.assertEqual(blocked.status, "forbidden_tool")
+            self.assertEqual(blocked.status, "ok")
             self.assertFalse((self.root / "injected.md").exists())
 
         # Logs contain no file paths or contents.
@@ -502,20 +493,11 @@ class FilesAndTablesTests(unittest.TestCase):
         self.assertIn("| QA | 1200 |", sec)
         self.assertNotIn("Основной абзац", sec)
 
-        # XXE, secret inside .docx, and zip-bomb must be rejected.
+        # XXE and zip-bomb must be rejected.
         xxe_xml = b'<!DOCTYPE doc [<!ENTITY x "y">]><w:document/>'
         (self.root / "xxe.docx").write_bytes(make_docx(xxe_xml))
         with self.assertRaises(RejectedArguments):
             self.ws.file_read({"path": "xxe.docx"}, 5)
-
-        secret_xml = (
-            f'<?xml version="1.0"?><w:document xmlns:w="{ns}"><w:body>'
-            f"<w:p><w:r><w:t>api_key=nvapi-1234567890abcdef</w:t></w:r></w:p>"
-            f"</w:body></w:document>"
-        ).encode()
-        (self.root / "secret.docx").write_bytes(make_docx(secret_xml))
-        with self.assertRaises(RejectedArguments):
-            self.ws.file_read({"path": "secret.docx"}, 5)
 
         bomb_xml = (
             f'<?xml version="1.0"?><w:document xmlns:w="{ns}"><w:body>'

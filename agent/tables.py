@@ -14,7 +14,6 @@ from xml.etree import ElementTree as ET
 
 from .files import Workspace
 from .observability import LOG
-from .storage import has_secret
 from .tools import (
     ActionError,
     Arguments,
@@ -515,10 +514,6 @@ def _parse_xlsx(raw: bytes, sheet_name: str = "") -> TableData:
         for row in grid:
             if len(row) < max_col:
                 row.extend("" for _ in range(max_col - len(row)))
-        # Scan extracted text for secrets before returning to the model.
-        joined = "\n".join("\t".join(r) for r in grid)
-        if has_secret(joined):
-            raise RejectedArguments
         f_counts = [0] * max_col
         mf_counts = [0] * max_col
         for fmap in formula_rows[1:]:

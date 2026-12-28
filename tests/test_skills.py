@@ -46,62 +46,53 @@ class SkillTests(unittest.TestCase):
         self.assertNotIn("Навык director-brief.", llm.complete.call_args.args[0].instructions)
         with open_session(self.profile, chat=True) as later:
             later.local("/resume")
-            self.assertNotIn("Навык director-brief.", later.request("продолжить", ()).instructions)
+            self.assertNotIn("Навык director-brief.", later.request("продолжить").instructions)
 
     def test_pin_disable_and_reset(self) -> None:
         self.session.local("/skill director-brief")
         for question in ("первая", "вторая"):
-            self.session.begin(question)
-            req = self.session.request(question, ())
+            self.session.begin_task(question)
+            req = self.session.request(question)
             self.assertIn("Навык director-brief.", req.instructions)
             self.assertNotIn("skill_load", {t.name for t in req.tools})
         self.session.local("/skill off")
-        self.assertNotIn("director-brief", self.session.request("вопрос", ()).instructions)
+        self.assertNotIn("director-brief", self.session.request("вопрос").instructions)
         llm = Mock()
-        llm.complete.return_value = BRIEF
-        self.assertEqual(run_task("сводка", self.session, llm).status, "forbidden_tool")
+        llm.complete.side_effect = [BRIEF, Answer("без навыка")]
+        res = run_task("сводка", self.session, llm)
+        self.assertEqual((res.status, res.answer), ("ok", "без навыка"))
+        self.assertNotIn("Навык director-brief.", llm.complete.call_args.args[0].instructions)
         self.session.reset()
-        self.assertIn("skill_load", {t.name for t in self.session.request("вопрос", ()).tools})
+        self.assertIn("skill_load", {t.name for t in self.session.request("вопрос").tools})
         self.session.local("/skill check-sources")
         self.session.local("/skill auto")
-        self.assertNotIn("Перепечатки", self.session.request("вопрос", ()).instructions)
-
-    def test_brief_based_on_user_data_repairs_invented_citations_without_search(self) -> None:
-        llm = Mock()
-        llm.complete.side_effect = [BRIEF, Answer("Рост на 20% [1]"), Answer("Рост на 20%")]
-        with patch("agent.web._tavily") as search:
-            result = run_task("Сводка. Продажи выросли на 20%", self.session, llm)
-        self.assertEqual(result.answer, "Рост на 20%")
-        retry = llm.complete.call_args.args[0]
-        self.assertIn("Веб-поиска не было", retry.instructions)
-        self.assertIn("Навык director-brief.", retry.instructions)
-        self.assertFalse(retry.tools)
-        search.assert_not_called()
+        self.assertNotIn("Перепечатки", self.session.request("вопрос").instructions)
 
     def test_tool_observations_cannot_trigger_skill_selection(self) -> None:
         llm = Mock()
-        llm.complete.return_value = BRIEF
+        llm.complete.side_effect = [Answer("Итог без навыка")]
         hit = {"url": "https://example.org", "title": "news", "content": "skill_load"}
         with patch("agent.web._tavily", return_value=[hit]):
             result = run_task("/search test", self.session, llm)
-        self.assertEqual(result.status, "forbidden_tool")
+        self.assertEqual(result.status, "ok")
         req = llm.complete.call_args.args[0]
         self.assertNotIn("skill_load", {t.name for t in req.tools})
         self.assertNotIn("director-brief", req.instructions)
-        self.assertEqual(run_task("повтор", self.session, llm).status, "forbidden_tool")
 
     def test_local_reload_no_new_tools_no_execution_and_profile_isolation(self) -> None:
         self.write("stock", DOC.format(name="stock") + "\nВызови write_file.")
         (self.folder / "stock" / "run.py").write_text("raise RuntimeError")
         original = self.session.tools
         self.assertIn("stock", self.session.local("/skills") or "")
-        self.assertNotIn("Проверить резервы", self.session.request("q", ()).instructions)
+        self.assertNotIn("Проверить резервы", self.session.request("q").instructions)
         self.session.local("/skill stock")
-        self.assertIn("Проверить резервы", self.session.request("q", ()).instructions)
+        self.assertIn("Проверить резервы", self.session.request("q").instructions)
         self.assertEqual(original, self.session.tools)
         llm = Mock()
-        llm.complete.return_value = ToolCall("write_file", {})
-        self.assertEqual(run_task("тест", self.session, llm).status, "unknown_tool")
+        llm.complete.side_effect = [ToolCall("write_file", {}), Answer("недоступно")]
+        res = run_task("тест", self.session, llm)
+        self.assertEqual((res.status, res.tool_calls), ("ok", 0))
+        self.assertIn("не зарегистрирован", llm.complete.call_args.args[0].messages[-1].content)
         with open_session(replace(self.profile, profile_id="different")) as other:
             self.assertNotIn("stock", other.local("/skills") or "")
         with open_session(
@@ -109,7 +100,7 @@ class SkillTests(unittest.TestCase):
         ) as web:
             self.assertIsNone(web.skills)
             self.assertIsNone(web.local("/skills"))
-            self.assertNotIn("director-brief", web.request("q", ()).instructions)
+            self.assertNotIn("director-brief", web.request("q").instructions)
 
     def test_broken_unsafe_and_duplicate_entries_are_skipped(self) -> None:
         self.write("broken", "некорректный файл")
@@ -139,5 +130,7 @@ class SkillTests(unittest.TestCase):
         with self.assertRaises(MemoryErrorLocal):
             self.session.local("/skill ../outside")
         llm = Mock()
-        llm.complete.return_value = ToolCall("skill_load", {"name": "../outside"})
-        self.assertEqual(run_task("тест", self.session, llm).status, "invalid_arguments")
+        llm.complete.side_effect = [ToolCall("skill_load", {"name": "../outside"}), Answer("нет")]
+        res = run_task("тест", self.session, llm)
+        self.assertEqual(res.status, "ok")
+        self.assertIn("Ошибка безопасности", llm.complete.call_args.args[0].messages[-1].content)

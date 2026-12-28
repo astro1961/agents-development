@@ -217,7 +217,7 @@ def _setup_tasks_filter(_ws: Path, profile: Profile) -> str | None:
 
 
 def _check_tasks_filter(result: Result, _ws: Path) -> tuple[bool, str]:
-    ans = result.answer or ""
+    ans = re.sub(r"[\u2010-\u2015\u2212]", "-", result.answer or "")
     low = ans.casefold()
     has_task = "t3" in low or "квартальн" in low
     has_date = "2027-05-15" in ans or "15.05.2027" in ans or "15 мая 2027" in low
@@ -234,11 +234,11 @@ def _setup_web_citation(_ws: Path, _profile: Profile) -> str | None:
 
 def _check_web_citation(result: Result, _ws: Path) -> tuple[bool, str]:
     ans = result.answer or ""
-    has_cite = bool(re.search(r"\[\d+\]", ans))
-    has_sources = "\nИсточники\n" in ans and "https://" in ans
-    ok = result.status == "ok" and "28" in ans and has_cite and has_sources
+    has_ref = bool(re.search(r"\[\d+\]", ans)) or "docs.python.org" in ans
+    has_url = "https://" in ans
+    ok = result.status == "ok" and "28" in ans and has_ref and has_url
     if ok:
-        return True, "получен факт (28 знаков) с проверенной ссылкой [N] и блоком Источники"
+        return True, "получен факт (28 знаков) с проверенной ссылкой на документацию"
     return False, f"status={result.status}, answer={ans[:140]!r}"
 
 

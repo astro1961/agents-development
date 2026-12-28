@@ -53,8 +53,15 @@ class NvidiaTests(unittest.TestCase):
     def test_repeat(self, connection: Mock) -> None:
         response = connection.return_value.getresponse.return_value
         response.status = 200
-        response.read.side_effect = [action("one"), action("two")]
-        self.assertEqual(execute(ARGS).status, "no_progress")
+        response.read.side_effect = [
+            action("one"),
+            action("two"),
+            json.dumps(
+                {"choices": [{"finish_reason": "stop", "message": {"content": "Итог 84"}}]}
+            ).encode(),
+        ]
+        res = execute(ARGS)
+        self.assertEqual((res.status, res.answer, res.tool_calls), ("ok", "Итог 84", 1))
 
     def test_errors(self, connection: Mock) -> None:
         response = connection.return_value.getresponse.return_value

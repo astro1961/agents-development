@@ -12,8 +12,8 @@ from typing import NoReturn
 
 from .config import DEFAULT_PROFILE, apply_model, demo_profile, load_models, load_profile
 from .core import Result, run_task
+from .guard import Deny
 from .harness import Session
-from .hooks import Deny
 from .memory import MemoryErrorLocal
 from .observability import LOG, logging_session, safe
 from .providers import ProviderFailure
@@ -207,7 +207,7 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
 
 
 _CHAT_VALUE_FLAGS = frozenset({"--model", "--workspace", "--profile"})
-_CHAT_BOOL_FLAGS = frozenset({"--demo", "--recover"})
+_CHAT_BOOL_FLAGS = frozenset({"--demo"})
 
 
 def _is_chat_invocation(argv: Sequence[str]) -> tuple[bool, Sequence[str]]:

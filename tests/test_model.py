@@ -9,7 +9,7 @@ from agent.config import Limits, Profile, load_profile
 from agent.core import run_task
 from agent.demo import calculate
 from agent.llm import NVIDIAProvider, decode, payload, read_stream
-from agent.providers import Answer, ModelResponse, Observation, ProviderFailure, Request
+from agent.providers import Answer, Message, ModelResponse, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import InvalidArguments, ToolCall
 
@@ -52,7 +52,7 @@ class ModelTests(unittest.TestCase):
         base = 'provider="nvidia"\ninstructions="text"\ntools=[]\n[model]\n'
         path.write_text(base + 'name="demo/name"\nmax_tokens=4096\ntemperature=0.25\nthinking=true')
         with open_session(load_profile(path)) as session:
-            body = payload(session.request("q", ()))
+            body = payload(session.request("q"))
             self.assertEqual(body["model"], "demo/name")
             self.assertEqual(body["max_tokens"], 4096)
             self.assertEqual(body["temperature"], 0.25)
@@ -71,10 +71,21 @@ class ModelTests(unittest.TestCase):
                 load_profile(path)
 
     def test_local_ids_are_nonempty_distinct_and_match(self) -> None:
-        calls = [
-            ToolCall("calculate", {"expression": "1+1"}, key) for key in (None, None, "local_1")
-        ]
-        req = Request("", (), "test", (), tuple(Observation(call, "2") for call in calls))
+        calls = tuple(
+            ToolCall("calculate", {"expression": "1+1"}, key) for key in ("c1", "c2", "local_1")
+        )
+        msgs = (
+            Message("user", "test"),
+            *(
+                m
+                for c in calls
+                for m in (
+                    Message("assistant", "", tool_calls=(c,)),
+                    Message("tool", "2", tool_call_id=c.call_id or "", tool_name="calculate"),
+                )
+            ),
+        )
+        req = Request("", msgs)
         messages = payload(req)["messages"][2:]
         ids = [m["tool_calls"][0]["id"] for m in messages[::2]]
         self.assertTrue(all(ids))
@@ -91,10 +102,11 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(messages[-3]["tool_calls"]), 2)
         self.assertEqual([m["content"] for m in messages[-2:]], ["3", "7"])
         model.complete.side_effect = [
-            decode(response("tool_calls", tool_calls=[function(i, "1+2") for i in range(3)]))
+            decode(response("tool_calls", tool_calls=[function(i, f"{i}+2") for i in range(3)])),
+            Answer("Итог по доступным"),
         ]
         result = run_task("q", self.session, model)
-        self.assertEqual((result.status, result.tool_calls), ("tool_limit", 0))
+        self.assertEqual((result.status, result.tool_calls), ("ok", 2))
 
     def test_stream_interleaved_calls_and_reasoning(self) -> None:
         events = [
@@ -143,11 +155,11 @@ class ModelTests(unittest.TestCase):
         with self.assertLogs("agent", level="INFO") as log:
             result = run_task("q", self.session, provider)
         self.assertEqual(result.status, "output_limit")
-        self.assertEqual(self.session.history_size, 0)
+        self.assertIsNone(self.session.archive)
         meta = result
-        self.assertEqual(result.reasoning_chars, 6)
+        self.assertEqual(result.reasoning_chars, 12)
         self.assertEqual(meta.finish_reason, "length")
-        self.assertEqual(meta.usage["reasoning_tokens"], 3)
+        self.assertEqual(meta.usage["reasoning_tokens"], 6)
         self.assertNotIn("hidden", repr(meta) + repr(log.output))
 
     def test_malformed_batch(self) -> None:
@@ -165,13 +177,10 @@ class ModelTests(unittest.TestCase):
             Answer("9"),
         ]
         result = run_task("q", self.session, model)
-        self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 1))
-        sent = model.complete.call_args_list[1].args[0].observations[0]
-        self.assertIn("invalid_arguments", sent.result)
-        self.assertNotIn("1/0", sent.result)
-        model.complete.side_effect = [bad, bad, Answer("ignored")]
-        result = run_task("q", self.session, model)
-        self.assertEqual((result.status, result.steps), ("invalid_arguments", 2))
+        self.assertEqual((result.answer, result.steps, result.tool_calls), ("9", 3, 2))
+        sent = model.complete.call_args_list[1].args[0].messages[-1]
+        self.assertIn("Ошибка аргументов", sent.content)
+        self.assertNotIn("1/0", sent.content)
         model.complete.side_effect = [ToolCall("calculate", {}), Answer("corrected")]
         self.assertEqual(run_task("q", self.session, model).answer, "corrected")
 

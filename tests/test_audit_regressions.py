@@ -32,11 +32,10 @@ from agent.config import apply_model, load_profile
 from agent.core import run_task
 from agent.demo import DemoProvider, calculate
 from agent.files import Workspace
-from agent.hooks import Hook, TaskContext
+from agent.guard import Deny, TaskEvents
 from agent.markdown import _display_width, render_markdown
 from agent.observability import LOG, logging_session
-from agent.providers import Answer, ModelResponse, Observation, ProviderFailure, ToolBatch
-from agent.recovery import Recovery
+from agent.providers import Answer, ModelResponse, ProviderFailure, ToolBatch
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal, isolated_home, profile_path, read_builtin_text
 from agent.tables import Tables, parse_numeric
@@ -161,10 +160,10 @@ class AuditRegressionTests(unittest.TestCase):
             bot = _stub(
                 ToolCall("task_update", {"task_id": "T1", "status": "done"}),
                 ToolCall("web_search", {"query": "synthetic-tag"}),
-                Answer("Итог [1]"),
+                Answer("Поиск отклонён."),
             )
             res = run_task("Проверь статус", session, bot)
-            self.assertEqual(res.status, "forbidden_tool")
+            self.assertEqual(res.status, "ok")
             self.net.assert_not_called()
 
         # /resume preserves private taint (in same & new session), while /new clears it cleanly.
@@ -184,12 +183,11 @@ class AuditRegressionTests(unittest.TestCase):
 
             # Same-session /resume must still guard web_search.
             session.local(f"/resume {saved_id}")
-            blocked_same = run_task(
+            run_task(
                 "поищи это",
                 session,
-                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Ок [1]")),
+                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Отклонено.")),
             )
-            self.assertEqual(blocked_same.status, "forbidden_tool")
             self.net.assert_not_called()
 
             # /new resets privacy taint cleanly when memory is empty.
@@ -206,12 +204,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.net.reset_mock()
         with open_session(self.profile, chat=True) as reopened:
             reopened.local(f"/resume {saved_id}")
-            blocked_reopen = run_task(
+            run_task(
                 "поищи это",
                 reopened,
-                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Ок [1]")),
+                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Отклонено.")),
             )
-            self.assertEqual(blocked_reopen.status, "forbidden_tool")
             self.net.assert_not_called()
 
     def test_p1_3_table_limits_and_wide_rows_stop_aggregation(self) -> None:
@@ -410,23 +407,15 @@ class AuditRegressionTests(unittest.TestCase):
 
     def test_p1_7_action_error_batch_prevalidation_and_mutation_notice_on_failure(self) -> None:
         Path("exists.txt").write_text("keep", encoding="utf-8")
-
-        class Monitor(Hook):
-            def __init__(self) -> None:
-                self.errors: list[bool] = []
-
-            def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
-                self.errors.append(observation.error)
-                return observation.result
-
-        mon = Monitor()
-        with open_session(self.profile, hooks=[mon]) as session:
+        errors_seen: list[bool] = []
+        events = TaskEvents(on_tool_done=lambda _c, _ms, err: errors_seen.append(err))
+        with open_session(self.profile) as session:
             bot = _stub(
                 ToolCall("file_write", {"path": "exists.txt", "content": "overwrite"}),
                 Answer("Готово"),
             )
-            failed_res = run_task("создай", session, bot, approve=lambda _: True)
-            self.assertEqual(mon.errors, [True])
+            failed_res = run_task("создай", session, bot, approve=lambda _: True, events=events)
+            self.assertEqual(errors_seen, [True])
             self.assertEqual(Path("exists.txt").read_text(), "keep")
             self.assertEqual(failed_res.status, "ok")
             self.assertIn("Невыполненные изменения:", failed_res.answer or "")
@@ -447,8 +436,6 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(fixed_res.answer, "Обновил файл.")
 
             # User soft decline does not trigger failed-mutation warning.
-            from agent.hooks import Deny
-
             bot_decline = _stub(
                 ToolCall("file_write", {"path": "declined.txt", "content": "x"}),
                 Answer("Хорошо, не записываю."),
@@ -470,8 +457,10 @@ class AuditRegressionTests(unittest.TestCase):
                     ToolCall("unknown_tool_xyz", {}),
                 )
             )
-            res = run_task("пакет", session, _stub(bad_batch), approve=lambda _: True)
-            self.assertEqual(res.status, "unknown_tool")
+            res = run_task(
+                "пакет", session, _stub(bad_batch, Answer("пакет отменён")), approve=lambda _: True
+            )
+            self.assertEqual(res.status, "ok")
             self.assertFalse(Path("never.txt").exists())
 
         # Chat prints completed mutations if a later model step fails.
@@ -491,25 +480,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertTrue(Path("written.txt").exists())
             self.assertIn("до сбоя уже выполнены изменения", out.getvalue())
 
-    def test_p2_8_to_14_recovery_tasks_previews_hardlinks_logs_commands_and_citations(self) -> None:
-        # P2 #8: Recovery binds resolved workspace even for relative "." / AGENT_WORKSPACE.
-        rel_profile = replace(self.profile, workspace=Path("."))
-        with open_session(rel_profile, chat=True) as first:
-            assert first.archive is not None
-            rec = Recovery(first.archive, first.profile)
-            first.hooks.entries += (rec,)
-            bot = Mock()
-            bot.complete.side_effect = TimeoutError
-            self.assertEqual(run_task("проверь", first, bot).status, "timeout")
-            ident = next(rec.root.glob("*/task.json")).parent.name
-        other = self.work / "sub"
-        other.mkdir()
-        with contextlib.chdir(other), open_session(rel_profile, chat=True) as second:
-            assert second.archive is not None
-            rec = Recovery(second.archive, second.profile)
-            with self.assertRaises(MemoryErrorLocal):
-                rec.restore(ident)
-
+    def test_p2_9_to_14_tasks_previews_hardlinks_logs_and_commands(self) -> None:
         # P2 #9: Monotonic task IDs, duplicate ID rejection, and task_delete in confirm_tools.
         self.assertIn("task_delete", self.profile.confirm_tools)
         tasks = Tasks("mono")
@@ -570,12 +541,12 @@ class AuditRegressionTests(unittest.TestCase):
                 LOG.info("ping")
         self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
 
-        # P2 #13 & #14: Command parsing + JSON / local reference not rejected as citation.
+        # P2 #13 & #14: Command parsing + JSON / local references pass cleanly without false errors.
         with open_session(self.profile, chat=True) as session:
             session.remember("Q", "tab-forget-marker")
             session.local("/remember tab-forget-marker")
             session.local("/FORGET\tM1")
-            self.assertNotIn("tab-forget-marker", str(session.request("X").history))
+            self.assertNotIn("tab-forget-marker", str(session.request("X").messages))
             res_json = run_task("Верни JSON", session, _stub(Answer("[1]")))
             self.assertEqual(res_json.answer, "[1]")
             res_local = run_task("Сделай вывод", session, _stub(Answer("Смотри пункт [1] выше.")))
@@ -586,13 +557,6 @@ class AuditRegressionTests(unittest.TestCase):
                 _stub(Answer("См. приложения [1] и [2] в документе.")),
             )
             self.assertEqual(res_seq.answer, "См. приложения [1] и [2] в документе.")
-            # Invented web citations without web_search must still be rejected!
-            res_fake = run_task(
-                "Сделай вывод",
-                session,
-                _stub(Answer("По отчёту рост 10% [1] и [2]."), Answer("Рост 10% [1] и [2].")),
-            )
-            self.assertEqual(res_fake.status, "invalid_citations")
 
     def test_p3_15_and_16_calculator_docx_markdown_and_model_settings(self) -> None:
         # P3 #15: Nested parentheses, percentages, DOCX contiguous tables, narrow markdown width.

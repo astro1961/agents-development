@@ -55,16 +55,15 @@ class ResearchTests(unittest.TestCase):
             result.answer, f"Факт [1]. Ещё один факт [1].\n\nИсточники\n[1] Guide\n    {URL}"
         )
         initial = llm.complete.call_args_list[0].args[0]
-        self.assertEqual(len(initial.observations), 1)
+        self.assertEqual(initial.messages[-1].role, "tool")
         self.assertNotIn("memory_search", {t.name for t in initial.tools})
         self.assertEqual(self.tavily.call_args.args[0], URL)
-        self.assertIn("Long article", llm.complete.call_args.args[0].observations[1].result)
+        self.assertIn("Long article", llm.complete.call_args.args[0].messages[-1].content)
         self.assertIn(URL, self.session.local("/sources") or "")
-        self.assertNotIn(URL, self.session.request("next", ()).history[0].answer)
-        run_task("Привет", self.session, model(Answer("Привет")))
+        self.session.reset()
         self.assertNotIn(URL, self.session.local("/sources") or "")
 
-    def test_repeated_research_keeps_extract_and_calculations_in_synthesis(self) -> None:
+    def test_repeated_research_keeps_extract_and_calculations_in_transcript(self) -> None:
         self.tavily.side_effect = [
             [HIT],
             [{**HIT, "url": URL + "-2", "content": "second fact"}],
@@ -88,12 +87,10 @@ class ResearchTests(unittest.TestCase):
         tool_names = {t.name for t in after_two_searches.tools}
         self.assertNotIn("web_search", tool_names)
         self.assertIn("web_extract", tool_names)
-        last = payload(llm.complete.call_args.args[0])
-        self.assertNotIn("tools", last)
-        self.assertNotIn("tool_calls", last["messages"][-1])
-        self.assertIn("second fact", last["messages"][-1]["content"])
-        self.assertIn("624", last["messages"][-1]["content"])
-        self.assertIn("Проверенные вычисления", last["messages"][-1]["content"])
+        last_body = payload(llm.complete.call_args.args[0])
+        joined = json.dumps(last_body["messages"], ensure_ascii=False)
+        self.assertIn("second fact", joined)
+        self.assertIn("624", joined)
 
     def test_identical_web_call_reuses_evidence_without_network(self) -> None:
         padded = ToolCall("web_search", {"query": " sample "}, "step2")
@@ -102,13 +99,6 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.tool_calls, 1)
         self.tavily.assert_called_once()
-        self.assertTrue(llm.complete.call_args.args[0].final_only)
-
-        # No-web citation_retry must set request.final_only=True.
-        no_web = model(Answer("Выдумка [1]."), Answer("Без ссылок."))
-        res2 = run_task("вопрос без поиска", self.session, no_web)
-        self.assertEqual(res2.status, "ok")
-        self.assertTrue(no_web.complete.call_args_list[1].args[0].final_only)
 
     def test_explicit_site_is_enforced_on_refinement(self) -> None:
         self.tavily.return_value = [HIT, {**HIT, "url": "https://docs.example.org.fake.org/test"}]
@@ -124,34 +114,14 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("read_text retrieves text", part)
         self.assertLessEqual(len(part), 4000)
 
-    def test_repair_citations_once_without_new_search(self) -> None:
-        llm = model(SEARCH, Answer("Ответ [9]"), Answer("Ответ [1]"))
-        result = run_task("question", self.session, llm)
-        self.assertEqual(result.status, "ok")
-        self.assertNotIn("[9]", result.answer or "")
-        self.assertIn("Исправь ссылки", llm.complete.call_args.args[0].instructions)
-        self.tavily.assert_called_once()
-        failed = run_task(
-            "/search test",
-            self.session,
-            model(Answer("нет ссылок"), Answer("https://invented.invalid [1]")),
-        )
-        self.assertEqual(failed.status, "invalid_citations")
-        self.assertIsNone(failed.answer)
-        self.assertEqual(self.session.history_size, 1)
-
-    def test_no_evidence_no_invented_answer(self) -> None:
-        self.tavily.return_value = []
-        result = run_task("/search q", self.session, model(Answer("Выдумка [1]")))
-        self.assertIn("Не удалось найти", result.answer or "")
-        self.assertNotIn("Выдумка", self.session.request("x", ()).history[0].answer)
-
     def test_only_user_or_search_urls(self) -> None:
         for ref in ("1", "https://other.example.org", "http://127.0.0.1/", "file:///etc/hosts"):
-            result = run_task(
-                "question", self.session, model(ToolCall("web_extract", {"source": ref}))
+            llm = model(ToolCall("web_extract", {"source": ref}), Answer("нельзя"))
+            result = run_task("question", self.session, llm)
+            self.assertEqual(result.status, "ok")
+            self.assertIn(
+                "Ошибка безопасности", llm.complete.call_args.args[0].messages[-1].content
             )
-            self.assertEqual(result.status, "invalid_arguments")
         self.tavily.assert_not_called()
         self.tavily.return_value = [{"url": URL, "raw_content": "Extracted"}]
         result = run_task(
@@ -173,11 +143,17 @@ class ResearchTests(unittest.TestCase):
     def test_no_crossing_between_web_and_notes(self) -> None:
         note = ToolCall("memory_search", {"query": "проект"})
         for calls in [(SEARCH, note), (note, SEARCH)]:
-            result = run_task("question", self.session, model(*calls))
-            self.assertEqual(result.status, "forbidden_tool")
+            self.session.reset()
+            llm = model(*calls, Answer("запрещено"))
+            result = run_task("question", self.session, llm)
+            self.assertEqual(result.status, "ok")
+            self.assertIn("запрещён", llm.complete.call_args.args[0].messages[-1].content)
+        self.session.reset()
         proposal = ToolCall("memory_propose", {"target": "fact", "quote": "question"})
-        result = run_task("question", self.session, model(SEARCH, proposal))
-        self.assertEqual(result.status, "forbidden_tool")
+        llm_prop = model(SEARCH, proposal, Answer("запрещено"))
+        result = run_task("question", self.session, llm_prop)
+        self.assertEqual(result.status, "ok")
+        self.assertIn("запрещён", llm_prop.complete.call_args.args[0].messages[-1].content)
         self.assertIn("Нет предложения", self.session.local("/accept") or "")
 
     def test_normal_chat_web_no_nag_and_local_file_isolation(self) -> None:
@@ -192,8 +168,7 @@ class ResearchTests(unittest.TestCase):
         self.tavily.reset_mock()
         with open_session(self.profile) as session:
             session.local("/remember Проект СекретныйМаркер")
-            blocked = run_task("найди новости", session, model(SEARCH, Answer("Ответ [1].")))
-            self.assertEqual(blocked.status, "forbidden_tool")
+            run_task("найди новости", session, model(SEARCH, Answer("отклонено")))
             self.tavily.assert_not_called()
             # Direct user /search remains fast without extra confirmation.
             direct = run_task("/search новости", session, model(Answer("Ответ [1].")))
@@ -205,17 +180,14 @@ class ResearchTests(unittest.TestCase):
         (self.home / "secret_notes.md").write_text("Локальный проект\n", encoding="utf-8")
         with open_session(replace(self.profile, workspace=self.home)) as session:
             read_file = ToolCall("file_read", {"path": "secret_notes.md"})
-            self.assertEqual(
-                run_task("проверь", session, model(read_file, SEARCH)).status, "forbidden_tool"
-            )
+            run_task("проверь", session, model(read_file, SEARCH, Answer("отклонено")))
             self.tavily.assert_not_called()
             # Turn 1 reads local file and answers; Turn 2 attempts web_search -> must ask user.
             t1 = run_task(
                 "прочитай", session, model(read_file, Answer("В файле Локальный проект."))
             )
             self.assertEqual(t1.status, "ok")
-            t2_blocked = run_task("поищи в сети", session, model(SEARCH, Answer("Ответ [1].")))
-            self.assertEqual(t2_blocked.status, "forbidden_tool")
+            run_task("поищи в сети", session, model(SEARCH, Answer("отклонено")))
             self.tavily.assert_not_called()
 
             seen_calls: list[ToolCall] = []
@@ -249,7 +221,10 @@ class ResearchTests(unittest.TestCase):
         with open_session(demo_profile()) as demo:
             self.assertIsNone(demo.web)
             self.assertIsNone(demo.memory)
-            self.assertEqual(run_task("test", demo, model(SEARCH)).status, "unknown_tool")
+            llm = model(SEARCH, Answer("нет веба"))
+            res = run_task("test", demo, llm)
+            self.assertEqual((res.status, res.tool_calls), ("ok", 0))
+            self.assertIn("не зарегистрирован", llm.complete.call_args.args[0].messages[-1].content)
 
     def test_chat_explicit_write_and_confirm(self) -> None:
         out = io.StringIO()
@@ -270,7 +245,7 @@ class ResearchTests(unittest.TestCase):
         self.assertNotIn("Маяк", LOG_PATH.read_text())
         self.assertNotIn(text, LOG_PATH.read_text())
         with open_session(self.profile) as later:
-            instructions = later.request("test", ()).instructions
+            instructions = later.request("test").instructions
             self.assertIn("Проект Маяк", instructions)
             self.assertIn(text, instructions)
             self.assertEqual(later.history_size, 0)
@@ -286,7 +261,7 @@ class ResearchTests(unittest.TestCase):
         self.assertNotIn("Альфа", Memory("test").context())
         memory.command("/reject")
         self.assertNotIn("Альфа", Memory("test").context())
-        self.session.begin(memory.question)
+        self.session.begin_task(memory.question)
         call = ToolCall("memory_propose", args)
         run_task(memory.question, self.session, model(call, Answer("ок")))
         self.session.reset()
@@ -321,7 +296,7 @@ class ResearchTests(unittest.TestCase):
             later.local("/resume")
             request = later.request("дальше")
             self.assertIn("Исправление", request.instructions)
-            self.assertEqual([t.answer for t in request.history], ["накладная"])
+            self.assertIn("накладная", [m.content for m in request.messages])
             with self.assertRaises(MemoryErrorLocal):
                 later.local("/cite 1 Подмена")
 
@@ -474,15 +449,13 @@ class TavilyTests(unittest.TestCase):
             with open_session(
                 replace(load_profile(PROFILE), toolsets=("web",), confirm_tools=frozenset())
             ) as session:
-                for bin_path, status in [
-                    (str(folder / "missing"), "web_unavailable"),
-                    (str(flood_script), "web_unavailable"),
-                    (str(bad_script), "web_unavailable"),
-                ]:
+                for bin_path in (str(folder / "missing"), str(flood_script), str(bad_script)):
                     with patch.dict(os.environ, {"AGENT_TAVILY_BIN": bin_path}):
-                        self.assertEqual(
-                            run_task("/search q", session, model()).status,
-                            status,
+                        llm = model(Answer("поиск недоступен"))
+                        res = run_task("/search q", session, llm)
+                        self.assertEqual(res.status, "ok")
+                        self.assertIn(
+                            "web_unavailable", llm.complete.call_args.args[0].messages[-1].content
                         )
                 with patch.dict(os.environ, {"AGENT_TAVILY_BIN": str(slow_script)}):
                     fast = replace(

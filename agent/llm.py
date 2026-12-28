@@ -29,45 +29,86 @@ _READONLY_BATCH_TOOLS = frozenset(
 )
 
 
-def _tool_messages(request: Request) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-    # Workers Llama can request a batch but rejects it in the next prompt.
+def _serialize_messages(request: Request) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = [{"role": "system", "content": request.instructions}]
+    # Workers Llama can request a batch but rejects multi-call tool turns in follow-up prompts.
     single = request.model.name == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-    reserved = {o.call.call_id for o in request.observations}
-    used: set[str] = set()
-    for i, item in enumerate(request.observations):
-        call = item.call
-        identifier = call.call_id
-        if not identifier or identifier in used:
-            identifier = f"local_{i + 1}"
-            while identifier in reserved or identifier in used:
-                identifier += "_"
-        used.add(identifier)
-        if (
-            single
-            or item.batch is None
-            or i == 0
-            or request.observations[i - 1].batch != item.batch
-        ):
-            actions: list[dict[str, Any]] = []
-            # Workers AI requires a string even for a tool-only assistant message.
-            messages.append({"role": "assistant", "content": "", "tool_calls": actions})
-        function = {
-            "name": call.name,
-            "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
-        }
-        actions.append({"id": identifier, "type": "function", "function": function})
-        messages.append({"role": "tool", "tool_call_id": identifier, "content": item.result})
+    src = request.messages
+    i = 0
+    while i < len(src):
+        msg = src[i]
+        if msg.role == "user":
+            messages.append({"role": "user", "content": msg.content})
+            i += 1
+            continue
+        if msg.role == "assistant" and msg.tool_calls:
+            # Collect following tool messages matching this assistant tool_calls turn.
+            j = i + 1
+            tool_replies: list[tuple[str, str]] = []
+            while j < len(src) and src[j].role == "tool":
+                tool_replies.append((src[j].tool_call_id, src[j].content))
+                j += 1
+            if single and len(msg.tool_calls) > 1:
+                by_id = dict(tool_replies)
+                for idx, call in enumerate(msg.tool_calls):
+                    cid = call.call_id or f"call_{i}_{idx}"
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": msg.content if idx == 0 else "",
+                            "tool_calls": [
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": json.dumps(
+                                            dict(call.arguments), ensure_ascii=False
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": cid, "content": by_id.get(cid, "")}
+                    )
+            else:
+                actions = [
+                    {
+                        "id": call.call_id or f"call_{i}_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
+                        },
+                    }
+                    for idx, call in enumerate(msg.tool_calls)
+                ]
+                messages.append(
+                    {"role": "assistant", "content": msg.content, "tool_calls": actions}
+                )
+                for cid, content in tool_replies:
+                    messages.append({"role": "tool", "tool_call_id": cid, "content": content})
+            i = j
+            continue
+        if msg.role == "assistant":
+            messages.append({"role": "assistant", "content": msg.content})
+            i += 1
+            continue
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": msg.tool_call_id or f"tool_{i}",
+                "content": msg.content,
+            }
+        )
+        i += 1
     return messages
 
 
 def payload(request: Request) -> dict[str, Any]:
-    messages: list[dict[str, Any]] = [{"role": "system", "content": request.instructions}]
-    for turn in request.history:
-        messages.append({"role": "user", "content": turn.question})
-        messages.append({"role": "assistant", "content": turn.answer})
-    messages.append({"role": "user", "content": request.question})
-    messages.extend(_tool_messages(request))
+    messages = _serialize_messages(request)
     model = request.model
     body: dict[str, Any] = {
         "model": model.name,

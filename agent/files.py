@@ -272,10 +272,7 @@ def _parse_docx(raw: bytes) -> str:
                     *("| " + " | ".join(row) + " |" for row in norm[1:]),
                 ]
                 out.append("\n".join(table_lines))
-    joined = "\n\n".join(out)
-    if has_secret(joined):
-        raise RejectedArguments("secret_detected")
-    return joined
+    return "\n\n".join(out)
 
 
 def _parse_pdf(raw: bytes, timeout: float) -> str:
@@ -378,10 +375,7 @@ def _parse_pdf(raw: bytes, timeout: float) -> str:
         raise TimeoutError from None
     raw_text = output.decode("utf-8", errors="replace")
     raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n")
-    joined = "\n".join(line.rstrip() for line in raw_text.splitlines()).strip()
-    if has_secret(joined):
-        raise RejectedArguments("secret_detected")
-    return joined
+    return "\n".join(line.rstrip() for line in raw_text.splitlines()).strip()
 
 
 def _extract_headings(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -594,7 +588,6 @@ class Workspace:
         max_bytes: int = MAX_READ_BYTES,
         *,
         fallback_encodings: tuple[str, ...] = (),
-        check_secret: bool = True,
     ) -> tuple[str, str]:
         rel, data = self.open_read_bytes(raw_path, max_bytes=max_bytes)
         if b"\x00" in data:
@@ -608,8 +601,6 @@ class Workspace:
                 continue
         if text is None:
             raise ValueError("binary_file")
-        if check_secret and has_secret(text):
-            raise RejectedArguments
         return rel, text
 
     def write_text(
@@ -995,7 +986,7 @@ class Workspace:
                 rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_PDF_BYTES)
                 text = _parse_pdf(raw_bytes, timeout)
             else:
-                rel, text = self.read_text(norm_rel, max_bytes=MAX_READ_BYTES, check_secret=False)
+                rel, text = self.read_text(norm_rel, max_bytes=MAX_READ_BYTES)
         except InvalidArguments:
             raise
         except IsADirectoryError:
@@ -1057,8 +1048,6 @@ class Workspace:
                     start_line, end_line = 1, total
                 else:
                     toc = "\n".join(f"L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:35])
-                    if has_secret(toc):
-                        raise RejectedArguments
                     body = (
                         f"Раздел «{section}» не найден. "
                         "Повторите file_read без section, чтобы прочитать файл по строкам."
@@ -1086,8 +1075,6 @@ class Workspace:
         budget = max(64, self.max_result_chars - 160)
         if len(full_header) + 1 + len("\n".join(cleaned_numbered)) <= budget:
             full_text = "\n".join(numbered)
-            if has_secret(full_text):
-                raise RejectedArguments("secret_detected")
             LOG.info("file_read", extra={"rows": len(selected)})
             return self.wrap_data(full_header, full_text)
         toc = ""
@@ -1129,8 +1116,6 @@ class Workspace:
             else "\n… [строка обрезана по лимиту]"
         )
         body = "\n".join(kept) + footer + toc
-        if has_secret(body):
-            raise RejectedArguments("secret_detected")
         LOG.info("file_read", extra={"rows": len(kept)})
         return self.wrap_data(header, body)
 
@@ -1277,14 +1262,13 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_list",
-                    "Список файлов и папок в рабочей директории (скрытые файлы и секреты скрыты).",
+                    "Список файлов и папок рабочей директории.",
                     {
-                        "path": Parameter(description="Относительная подпапка", required=False),
-                        "glob": Parameter(
-                            description="Маска (*.md) или подстрока имени/пути (поиск глубже)",
-                            required=False,
+                        "path": Parameter(
+                            description="Подпапка (по умолчанию '.')", required=False
                         ),
-                        "max_entries": Parameter("int", "Максимум записей (1–200)", required=False),
+                        "glob": Parameter(description="Маска (*.md) или подстрока", required=False),
+                        "max_entries": Parameter("int", "Лимит (1–200)", required=False),
                     },
                     reads_private=True,
                     untrusted_output=True,
@@ -1295,16 +1279,12 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_read",
-                    "Прочитать текстовый, Markdown, Word (.docx) или PDF (.pdf) файл "
-                    "(можно указать start_line/end_line или section по заголовку).",
+                    "Прочитать текст, Markdown, .docx или .pdf.",
                     {
-                        "path": Parameter(description="Относительный путь к файлу"),
-                        "start_line": Parameter("int", "Начальная строка (с 1)", required=False),
-                        "end_line": Parameter("int", "Конечная строка", required=False),
-                        "section": Parameter(
-                            description="Заголовок # раздела Markdown (не указывать для .pdf)",
-                            required=False,
-                        ),
+                        "path": Parameter(description="Относительный путь"),
+                        "start_line": Parameter("int", "С какой строки (с 1)", required=False),
+                        "end_line": Parameter("int", "По какую строку", required=False),
+                        "section": Parameter(description="Заголовок # Markdown", required=False),
                     },
                     reads_private=True,
                     untrusted_output=True,
@@ -1315,13 +1295,11 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_search",
-                    "Поиск текста по текстовым, Markdown и CSV файлам рабочей папки.",
+                    "Поиск текста по файлам рабочей папки.",
                     {
-                        "query": Parameter(description="Искомый текст или ключевые слова"),
-                        "path": Parameter(description="Подпапка для поиска", required=False),
-                        "ext": Parameter(
-                            description="Фильтр по расширению, например md или csv", required=False
-                        ),
+                        "query": Parameter(description="Искомый текст"),
+                        "path": Parameter(description="Подпапка", required=False),
+                        "ext": Parameter(description="Расширение (md, py, csv)", required=False),
                     },
                     reads_private=True,
                     untrusted_output=True,
@@ -1332,13 +1310,13 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_write",
-                    "Создать, перезаписать или дополнить текстовый/Markdown файл в рабочей папке.",
+                    "Создать, перезаписать или дополнить текстовый файл.",
                     {
-                        "path": Parameter(description="Относительный путь к файлу"),
-                        "content": Parameter(description="Текстовое содержимое"),
+                        "path": Parameter(description="Путь к файлу"),
+                        "content": Parameter(description="Содержимое"),
                         "mode": Parameter(
                             "enum",
-                            "Режим записи: create (по умолчанию), overwrite или append",
+                            "Режим записи",
                             required=False,
                             choices=("create", "overwrite", "append"),
                         ),
@@ -1352,15 +1330,11 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_patch",
-                    "Точечная замена уникального фрагмента old_text на new_text в файле "
-                    "(передайте пустую строку new_text, чтобы удалить фрагмент).",
+                    "Заменить фрагмент old_text на new_text (пустой new_text удаляет фрагмент).",
                     {
-                        "path": Parameter(description="Относительный путь к файлу"),
+                        "path": Parameter(description="Путь к файлу"),
                         "old_text": Parameter(description="Точный существующий фрагмент"),
-                        "new_text": Parameter(
-                            description="Новый фрагмент (или пустая строка для удаления)",
-                            allow_empty=True,
-                        ),
+                        "new_text": Parameter(description="Новый фрагмент", allow_empty=True),
                     },
                     mutating=True,
                     reads_private=True,

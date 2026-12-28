@@ -49,9 +49,9 @@ def cosine(query: str, text: str) -> float:
 
 class Reader:
     def complete(self, request: Request, *, timeout: float) -> ModelResponse:
-        if not request.observations:
-            return ModelResponse(ToolCall("memory_search", {"query": request.question}))
-        hit = request.observations[-1].result.split("\n\n")[0]
+        if request.messages[-1].role != "tool":
+            return ModelResponse(ToolCall("memory_search", {"query": request.messages[-1].content}))
+        hit = request.messages[-1].content.split("\n\n")[0]
         return ModelResponse(Answer(hit.partition("\nЗначение = ")[2] or "нет"))
 
 

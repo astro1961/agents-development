@@ -6,9 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
 from .files import Workspace, resolve_workspace
-from .hooks import Hook
 from .memory import Memory, MemoryErrorLocal
-from .policies import FilesHook, MemoryHook, SkillHook, TasksHook, WebPolicy
 from .providers import Answer
 from .skills import Skills
 from .tables import Tables
@@ -31,9 +29,6 @@ class Capability(Protocol):
     def tools(self) -> tuple[Tool, ...]:
         return ()
 
-    def hooks(self) -> tuple[Hook, ...]:
-        return ()
-
     def local(self, session: "Session", line: str) -> str | None:
         return None
 
@@ -53,30 +48,23 @@ Factory = Callable[[Profile, ExitStack], Capability]
 class WebCapability(Capability):
     commands = {
         "/search": "принудительный поиск по запросу",
-        "/sources": "источники последнего запроса",
+        "/sources": "источники текущей сессии",
     }
     task_commands = ("/search",)
-    hints = (
-        "Поиск · /search запрос   /sources   /context",
-        "Поисковые запросы и адреса страниц получает Tavily.",
-    )
+    hints = ("Поиск · /search запрос   /sources",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
         self.web = Web(profile.limits.max_result_chars)
-        self.limits = profile.limits
 
     def tools(self) -> tuple[Tool, ...]:
         return self.web.tools()
-
-    def hooks(self) -> tuple[Hook, ...]:
-        return (WebPolicy(self.web, self.limits),)
 
     def reset(self) -> None:
         self.web.reset()
 
     def local(self, session: "Session", line: str) -> str | None:
         if line.casefold() == "/sources":
-            return self.web.links() or "В последнем ответе нет веб-источников."
+            return self.web.links() or "В текущей сессии нет веб-источников."
         return None
 
 
@@ -95,14 +83,9 @@ class MemoryCapability(Capability):
         self.memory = Memory(profile.profile_id)
         if "web" in profile.toolsets:
             self.commands = {**self.commands, "/cite": "сохранить факт со ссылкой · /cite 1 текст"}
-        if profile.provider != "demo":
-            self.hints += ("Профиль и загруженные заметки входят в запрос к модели.",)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.memory.tools()
-
-    def hooks(self) -> tuple[Hook, ...]:
-        return (MemoryHook(self.memory),)
 
     def reset(self) -> None:
         self.memory.reload()
@@ -148,9 +131,6 @@ class SkillCapability(Capability):
     def tools(self) -> tuple[Tool, ...]:
         return self.skills.tools()
 
-    def hooks(self) -> tuple[Hook, ...]:
-        return (SkillHook(self.skills),)
-
     def local(self, session: "Session", line: str) -> str | None:
         parts = line.strip().split(None, 1)
         cmd = parts[0] if parts else ""
@@ -180,9 +160,6 @@ class FilesCapability(Capability):
     def tools(self) -> tuple[Tool, ...]:
         return (*self.workspace.tools(), *self.tables.tools())
 
-    def hooks(self) -> tuple[Hook, ...]:
-        return (FilesHook(self.workspace),)
-
     def local(self, session: "Session", line: str) -> str | None:
         parts = line.strip().split(None, 1)
         cmd = parts[0] if parts else ""
@@ -207,9 +184,6 @@ class TasksCapability(Capability):
 
     def tools(self) -> tuple[Tool, ...]:
         return self.tasks.tools()
-
-    def hooks(self) -> tuple[Hook, ...]:
-        return (TasksHook(),)
 
     def local(self, session: "Session", line: str) -> str | None:
         return self.tasks.command(line)

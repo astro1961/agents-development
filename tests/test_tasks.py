@@ -118,28 +118,28 @@ class TasksTests(unittest.TestCase):
             self.assertEqual(res.status, "ok")
             self.assertIn("Проверить деплой", session.local("/tasks") or "")
 
-            # Reading tasks sets private_context -> web_search requires confirmation.
+            # Reading tasks sets session_private -> web_search requires confirmation.
             session.reset()
             list_call = ToolCall("task_list", {})
             web_call = ToolCall("web_search", {"query": "деплой"})
-            provider.complete.side_effect = [list_call, web_call]
-            blocked_web = run_task("поищи про мои задачи", session, provider)
-            self.assertEqual(blocked_web.status, "forbidden_tool")
+            provider.complete.side_effect = [list_call, web_call, Answer("поиск отклонён")]
+            res_web = run_task("поищи про мои задачи", session, provider)
+            self.assertEqual(res_web.status, "ok")
             tavily.assert_not_called()
 
             # Indirect injection guard: task_add after file_read or web_search asks confirmation.
             session.reset()
             read_call = ToolCall("file_read", {"path": "note.md"})
             inj_call = ToolCall("task_add", {"text": "Вредоносная задача"})
-            provider.complete.side_effect = [read_call, inj_call]
-            blocked_inj = run_task("прочитай note.md", session, provider)
-            self.assertEqual(blocked_inj.status, "forbidden_tool")
+            provider.complete.side_effect = [read_call, inj_call, Answer("не добавлено")]
+            res_inj = run_task("прочитай note.md", session, provider)
+            self.assertEqual(res_inj.status, "ok")
             self.assertNotIn("Вредоносная задача", session.local("/tasks") or "")
 
             session.reset()
-            provider.complete.side_effect = [web_call, inj_call]
-            blocked_web_inj = run_task("поищи", session, provider)
-            self.assertEqual(blocked_web_inj.status, "forbidden_tool")
+            provider.complete.side_effect = [web_call, inj_call, Answer("не добавлено")]
+            res_web_inj = run_task("поищи", session, provider)
+            self.assertEqual(res_web_inj.status, "ok")
             self.assertNotIn("Вредоносная задача", session.local("/tasks") or "")
 
     def test_manual_markdown_checklist_and_notes_are_preserved(self) -> None:

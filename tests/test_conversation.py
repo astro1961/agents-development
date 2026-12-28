@@ -10,11 +10,11 @@ from unittest.mock import Mock, patch
 
 from agent.cli import main
 from agent.config import Limits, demo_profile, load_profile
-from agent.conversation import History
+from agent.conversation import Transcript
 from agent.core import run_task
 from agent.harness import Session
 from agent.observability import LOG_PATH
-from agent.providers import Answer, Turn
+from agent.providers import Answer
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
 
@@ -44,8 +44,9 @@ class ConversationTests(unittest.TestCase):
         new = self.chat()
         self.assertEqual(new.history_size, 0)
         self.assertIn(answer, new.local("/resume " + path.stem) or "")
-        recent = new.request("дальше", ()).history
-        self.assertEqual(recent, (Turn(question, answer.split("\n\nИсточники")[0]),))
+        msgs = new.request("дальше").messages
+        self.assertEqual(msgs[0].content, question)
+        self.assertIn("Итог", msgs[1].content)
         self.assertNotIn("example.org", new.local("/sources") or "")
         new.remember("ещё", "второй")
         self.assertEqual(len(list(self.path.glob("*.md"))), 1)
@@ -71,34 +72,34 @@ class ConversationTests(unittest.TestCase):
         limit = session.profile.limits.history_turns
         for i in range(limit + 3):
             session.remember(f"маркер {i}", "вводная. " * 60 + "Решили выбрать пятницу.")
-        request = session.request("далее", ())
+        request = session.request("далее")
         self.assertEqual(session.history_size, limit)
-        self.assertIn("маркер 0", request.history[0].answer)
-        self.assertIn("Решили выбрать пятницу.", request.history[0].answer)
+        self.assertIn("маркер 0", request.messages[1].content)
+        self.assertIn("Решили выбрать пятницу.", request.messages[1].content)
         self.assertNotIn("маркер", request.instructions)
         self.assertIn("сжато пар: 3", session.local("/context") or "")
         session.local("/compact")
         self.assertEqual(session.history_size, 1)
         fresh = self.chat()
         fresh.local("/resume last")
-        self.assertEqual(fresh.request("далее", ()).history, session.request("далее", ()).history)
+        self.assertEqual(fresh.request("далее").messages, session.request("далее").messages)
         fresh.reset()
-        self.assertEqual(fresh.request("далее", ()).history, ())
+        self.assertEqual(len(fresh.request("далее").messages), 1)
         fresh.remember("другой", "разговор")
         self.assertEqual(len(list(self.path.glob("*.md"))), 2)
 
     def test_char_budget_even_for_single_large_turn(self) -> None:
-        history = History(Limits(history_chars=512))
+        history = Transcript(Limits(history_chars=512))
         for n in range(30):
-            history.add(Turn("огромный" * n * 4, "ответ" * (n + 1) * 50))
+            history.add_pair("огромный" * n * 4, "ответ" * (n + 1) * 50)
             self.assertLessEqual(history.size(), 512)
         self.assertGreater(history.compacted, 0)
-        self.assertTrue(history.turns()[-1].answer)
+        self.assertTrue(history.to_messages()[-1].content)
         with self.assertRaises(ValueError):
             Limits(history_chars=100)
-        disabled = History(Limits(history_turns=0, history_chars=512))
-        disabled.add(Turn("вопрос", "ответ"))
-        self.assertEqual(disabled.turns(), ())
+        disabled = Transcript(Limits(history_turns=0, history_chars=512))
+        disabled.add_pair("вопрос", "ответ")
+        self.assertEqual(disabled.to_messages(), ())
         from agent.conversation import _clip
 
         self.assertEqual(_clip("длинный текст", 0), "")
@@ -115,7 +116,7 @@ class ConversationTests(unittest.TestCase):
         reopened = self.chat()
         reopened.local("/resume")
         self.assertEqual(reopened.history_size, 2)
-        self.assertEqual(reopened.request("next").history[0].question, "строка1\nстрока2\nстрока3")
+        self.assertEqual(reopened.request("next").messages[0].content, "строка1\nстрока2\nстрока3")
         # Stat-cached revision matches without re-reading disk and detects external edits.
         assert reopened.archive
         rev1 = reopened.archive.revision
@@ -171,7 +172,7 @@ class ConversationTests(unittest.TestCase):
         link.symlink_to(invalid)
         with self.assertRaises(MemoryErrorLocal):
             session.local("/resume " + link.stem)
-        self.assertEqual(session.request("дальше", ()).history[0].question, "текущий")
+        self.assertEqual(session.request("дальше").messages[0].content, "текущий")
 
     def test_chat_reopen_local_only_and_disk_error(self) -> None:
         out = io.StringIO()

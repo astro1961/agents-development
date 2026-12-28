@@ -53,7 +53,7 @@ class SearchTests(unittest.TestCase):
             session.remember("Договор по Маяку", "Отправили в пятницу")
             session.reset()
             self.assertIn("Отправили в пятницу", session.local("/recall маяк договор") or "")
-            self.assertEqual(session.request("next").history, ())
+            self.assertEqual(len(session.request("next").messages), 1)
             self.assertNotIn("Маяку", session.request("next").instructions)
             session.local("/private")
             session.remember("Киоск", "Приватная смена")

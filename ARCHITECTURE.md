@@ -1,11 +1,11 @@
-# Архитектура личного агента
+# Архитектура личного агента (v2)
 
 ## Обзор
 
-Приложение — компактный терминальный и CLI-агент на Python 3.11+ с единственной runtime-зависимостью (`prompt-toolkit`). Архитектура разделяет **реестр моделей** ([agent/models.toml](agent/models.toml)), **единую конфигурацию агента** ([agent/agent.toml](agent/agent.toml)) и **сохранённые пользовательские настройки чата** (`profiles/agent/settings.json`):
+Приложение — компактный терминальный и CLI-агент на Python 3.11+ с единственной runtime-зависимостью (`prompt-toolkit`). Архитектура v2 строится вокруг **единой ленты сообщений `Transcript` (`messages[]`)**, простого ReAct-цикла с возвратом ошибок инструментов модели и единого охранного модуля `guard.py` (`PermissionGate` + `build_system_prompt`), разделяя **реестр моделей** ([agent/models.toml](agent/models.toml)), **единую конфигурацию агента** ([agent/agent.toml](agent/agent.toml)) и **сохранённые настройки чата** (`profiles/agent/settings.json`):
 
 - `smith` (симлинк `~/.local/bin/smith` → `bin/smith`), `make chat` или `python3 -m agent chat` запускают универсального ассистента из любой рабочей папки с файлами, Markdown, `.docx`, `.pdf`, таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), задачами, веб-поиском Tavily, памятью Markdown, навыками (`check-sources`, `director-brief`, `code-review`, `table-audit`), точным калькулятором `Decimal`, архивом диалогов, умным `/compact` и буферизованным рендером Markdown.
-- Выбор модели (`/model <имя>`) и отображения рассуждений (`/think on|off`) выполняется внутри чата и сохраняется в `settings.json` (`0600`); команда `/settings` показывает актуальные параметры. При смене модели `profile_id = "agent"` не меняется — память, задачи и архив диалогов остаются общими.
+- Выбор модели (`/model <имя>`) и отображения рассуждений (`/think on|off`) выполняется внутри чата и сохраняется в `settings.json` (`0600`); команда `/settings` показывает актуальные параметры. При смене модели `profile_id = "agent"` не меняется — память, задачи, транскрипт и архив диалогов остаются общими.
 - Флаг `--model <имя>` переопределяет модель на один запуск (не перезаписывая `settings.json`); `smith --demo` и `make demo` работают полностью офлайн без сети и ключей.
 
 ```sh
@@ -13,7 +13,7 @@ smith                                      # чат из любой папки �
 smith '/tasks'                             # однократная локальная команда в профиле агента
 smith --model alibaba 'Сводка по файлам'   # одноразовое переопределение модели
 smith --demo                               # изолированный офлайн-показ без сети и LLM
-make check && make eval                    # тесты, ruff, mypy --strict и 20 сценариев
+make check && make eval                    # тесты, ruff, mypy --strict и 18 сценариев
 ```
 
 ## Схема компонентов
@@ -28,7 +28,6 @@ flowchart TD
     Config --> CLI
     CLI -->|chat| Chat["chat._ChatApp + _ChatView"]
     Chat --> Markdown["markdown.render_markdown"]
-    Chat -->|--recover| Recovery["recovery.Recovery"] --> Hooks
     CLI --> Runtime["runtime.open_session"]
     Chat --> Runtime
     Runtime --> Session["harness.Session"]
@@ -41,10 +40,9 @@ flowchart TD
     Caps --> Basic["demo.basic_tools · AST Decimal calculate"]
     Memory --> FTS["search.search_files · SQLite FTS5 :memory:"]
     Archive -->|/recall| FTS
-    Session --> History["conversation.History"]
+    Session --> Transcript["conversation.Transcript (messages[])"]
     Session -->|chat + sessions| Archive["conversation.Archive"] --> ProfileDir
-    Session --> Hooks["hooks.Hooks"]
-    Hooks --> Policies["policies · Date, Language, PolicyGate, Web, Memory, Skill, Files, Tasks, Approval, Telemetry"]
+    Session --> Guard["guard.PermissionGate + build_system_prompt"]
     Session --> Registry["tools.Registry"]
     Chat --> Engine["core.run_task"]
     CLI --> Engine
@@ -61,26 +59,26 @@ flowchart TD
 
 | Модуль | Ответственность |
 | --- | --- |
-| `models.toml`, `agent.toml` | Реестр моделей (только транспорт и параметры генерации) и единая конфигурация агента (инструкции, `toolsets`, `confirm_tools`, `limits`) |
+| `models.toml`, `agent.toml` | Реестр моделей (только транспорт и параметры генерации) и компактная единая конфигурация агента (инструкции, `toolsets`, `confirm_tools`, `limits`) |
 | `config.py` | Загрузка и строгая валидация `models.toml` и профиля агента (`read_builtin_text` для ресурсов пакета, `read_md` для пользовательских профилей), `apply_model()` с сохранением строгого `max_tokens`, `demo_profile()` |
 | `__main__.py`, `cli.py`, `bin/smith` | Точки входа `smith` (`cli.smith_main`: `agent.toml` + `settings.json`, общие `AGENT_ENV_DIR`/`AGENT_LOG_PATH`, многострочный pipe `read`, TTY-подтверждения, `--demo`) и `agent` (`cli.main`), авто-чат в TTY, `--model`, `--workspace`, `--profile`, `--json` |
-| `chat.py`, `markdown.py` | Терминальный чат (`_ChatView`, `_ChatApp`, `Stats`): настройки внутри чата (интерактивный `/model` по номеру/имени/подстроке, `/think on\|off`, `/settings` с сохранением в `settings.json`), выход по двойному `Ctrl+C`, автовыбор доступной модели при отсутствии ключа, отделённое поле ввода (`Alt+Enter`, `Tab`, приватная ротируемая `history.jsonl` `0600`), умный `/compact` с индикатором `ctx`, превью/diff при подтверждении (`PromptSession`, `полный`/`п`), живой таймер ожидания, буферизованный рендер Markdown поверх `safe()` (многострочные таблицы с автопереходом в карточки) |
-| `core.py`, `budget.py` | Ограниченный синхронный цикл задачи, атомарная резервация шагов/вызовов/токенов, очистка пустых/`null` опциональных аргументов, точные подсказки параметров при `InvalidArguments`, превалидация `ToolBatch`, учёт `TaskContext.actions` (`ActionRecord`), `ActionError` и `InvalidArguments` с блоком «Невыполненные изменения», автопереход в `final_only` при `tool_limit`, `output_limit`, `context_limit` и на последнем шаге с наблюдениями, перенос контекста незавершённого хода (`<previous_attempt>`) и свежих локальных наблюдений успешного хода (`<prior_evidence>`) в следующий запрос |
-| `providers.py`, `llm.py`, `credentials.py` | Протокол модели, `Request.fit_context()` с head+tail-сжатием старых наблюдений, приоритетным сохранением последнего хода в `select_history()` и `final_only`-fallback в `core.py` перед `context_limit`, общий HTTP/1.1 keep-alive + SSE клиент с ретраями транзиентных `429`/`5xx`, привязка ключей к хостам и `O_DIRECTORY\|O_NOFOLLOW` чтение `AGENT_ENV_DIR` |
-| `harness.py`, `runtime.py`, `capabilities.py` | Композиция групп (`basic`, `web`, `memory`, `skills`, `files`, `tasks`), автоматическое подключение `PolicyGate(self._tools)` в `Session`, `split(None, 1)`-разбор всех локальных команд, уведомление `on_history_restored()` при `/resume` |
-| `hooks.py`, `policies.py` | Цепочка хуков: `DateHook` (только дата для KV-кэша), пассивный `LanguageHook` (переводы и CLI-команды), `PolicyGate` (`Isolation`) по метаданным `ToolSpec` (fail-closed на неизвестный инструмент), `WebPolicy` (отказы инструментов в синтезе, мягкая деградация без вымысла), `MemoryHook`, `SkillHook`, `FilesHook` (`Cached` на повтор чтения), `TasksHook`, `ApprovalHook`, `Telemetry` |
+| `chat.py`, `markdown.py` | Терминальный чат (`_ChatView`, `_ChatApp`, `Stats`): настройки внутри чата (интерактивный `/model` по номеру/имени/подстроке, `/think on\|off`, `/settings` с сохранением в `settings.json`), выход по двойному `Ctrl+C`, автовыбор доступной модели при отсутствии ключа, отделённое поле ввода (`Alt+Enter`, `Tab`, приватная ротируемая `history.jsonl` `0600`), умный `/compact` с индикатором `ctx`, превью/diff при подтверждении (`PromptSession`, `полный`/`п`), живой прогресс ожидания/стриминга, буферизованный рендер Markdown поверх `safe()` (многострочные таблицы с автопереходом в карточки) |
+| `core.py`, `budget.py` | Простой синхронный ReAct-цикл прямо поверх `session.transcript`: атомарная резервация шагов/вызовов/токенов, очистка опциональных аргументов, возврат recoverable-ошибок (`InvalidArguments`, `RejectedArguments`, `ActionError`, неизвестный инструмент, отказ подтверждения, дубль вызова, `ToolFailure`) как `role: "tool"` (`error=True`), гарантия закрытия висящих `tool_calls` при прерывании, превалидация `ToolBatch` до мутаций, блок «Невыполненные изменения», автопереход в `final_only` (3 ошибки подряд, последний шаг, `context_limit`, `output_limit`), добавление блока `Источники` при веб-источниках без URL в ответе |
+| `guard.py` | Единый модуль безопасности и сборки промпта (заменяет удалённые `hooks.py` и `policies.py`): `PermissionGate` по метаданным `ToolSpec` (fail-closed на неизвестный инструмент, изоляция `memory`↔`web`, сессионный taint приватных данных, подтверждения `confirm_tools`/мутаций после веба/задач после недоверенного чтения), `build_system_prompt()` (дата, рабочая папка `~`, `SOUL.md`, `<user_memory_data>`, навыки), `Deny`, `Approval`, `TaskEvents` |
+| `providers.py`, `llm.py`, `credentials.py` | Протокол модели, `Message`, `group_turns()`, `Request.fit_context()` с head+tail-сжатием старых `tool`-сообщений и отбрасыванием старых атомарных ходов, прямая сериализация `request.messages` в OpenAI Chat Completions (включая `single=True` для Workers AI), HTTP/1.1 keep-alive + SSE с ретраями транзиентных `429`/`5xx`, привязка ключей к хостам и `O_DIRECTORY\|O_NOFOLLOW` чтение `AGENT_ENV_DIR` |
+| `harness.py`, `runtime.py`, `capabilities.py` | Композиция групп (`basic`, `web`, `memory`, `skills`, `files`, `tasks`), `Session` (владеет `Transcript`, `PermissionGate`, `Archive`, `Registry`), `split(None, 1)`-разбор локальных команд, отметка `guard.mark_private()` при `/resume` |
 | `tools.py`, `demo.py` | Типизированный реестр `ToolSpec` (метаданные `mutating`, `reads_private`, `sends_external`, `untrusted_output`, `domain`), `Parameter(..., allow_empty=...)`, `ActionError`, `canonical_call`, рекурсивный калькулятор `Decimal` без `eval` и `DemoProvider` |
-| `files.py`, `tables.py` | Песочница рабочей папки (BFS-обход `_walk_entries`, `file_list` с подстрокой/маской и глубиной до 6, подсказки при опечатках путей и слов в `file_search`, `ActionError` на промахах, `~/` в домашней папке, `O_DIRECTORY\|O_NOFOLLOW`, `flock`, `0600`, `os.link` для `create`, чтение до 2 МБ с честной построчной обрезкой и TOC до 35 заголовков, `file_patch` с удалением `new_text=""`, `.docx` на stdlib, read-only `.pdf` через `pdftotext` по stdin с лимитами 5 МБ / 2 МБ и `killpg`) и таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, `.xlsx` (stdlib) с контекстным разбором запятых (`_infer_comma_mode`), валютами, дублями заголовков, формулами `<f>` и сверкой схемы при `append` |
+| `files.py`, `tables.py` | Песочница рабочей папки (BFS `_walk_entries`, `file_list` с подстрокой/маской до глубины 6, подсказки при опечатках путей и слов в `file_search`, `ActionError` на промахах, `~/` в домашней папке, защита чувствительных путей `.env`/`.key`/`.pem`/`id_rsa`/`credentials.json`, `O_DIRECTORY\|O_NOFOLLOW`, `flock`, `0600`, `os.link` для `create`, `has_secret()` на записи, чтение до 2 МБ с построчной обрезкой и TOC, `file_patch` с удалением `new_text=""`, `.docx` на stdlib, read-only `.pdf` через `pdftotext` по stdin) и таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, `.xlsx` (stdlib) с контекстным разбором запятых, валютами, дублями заголовков, формулами `<f>` и сверкой схемы при `append` |
 | `tasks.py` | Приватный чек-лист профиля `tasks.md` (`0600`, `locked()`, 48 КБ / 200 кириллических задач, `<tasks_data>`, монотонный `next_id`, подтверждение `task_delete`), команды `/tasks`/`/task` и инструменты `task_*` |
-| `web.py` | Подпроцесс `tavily-search` (минимальное окружение, лимит 4 МБ), `public_url()`, RFC 1123 `site:`, `excerpt()`, сохранение `previous_sources` прошлого хода в пределах сессии, проверка ссылок `[1]` и `has_fabricated_refs()` |
+| `web.py` | Подпроцесс `tavily-search` (минимальное окружение, лимит 4 МБ), `public_url()`, RFC 1123 `site:`, `excerpt()`, сохранение списка `sources` на время сессии (сброс на `/new`/`/private`) с явными `URL:` в ответах инструментов |
 | `memory.py`, `skills.py`, `builtin_skills/` | Приватная память профиля (`SOUL.md`/`USER.md`/`MEMORY.md` с ID `[M1]`/`[U1]` + `<memory_notes>`), `memory_propose` (`add`/`edit`/`forget` с обязательной цитатой и `/accept`-диффом), навыки `SKILL.md` (`check-sources`, `director-brief`, `code-review`, `table-audit`) с ленивой загрузкой `references/*.md` через `skill_load(name, file=...)` и диагностикой пропусков в `/skills` |
-| `conversation.py`, `recovery.py`, `storage.py`, `search.py` | Инкрементальный архив диалогов, `--recover` с привязкой к абсолютному пути `workspace`, приватное хранилище + `load_settings`/`save_settings` (`settings.json` `0600`), `has_secret()` с границами слов и GitHub/AWS/URL-кредами, in-memory FTS5 поиск с LRU-кэшем |
+| `conversation.py`, `storage.py`, `search.py` | Единый `Transcript` с атомарной свёрткой ходов и инкрементальный архив `Archive`, приватное хранилище + `load_settings`/`save_settings` (`settings.json` `0600`), `has_secret()` на границах записи/утечки, in-memory FTS5 поиск с LRU-кэшем |
 | `observability.py` | JSONL-логирование `.logs/agent.jsonl` / `AGENT_LOG_PATH` (`0600`, ротация 1 МиБ × 3, `AGENT_LOG_LEVEL`, тихий `stderr` при уровне по умолчанию `info`, `exc_type` на ошибках) и терминальная очистка `safe()` |
 
 ## Проверка и сопровождение
 
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).
-- `make eval` — 20 сквозных сценариев поведения ядра и политик.
+- `make eval` — 18 сквозных сценариев поведения ядра и политик.
 - `make retrieval-benchmark` — сравнение качества поиска FTS5 в памяти.
 - `make live-eval [MODEL=alibaba|nvidia]` — ручной прогон 7 синтетических сценариев на реальной облачной модели (`evals/live_eval.py`).
 - Документы: [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), [docs/HOOKS.md](docs/HOOKS.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/TODO.md](docs/TODO.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/adr/README.md](docs/adr/README.md).

@@ -1,7 +1,7 @@
 import unittest
 
 from agent.llm import payload
-from agent.providers import Request
+from agent.providers import Message, Request
 from agent.tools import (
     Arguments,
     InvalidArguments,
@@ -24,7 +24,9 @@ class ParameterTests(unittest.TestCase):
                 "full": Parameter("bool", required=False),
             },
         )
-        schema = payload(Request("", (), "q", (spec,), ()))["tools"][0]["function"]["parameters"]
+        schema = payload(Request("", (Message("user", "q"),), (spec,)))["tools"][0]["function"][
+            "parameters"
+        ]
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schema["required"], ["order", "count"])
         self.assertEqual(

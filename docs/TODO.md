@@ -83,6 +83,10 @@
 - [x] **Чат-ориентированный UX и CLI:** сохранение `/model` и `/think` в `settings.json` (`0600`), команда `/settings`, автовыбор доступной модели при отсутствии ключа, `smith` one-shot через `agent.toml` + `settings.json` (`--demo` для офлайна), многострочный pipe, TTY-подтверждения, тихий `stderr` при `AGENT_LOG_LEVEL=info`, разбор `Tab` в `/files` и `/skill`.
 - [x] **Документация:** переписаны `docs/HOOKS.md`, `docs/PROVIDERS.md`, `docs/ROADMAP.md`, обновлены `DESIGN.md`, `ARCHITECTURE.md`, `docs/HANDOFF.md`, добавлен [ADR-0015](adr/0015-unified-agent-and-policy-gate.md), архивировано ревью от 27.12.2026.
 
+## Архитектурная перестройка v2 (ветка `v2`, 28 декабря 2026 года)
+
+- [x] **Единый `Transcript` (`messages[]`), простой ReAct-цикл и `agent/guard.py` ([ADR-0016](adr/0016-transcript-react-core.md)):** удалены `agent/hooks.py`, `agent/policies.py` и `agent/recovery.py` (`--recover`); возврат recoverable-ошибок инструментов модели в `role: "tool"`; снят regex `has_secret()` с чтения обычных файлов при сохранении path-барьеров и фильтра утечек; базовый системный промпт сокращён вдвое.
+
 ## Агент и чат (открытые задачи)
 
 - [x] **Умное сжатие `/compact` через модель** (с локальным fallback) + цветовое предупреждение в нижней панели чата при приближении `ctx` к лимиту `context_chars`/`history_chars`.

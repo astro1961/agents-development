@@ -61,7 +61,6 @@ class CliTests(unittest.TestCase):
             (["--profile", "missing.toml", "task"], "config_error"),
             (["--synthetic_marker"], "usage_error"),
             ([" "], "empty_task"),
-            (["1/0"], "invalid_arguments"),
         ]:
             with self.subTest(args=args):
                 code, out, err = self.invoke("--json", *args)
@@ -76,7 +75,9 @@ class CliTests(unittest.TestCase):
             self.assertEqual((code, json.loads(out)["status"]), (1, status))
         profile.write_text('instructions = "test"\ntools = []')
         code, out, _ = self.invoke("--profile", str(profile), "--json", "12*7")
-        self.assertEqual((code, json.loads(out)["status"]), (1, "forbidden_tool"))
+        payload = json.loads(out)
+        self.assertEqual((code, payload["tool_calls"]), (0, 0))
+        self.assertIn("не зарегистрирован", payload["answer"])
 
     def test_invalid_profile_types_and_unknown_options(self) -> None:
         path = Path("config.toml")

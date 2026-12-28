@@ -9,15 +9,9 @@ from agent.chat import chat_loop
 from agent.config import Profile, demo_profile
 from agent.core import run_task
 from agent.harness import Session
-from agent.hooks import Hook, TaskContext
-from agent.providers import Answer, Observation
+from agent.providers import Answer
 from agent.runtime import open_session
 from agent.tools import Tool, ToolCall, ToolSpec
-
-
-class Uppercase(Hook):
-    def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
-        return observation.result.upper()
 
 
 class Unit(Capability):
@@ -26,9 +20,6 @@ class Unit(Capability):
 
     def tools(self) -> tuple[Tool, ...]:
         return (Tool(ToolSpec("unit", "Единица", ()), lambda args, timeout: self.unit),)
-
-    def hooks(self) -> tuple[Hook, ...]:
-        return (Uppercase(),)
 
     def local(self, session: Session, line: str) -> str | None:
         return self.unit if line == "/unit" else None
@@ -56,7 +47,7 @@ class CapabilityTests(unittest.TestCase):
             provider = Mock()
             provider.complete.side_effect = [ToolCall("unit", {}), Answer("ok")]
             self.assertEqual(run_task("report", session, provider).status, "ok")
-            self.assertEqual(provider.complete.call_args.args[0].observations[0].result, "ШТ.")
+            self.assertEqual(provider.complete.call_args.args[0].messages[-1].content, "шт.")
             out = io.StringIO()
             with (
                 patch("sys.stdin", io.StringIO("/help\n/unit\n/new\n/unit\n/exit\n")),

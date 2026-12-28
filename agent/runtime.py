@@ -1,6 +1,6 @@
-"""Compose only selected capabilities and manage their per-session resources."""
+"""Compose selected capabilities and manage their per-session resources."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
@@ -10,7 +10,6 @@ from .conversation import Archive
 from .credentials import NVIDIA, credential
 from .demo import DemoProvider
 from .harness import Session
-from .hooks import Hook
 from .llm import NVIDIAProvider, compatible_provider
 from .observability import LOG
 from .providers import Provider, ProviderFailure
@@ -35,7 +34,6 @@ def open_session(
     profile: Profile,
     *,
     chat: bool = False,
-    hooks: Sequence[Hook] = (),
     capabilities: Mapping[str, Factory] | None = None,
 ) -> Iterator[Session]:
     selected = set(profile.toolsets)
@@ -66,10 +64,4 @@ def open_session(
                 allowed.update(tool.spec.name for tool in group)
         bound = replace(profile, tools=frozenset(allowed))
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
-        yield Session(
-            bound,
-            Registry(*tools),
-            archive=archive,
-            capabilities=active,
-            hooks=hooks,
-        )
+        yield Session(bound, Registry(*tools), archive=archive, capabilities=active)

@@ -14,7 +14,7 @@ from agent.chat import chat_loop
 from agent.cli import execute
 from agent.config import Model, load_profile, model_preset
 from agent.llm import OpenAICompatibleProvider, payload
-from agent.providers import Answer, Observation, ProviderFailure, Request
+from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall
 
@@ -99,11 +99,14 @@ timeout_seconds = 60
 
     def test_workers_llama_replays_parallel_calls_one_pair_at_a_time(self) -> None:
         model = Model(name="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
-        observations = tuple(
-            Observation(ToolCall("calculate", {"expression": f"{i}+1"}, f"c{i}"), str(i + 1), 1)
-            for i in range(2)
+        calls = tuple(ToolCall("calculate", {"expression": f"{i}+1"}, f"c{i}") for i in range(2))
+        msgs = (
+            Message("user", "q"),
+            Message("assistant", "", tool_calls=calls),
+            Message("tool", "1", tool_call_id="c0", tool_name="calculate"),
+            Message("tool", "2", tool_call_id="c1", tool_name="calculate"),
         )
-        messages = payload(Request("role", (), "q", (), observations, model=model))["messages"]
+        messages = payload(Request("role", msgs, (), model=model))["messages"]
         self.assertEqual([row["role"] for row in messages[2:]], ["assistant", "tool"] * 2)
         for call, result in zip(messages[2::2], messages[3::2], strict=True):
             self.assertEqual(len(call["tool_calls"]), 1)
@@ -118,7 +121,7 @@ timeout_seconds = 60
             {"choices": [{"delta": {}, "finish_reason": "stop"}]}
         ]
         body = "".join(f"data: {json.dumps(chunk)}\n" for chunk in chunks) + "data: [DONE]\n"
-        req = Request("role", (), "q", (), ())
+        req = Request("role", (Message("user", "q"),))
         client = OpenAICompatibleProvider(
             "https://api.cloudflare.com/client/v4/accounts/demo/ai/v1", emit=parts.append
         )
@@ -167,7 +170,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
         preset = model_preset("local")
         for level in ("low", "medium", "high"):
             model = replace(preset.model, thinking=level, final_thinking="off")
-            req = Request("", (), "q", (), (), model=model)
+            req = Request("", (Message("user", "q"),), (), model=model)
             self.assertEqual(payload(req)["reasoning_effort"], level)
             self.assertEqual(payload(replace(req, final_only=True))["reasoning_effort"], "none")
             native = payload(replace(req, model=Model(thinking=level)))
@@ -351,7 +354,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/v1"
-        req = Request("sys", (), "q", (), ())
+        req = Request("sys", (Message("user", "q"),))
         for emit in (None, lambda _: None):
             t0 = time.monotonic()
             with self.assertRaises(TimeoutError):
@@ -400,7 +403,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
         client = OpenAICompatibleProvider(f"http://127.0.0.1:{server.server_port}/v1")
-        req = Request("инструкция", (), "Привет мир", (), ())
+        req = Request("инструкция", (Message("user", "Привет мир"),))
         try:
             self.assertEqual(client.complete(req, timeout=2).decision, Answer("Привет"))
             self.assertEqual(client.complete(req, timeout=2).decision, Answer("Привет"))
@@ -493,7 +496,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/v1"
-        req = Request("sys", (), "36*7", (), ())
+        req = Request("sys", (Message("user", "36*7"),))
 
         # 1. Clean chunked SSE drains terminator and reuses the single HTTP/1.1 connection.
         emitted: list[str] = []
@@ -556,7 +559,7 @@ api_key_env="TEST_PROVIDER_API_KEY"
             emit_reasoning=thoughts.append,
         )
         try:
-            resp = client.complete(Request("sys", (), "q", (), ()), timeout=2)
+            resp = client.complete(Request("sys", (Message("user", "q"),)), timeout=2)
         finally:
             client.close()
         self.assertEqual(resp.decision, Answer("Ответ [1]"))

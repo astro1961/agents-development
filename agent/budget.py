@@ -5,7 +5,7 @@ from dataclasses import replace
 from threading import Lock
 
 from .llm import payload
-from .providers import ProviderFailure, Request
+from .providers import ProviderFailure, Request, group_turns
 
 
 class Budget:
@@ -58,16 +58,12 @@ class Budget:
                 assert body is not None
                 estimate = initial_estimate
                 remaining = min(remaining_caps)
-                if request.history and not request.require_history and estimate >= remaining:
-                    # Two JSON brackets cost as much as the separator after a pair.
-                    messages = body["messages"]
-                    costs = [
-                        len(json.dumps(messages[i : i + 2], ensure_ascii=False).encode())
-                        for i in range(1, 2 * len(request.history), 2)
-                    ]
-                    fixed = estimate - sum(costs)
-                    request, used = request.select_history(remaining - fixed - 1, costs)
-                    estimate = fixed + used
+                if estimate >= remaining and request.messages:
+                    groups = group_turns(request.messages)
+                    while len(groups) > 1 and estimate >= remaining:
+                        groups.pop(0)
+                        request = replace(request, messages=tuple(m for g in groups for m in g))
+                        estimate = len(json.dumps(payload(request), ensure_ascii=False).encode())
                 available = remaining - estimate
                 if available < 1:
                     raise ProviderFailure("budget_limit")
