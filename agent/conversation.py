@@ -4,6 +4,7 @@ import errno
 import os
 import re
 import stat
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 from .config import Limits
 from .observability import LOG
-from .providers import Message, Turn, group_turns
+from .providers import Message, Turn, compact_tool_text, group_turns, message_cost
 from .search import search_files
 from .storage import (
     MemoryErrorLocal,
@@ -76,10 +77,7 @@ class Transcript:
         return tuple(self.messages)
 
     def size(self) -> int:
-        total = sum(len(n) for n in self.notes) + (len(_LABEL) if self.notes else 0)
-        for m in self.messages:
-            total += len(m.content) + len(m.tool_name)
-        return total
+        return sum(message_cost(m) for m in self.to_messages())
 
     def append(self, message: Message) -> None:
         self.messages.append(message)
@@ -118,6 +116,7 @@ class Transcript:
     def compact(self) -> None:
         while self._fold_oldest():
             pass
+        self.trim_to_limits()
 
     def compact_source(self) -> str:
         groups = group_turns(self.messages)
@@ -151,6 +150,7 @@ class Transcript:
         self.messages = list(groups[-1])
         self.notes = [line.strip() for line in cleaned.splitlines() if line.strip()]
         self.compacted += dropped
+        self.trim_to_limits()
 
     def trim_to_limits(self) -> None:
         count, limit = self.limits.history_turns, self.limits.history_chars
@@ -165,17 +165,40 @@ class Transcript:
             while self.turn_count > 1 and self.size() > limit:
                 if not self._fold_oldest():
                     break
-            if self.size() > limit and len(self.messages) == 2:
-                while self.notes and sum(len(n) for n in self.notes) + len(_LABEL) > max(
-                    0, limit // 2
-                ):
-                    self.notes.pop(0)
-                overhead = sum(len(n) for n in self.notes) + (len(_LABEL) if self.notes else 0)
-                free = max(0, limit - overhead)
-                q, a = self.messages[0].content, self.messages[1].content
-                qsize = min(len(q), max(free // 2, free - len(a)))
-                self.messages[0] = Message("user", _clip(q, qsize))
-                self.messages[1] = Message("assistant", _clip(a, free - qsize))
+            if self.size() > limit:
+                self._trim_latest(limit)
+
+    def _trim_latest(self, limit: int) -> None:
+        """Shrink observations oldest first, then discard only complete call batches."""
+        excess = self.size() - limit
+        for index, msg in enumerate(self.messages):
+            if excess <= 0:
+                return
+            if msg.role == "tool":
+                text = compact_tool_text(msg.content, msg.tool_name, head_len=160, tail_len=160)
+                excess -= len(msg.content) - len(text)
+                self.messages[index] = replace(msg, content=text)
+
+        # Large JSON arguments cannot be clipped without corrupting the protocol.
+        start = 1
+        while excess > 0 and start < len(self.messages) and self.messages[start].tool_calls:
+            stop = start + 1 + len(self.messages[start].tool_calls)
+            excess -= sum(message_cost(m) for m in self.messages[start:stop])
+            start = stop
+        del self.messages[1:start]
+        if excess <= 0 or not self.messages:
+            return
+
+        while self.notes and len("\n".join(self.notes)) + len(_LABEL) > limit // 2:
+            self.notes.pop(0)
+        overhead = len("\n".join(self.notes)) + len(_LABEL) if self.notes else 0
+        free = limit - overhead
+        question = self.messages[0].content
+        answer = self.messages[1].content if len(self.messages) > 1 else ""
+        qsize = min(len(question), max(free // 2, free - len(answer)))
+        self.messages[0] = Message("user", _clip(question, qsize))
+        if len(self.messages) > 1:
+            self.messages[1] = Message("assistant", _clip(answer, free - qsize))
 
     def forget(self, text: str) -> bool:
         needle = text.casefold()

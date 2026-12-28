@@ -29,7 +29,7 @@ class Message:
     error: bool = False
 
 
-def _message_cost(msg: Message) -> int:
+def message_cost(msg: Message) -> int:
     cost = len(msg.content) + len(msg.tool_call_id) + len(msg.tool_name)
     for call in msg.tool_calls:
         args = dict(call.arguments) if isinstance(call.arguments, Mapping) else {}
@@ -41,18 +41,14 @@ def _message_cost(msg: Message) -> int:
     return cost
 
 
-def _compact_tool_text(text: str, tool_name: str, *, head_len: int, tail_len: int) -> str:
+def compact_tool_text(text: str, tool_name: str, *, head_len: int, tail_len: int) -> str:
     label = tool_name or "инструмент"
     marker = f"\n… [сокращено по лимиту контекста; повтори {label}] …\n"
     min_gain = head_len + tail_len + len(marker) + 20
     if len(text) <= min_gain:
         return text
     head = text[:head_len].rstrip()
-    tail = text[-tail_len:].lstrip()
-    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if non_empty and non_empty[-1] not in tail:
-        last_line = non_empty[-1][:tail_len]
-        tail = (tail[: max(0, tail_len - len(last_line) - 1)].rstrip() + "\n" + last_line).strip()
+    tail = text.rstrip()[-tail_len:].lstrip()
     compacted = head + marker + tail
     return compacted if len(compacted) < len(text) else text
 
@@ -87,7 +83,7 @@ class Request:
             base_size += len(json.dumps(tool.schema(), ensure_ascii=False))
 
         msgs = list(self.messages)
-        size = base_size + sum(_message_cost(m) for m in msgs)
+        size = base_size + sum(message_cost(m) for m in msgs)
         if size <= limit:
             return self, size
 
@@ -99,7 +95,7 @@ class Request:
                     if size <= limit:
                         break
                     msg = msgs[idx]
-                    compacted = _compact_tool_text(
+                    compacted = compact_tool_text(
                         msg.content, msg.tool_name, head_len=head_len, tail_len=tail_len
                     )
                     if len(compacted) < len(msg.content):
@@ -113,7 +109,7 @@ class Request:
             groups = group_turns(msgs)
             while len(groups) > 1 and size > limit:
                 dropped = groups.pop(0)
-                size -= sum(_message_cost(m) for m in dropped)
+                size -= sum(message_cost(m) for m in dropped)
             msgs = [m for g in groups for m in g]
 
         # 3. Last resort: compact even the latest tool message if it alone overflows.
@@ -123,7 +119,7 @@ class Request:
                     break
                 msg = msgs[idx]
                 if msg.role == "tool":
-                    compacted = _compact_tool_text(
+                    compacted = compact_tool_text(
                         msg.content, msg.tool_name, head_len=120, tail_len=120
                     )
                     if len(compacted) < len(msg.content):

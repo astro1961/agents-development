@@ -14,9 +14,10 @@ from agent.conversation import Transcript
 from agent.core import run_task
 from agent.harness import Session
 from agent.observability import LOG_PATH
-from agent.providers import Answer
+from agent.providers import Answer, Message, Request
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
+from agent.tools import ToolCall
 
 PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
@@ -104,6 +105,43 @@ class ConversationTests(unittest.TestCase):
 
         self.assertEqual(_clip("длинный текст", 0), "")
         self.assertEqual(_clip("длинный текст", 1), "…")
+
+    def test_multi_read_turn_and_oversized_arguments_obey_history_limit(self) -> None:
+        history = Transcript(Limits(history_chars=48000))
+        history.append(Message("user", "проверь файлы"))
+        for i in range(7):
+            cid = str(i)
+            call = ToolCall("file_read", {"path": f"{i}.md"}, cid)
+            history.append(Message("assistant", tool_calls=(call,)))
+            history.append(
+                Message(
+                    "tool", "начало" + "x" * 7900 + "итог", tool_call_id=cid, tool_name=call.name
+                )
+            )
+        history.append(Message("assistant", "готово"))
+        history.trim_to_limits()
+        self.assertLessEqual(history.size(), 48000)
+        self.assertIn("начало", history.messages[2].content)
+        self.assertIn("итог", history.messages[2].content)
+        self.assertEqual(len(history.messages), 16)
+        self.assertEqual(history.messages[-1].content, "готово")
+        _, cost = Request("", history.to_messages()).fit_context(48000)
+        self.assertEqual(cost, history.size())
+        history = Transcript(Limits(history_chars=512))
+        history.append(Message("user", "вопрос"))
+        big = ToolCall("file_write", {"content": "z" * 600}, "a")
+        small = ToolCall("file_read", {"path": "doc"}, "b")
+        history.append(Message("assistant", tool_calls=(big, small)))
+        for cid in ("a", "b"):
+            history.append(Message("tool", "ok", tool_call_id=cid))
+        history.append(Message("assistant", "ответ"))
+        history.trim_to_limits()
+        self.assertLessEqual(history.size(), 512)
+        self.assertEqual([m.content for m in history.messages], ["вопрос", "ответ"])
+        history.append(Message("user", "x" * 700))
+        history.trim_to_limits()
+        self.assertLessEqual(history.size(), 512)
+        self.assertEqual(history.messages[-1].role, "user")
 
     def test_crlf_and_cr_preserve_archive_and_empty_compact_noop(self) -> None:
         session = self.chat()
