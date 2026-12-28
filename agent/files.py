@@ -8,7 +8,11 @@ import io
 import os
 import re
 import secrets
+import selectors
+import shutil
+import signal
 import stat
+import subprocess
 import time
 import zipfile
 from collections import deque
@@ -32,11 +36,14 @@ from .tools import (
 
 MAX_READ_BYTES = 2 * 1024 * 1024
 MAX_DOCX_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 5 * 1024 * 1024
+MAX_PDF_TIMEOUT = 15.0
 MAX_DOCX_XML_BYTES = 10 * 1024 * 1024
 MAX_DOCX_ENTRIES = 200
 MAX_WRITE_BYTES = 128 * 1024
 MAX_SEARCH_FILES = 200
 MAX_LIST_DEPTH = 4
+MAX_FILTERED_LIST_DEPTH = 6
 MAX_LIST_ENTRIES = 200
 _DOCX_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _DOCTYPE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -264,6 +271,112 @@ def _parse_docx(raw: bytes) -> str:
                 ]
                 out.append("\n".join(table_lines))
     joined = "\n\n".join(out)
+    if has_secret(joined):
+        raise RejectedArguments
+    return joined
+
+
+def _parse_pdf(raw: bytes, timeout: float) -> str:
+    """Extract text from PDF bytes via pdftotext over stdin with bounded memory and timeout."""
+    if b"%PDF-" not in raw[:1024]:
+        raise ValueError("invalid_pdf")
+    binary = shutil.which("pdftotext")
+    if not binary:
+        raise ValueError("pdf_unavailable")
+    effective_timeout = min(max(timeout, 0.1), MAX_PDF_TIMEOUT)
+    deadline = time.monotonic() + effective_timeout
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+    }
+    try:
+        proc = subprocess.Popen(
+            [binary, "-layout", "-enc", "UTF-8", "-", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError:
+        raise ValueError("pdf_unavailable") from None
+    try:
+        with proc:
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                stdin_fd = proc.stdin.fileno()
+                stdout_fd = proc.stdout.fileno()
+                os.set_blocking(stdin_fd, False)
+                os.set_blocking(stdout_fd, False)
+                view = memoryview(raw)
+                written = 0
+                stdin_open = True
+                stdout_open = True
+                output = bytearray()
+                with selectors.DefaultSelector() as selector:
+                    if raw:
+                        selector.register(proc.stdin, selectors.EVENT_WRITE)
+                    else:
+                        proc.stdin.close()
+                        stdin_open = False
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while stdout_open:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        events = selector.select(remaining)
+                        if not events:
+                            raise TimeoutError
+                        for key, _ in events:
+                            if key.fileobj is proc.stdin:
+                                try:
+                                    sent = os.write(stdin_fd, view[written : written + 65536])
+                                except BlockingIOError:
+                                    continue
+                                except OSError:
+                                    selector.unregister(proc.stdin)
+                                    proc.stdin.close()
+                                    stdin_open = False
+                                    continue
+                                written += sent
+                                if written >= len(raw):
+                                    selector.unregister(proc.stdin)
+                                    proc.stdin.close()
+                                    stdin_open = False
+                            elif key.fileobj is proc.stdout:
+                                try:
+                                    chunk = os.read(
+                                        stdout_fd,
+                                        min(65536, MAX_READ_BYTES + 1 - len(output)),
+                                    )
+                                except BlockingIOError:
+                                    continue
+                                if not chunk:
+                                    selector.unregister(proc.stdout)
+                                    stdout_open = False
+                                    break
+                                output.extend(chunk)
+                                if len(output) > MAX_READ_BYTES:
+                                    raise ValueError("pdf_text_too_large")
+                if stdin_open:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    raise ValueError("invalid_pdf")
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+    except subprocess.TimeoutExpired:
+        raise TimeoutError from None
+    raw_text = output.decode("utf-8", errors="replace")
+    raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n")
+    joined = "\n".join(line.rstrip() for line in raw_text.splitlines()).strip()
     if has_secret(joined):
         raise RejectedArguments
     return joined
@@ -723,10 +836,13 @@ class Workspace:
         *,
         pattern: str = "*",
         max_entries: int = 100,
+        max_depth: int = MAX_LIST_DEPTH,
         deadline: float | None = None,
     ) -> tuple[list[tuple[str, bool, int]], bool]:
         entries: list[tuple[str, bool, int]] = []
         truncated = False
+        has_glob = any(ch in pattern for ch in "*?[")
+        pat_cf = pattern.casefold()
         queue: deque[tuple[tuple[str, ...], int]] = deque([(start_parts, 0)])
         while queue:
             if deadline is not None and time.monotonic() >= deadline:
@@ -763,16 +879,23 @@ class Workspace:
                     is_reg = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                     if not is_dir and not is_reg:
                         continue
-                    if (
-                        pattern == "*"
-                        or fnmatch.fnmatch(name, pattern)
-                        or fnmatch.fnmatch(rel, pattern)
-                    ):
+                    if pattern == "*":
+                        matched = True
+                    elif has_glob:
+                        matched = (
+                            fnmatch.fnmatch(name, pattern)
+                            or fnmatch.fnmatch(rel, pattern)
+                            or fnmatch.fnmatch(name.casefold(), pat_cf)
+                            or fnmatch.fnmatch(rel.casefold(), pat_cf)
+                        )
+                    else:
+                        matched = pat_cf in name.casefold() or pat_cf in rel.casefold()
+                    if matched:
                         if len(entries) >= max_entries:
                             truncated = True
                             return entries, truncated
                         entries.append((rel, is_dir, info.st_size))
-                    if is_dir and depth < MAX_LIST_DEPTH:
+                    if is_dir and depth < max_depth:
                         subdirs.append(rel_parts)
                 for child_parts in subdirs:
                     queue.append((child_parts, depth + 1))
@@ -807,15 +930,20 @@ class Workspace:
 
     def file_list(self, args: Arguments, timeout: float) -> str:
         raw_path = text_arg(args, "path", ".")
-        pattern = text_arg(args, "glob", "*").strip()
+        pattern = text_arg(args, "glob", "*").strip() or "*"
         if len(pattern) > 100 or not pattern.isprintable():
             raise InvalidArguments
         limit = _int_arg(args, "max_entries", 80, minimum=1, maximum=MAX_LIST_ENTRIES) or 80
         parts = self._norm(raw_path, allow_root=True)
         deadline = time.monotonic() + timeout
+        depth_limit = MAX_FILTERED_LIST_DEPTH if pattern != "*" else MAX_LIST_DEPTH
         try:
             entries, truncated = self._walk_entries(
-                parts, pattern=pattern, max_entries=limit, deadline=deadline
+                parts,
+                pattern=pattern,
+                max_entries=limit,
+                max_depth=depth_limit,
+                deadline=deadline,
             )
         except FileNotFoundError:
             hint = self._suggest_missing(parts)
@@ -849,10 +977,14 @@ class Workspace:
         norm_rel = "/".join(parts)
         suffix = Path(norm_rel.casefold()).suffix
         is_docx = suffix == ".docx"
+        is_pdf = suffix == ".pdf"
         try:
             if is_docx:
                 rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_DOCX_BYTES)
                 text = _parse_docx(raw_bytes)
+            elif is_pdf:
+                rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_PDF_BYTES)
+                text = _parse_pdf(raw_bytes, timeout)
             else:
                 rel, text = self.read_text(norm_rel, max_bytes=MAX_READ_BYTES, check_secret=False)
         except InvalidArguments:
@@ -867,17 +999,29 @@ class Workspace:
             )
         except ValueError as exc:
             if str(exc) == "file_too_large":
-                limit_label = (
-                    f"{MAX_DOCX_BYTES // (1024 * 1024)} МБ"
-                    if is_docx
-                    else f"{MAX_READ_BYTES // (1024 * 1024)} МБ"
+                limit_bytes = (
+                    MAX_DOCX_BYTES if is_docx else (MAX_PDF_BYTES if is_pdf else MAX_READ_BYTES)
                 )
+                limit_label = f"{limit_bytes // (1024 * 1024)} МБ"
                 extra = (
                     " Для таблиц используйте table_read или table_aggregate."
                     if suffix in {".csv", ".tsv", ".xlsx"}
                     else " Файл слишком велик для прямого чтения."
                 )
                 return ActionError(f"Файл превышает лимит {limit_label}.{extra}")
+            if str(exc) == "pdf_text_too_large":
+                return ActionError(
+                    f"Извлечённый текст .pdf превышает лимит {MAX_READ_BYTES // (1024 * 1024)} МБ."
+                )
+            if str(exc) == "pdf_unavailable":
+                return ActionError(
+                    "Чтение .pdf недоступно: утилита pdftotext не найдена в системе."
+                )
+            if str(exc) == "invalid_pdf":
+                return ActionError(
+                    "Не удалось прочитать файл .pdf "
+                    "(повреждён, защищён паролем или неподдерживаемая структура)."
+                )
             if str(exc) == "invalid_docx":
                 return ActionError(
                     "Не удалось прочитать файл .docx (повреждён или неподдерживаемая структура)."
@@ -888,17 +1032,40 @@ class Workspace:
         if section:
             span = _extract_section(lines, section)
             if span is None:
+                sec_cf = section.casefold()
+                hit_idx = next(
+                    (idx for idx, line in enumerate(lines, start=1) if sec_cf in line.casefold()),
+                    None,
+                )
                 headings = _extract_headings(lines)
-                toc = "\n".join(f"L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:35])
-                if has_secret(toc):
-                    raise RejectedArguments
-                body = f"Раздел «{section}» не найден."
-                if toc:
-                    body += f"\nДоступные заголовки:\n{toc}"
-                return ActionError(self.wrap_data(f"Файл: {rel}", body))
-            start_line, end_line = span
+                if hit_idx is not None:
+                    if total <= 80:
+                        start_line, end_line = 1, total
+                    else:
+                        start_line = max(1, hit_idx - 5)
+                        end_line = min(total, hit_idx + 45)
+                elif not headings and total <= 80:
+                    start_line, end_line = 1, total
+                else:
+                    toc = "\n".join(f"L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:35])
+                    if has_secret(toc):
+                        raise RejectedArguments
+                    body = (
+                        f"Раздел «{section}» не найден. "
+                        "Повторите file_read без section, чтобы прочитать файл по строкам."
+                    )
+                    if toc:
+                        body += f"\nДоступные заголовки:\n{toc}"
+                    return ActionError(self.wrap_data(f"Файл: {rel}", body))
+            else:
+                start_line, end_line = span
         if total == 0:
             LOG.info("file_read", extra={"rows": 0})
+            if is_pdf:
+                return self.wrap_data(
+                    f"Файл: {rel} (PDF без текстового слоя)",
+                    "Текст не извлечён (возможно, это скан без текстового слоя).",
+                )
             return self.wrap_data(f"Файл: {rel} (пустой файл)", "")
         final_end = min(total, end_line) if end_line is not None else total
         if start_line > total:
@@ -1104,7 +1271,10 @@ class Workspace:
                     "Список файлов и папок в рабочей директории (скрытые файлы и секреты скрыты).",
                     {
                         "path": Parameter(description="Относительная подпапка", required=False),
-                        "glob": Parameter(description="Маска имени, например *.md", required=False),
+                        "glob": Parameter(
+                            description="Маска (*.md) или подстрока имени/пути (поиск глубже)",
+                            required=False,
+                        ),
                         "max_entries": Parameter("int", "Максимум записей (1–200)", required=False),
                     },
                     reads_private=True,
@@ -1116,14 +1286,15 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_read",
-                    "Прочитать текстовый, Markdown или Word (.docx) файл (можно указать "
-                    "start_line/end_line или section по заголовку).",
+                    "Прочитать текстовый, Markdown, Word (.docx) или PDF (.pdf) файл "
+                    "(можно указать start_line/end_line или section по заголовку).",
                     {
                         "path": Parameter(description="Относительный путь к файлу"),
                         "start_line": Parameter("int", "Начальная строка (с 1)", required=False),
                         "end_line": Parameter("int", "Конечная строка", required=False),
                         "section": Parameter(
-                            description="Заголовок раздела Markdown (подстрока)", required=False
+                            description="Заголовок # раздела Markdown (не указывать для .pdf)",
+                            required=False,
                         ),
                     },
                     reads_private=True,

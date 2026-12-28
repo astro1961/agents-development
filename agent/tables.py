@@ -743,6 +743,9 @@ class Tables:
         filter_col = text_arg(args, "filter_col", "").strip()
         filter_op = text_arg(args, "filter_op", "").strip()
         filter_value = text_arg(args, "filter_value", "").strip()
+        filter_col2 = text_arg(args, "filter_col2", "").strip()
+        filter_op2 = text_arg(args, "filter_op2", "").strip()
+        filter_value2 = text_arg(args, "filter_value2", "").strip()
         group_by = text_arg(args, "group_by", "").strip()
         agg_col = text_arg(args, "agg_col", "").strip()
         agg_op = text_arg(args, "agg_op", "").strip()
@@ -771,20 +774,27 @@ class Tables:
 
         rows = list(table.rows)
         involved_cols: list[int] = []
-        f_idx: int | None = None
-        if (filter_op or filter_value) and not filter_col:
-            return ActionError(
-                f"Укажите filter_col для фильтрации. Доступны: {', '.join(table.headers)}"
-            )
-        if filter_col:
-            f_idx, err = _resolve_column(table, filter_col)
-            if f_idx is None:
-                return ActionError(err)
-            if not filter_value:
+        active_filters: list[tuple[int, str, str]] = []
+        for suffix, f_col, f_op, f_val in (
+            ("", filter_col, filter_op, filter_value),
+            ("2", filter_col2, filter_op2, filter_value2),
+        ):
+            if (f_op or f_val) and not f_col:
                 return ActionError(
-                    f"Укажите filter_value для фильтрации по колонке «{table.headers[f_idx]}»."
+                    f"Укажите filter_col{suffix} для фильтрации. "
+                    f"Доступны: {', '.join(table.headers)}"
                 )
-            involved_cols.append(f_idx)
+            if f_col:
+                f_idx, err = _resolve_column(table, f_col)
+                if f_idx is None:
+                    return ActionError(err)
+                if not f_val:
+                    return ActionError(
+                        f"Укажите filter_value{suffix} для фильтрации по колонке "
+                        f"«{table.headers[f_idx]}»."
+                    )
+                involved_cols.append(f_idx)
+                active_filters.append((f_idx, f_op or "eq", f_val))
 
         a_idx: int | None = None
         g_idx: int | None = None
@@ -815,8 +825,7 @@ class Tables:
         if formula_err is not None:
             return ActionError(formula_err)
 
-        if f_idx is not None:
-            op = filter_op or "eq"
+        for f_idx, op, f_val in active_filters:
             filter_mode: CommaMode = "auto"
             if op in {"eq", "ne", "gt", "gte", "lt", "lte"}:
                 filter_mode, comma_err = _infer_comma_mode(
@@ -824,22 +833,22 @@ class Tables:
                 )
                 if comma_err is not None and (
                     op in {"gt", "gte", "lt", "lte"}
-                    or parse_decimal(filter_value, comma_mode=filter_mode) is not None
+                    or parse_decimal(f_val, comma_mode=filter_mode) is not None
                 ):
                     return ActionError(comma_err)
-            target_dec = parse_decimal(filter_value, comma_mode=filter_mode)
+            target_dec = parse_decimal(f_val, comma_mode=filter_mode)
             filtered: list[tuple[str, ...]] = []
             for row in rows:
                 cell = row[f_idx]
                 if op == "contains":
-                    if filter_value.casefold() in cell.casefold():
+                    if f_val.casefold() in cell.casefold():
                         filtered.append(row)
                 elif op in {"eq", "ne"}:
                     cell_dec = parse_decimal(cell, comma_mode=filter_mode)
                     equal = (
                         cell_dec == target_dec
                         if (cell_dec is not None and target_dec is not None)
-                        else cell.casefold() == filter_value.casefold()
+                        else cell.casefold() == f_val.casefold()
                     )
                     if (op == "eq" and equal) or (op == "ne" and not equal):
                         filtered.append(row)
@@ -1166,6 +1175,18 @@ class Tables:
                             choices=("eq", "ne", "contains", "gt", "gte", "lt", "lte"),
                         ),
                         "filter_value": Parameter(description="Значение фильтра", required=False),
+                        "filter_col2": Parameter(
+                            description="Вторая колонка фильтра (И)", required=False
+                        ),
+                        "filter_op2": Parameter(
+                            "enum",
+                            "Оператор второго фильтра",
+                            required=False,
+                            choices=("eq", "ne", "contains", "gt", "gte", "lt", "lte"),
+                        ),
+                        "filter_value2": Parameter(
+                            description="Значение второго фильтра", required=False
+                        ),
                         "group_by": Parameter(description="Колонка группировки", required=False),
                         "agg_col": Parameter(description="Колонка для агрегации", required=False),
                         "agg_op": Parameter(

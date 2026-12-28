@@ -338,10 +338,13 @@ class Tasks:
             self._save_unlocked(kept, extra, next_id=next_id)
         return f"Задача {ident} удалена."
 
-    def listing(self, *, status: str = "open", tag: str = "") -> tuple[int, str]:
+    def listing(
+        self, *, status: str = "open", tag: str = "", priority: str = ""
+    ) -> tuple[int, str]:
         with locked(self.path):
             items, _, _, _ = self._load_unlocked()
         clean_tag = tag.strip().lstrip("#").casefold()
+        clean_prio = priority.strip().casefold()
         filtered = [
             it
             for it in self._sorted(items)
@@ -351,6 +354,7 @@ class Tasks:
                 or (status == "open" and not it.done)
             )
             and (not clean_tag or it.tag.casefold() == clean_tag)
+            and (not clean_prio or it.priority == clean_prio)
         ]
         if not filtered:
             return 0, "Задач нет."
@@ -400,10 +404,14 @@ class Tasks:
         status = text_arg(args, "status", "open")
         if status not in {"open", "done", "all"}:
             raise InvalidArguments
+        priority = text_arg(args, "priority", "")
+        if priority and priority not in _PRIORITIES:
+            raise InvalidArguments
         tag = _validate_tag(text_arg(args, "tag", ""), for_tool=True)
-        count, body = self.listing(status=status, tag=tag)
+        count, body = self.listing(status=status, tag=tag, priority=priority)
         LOG.info("tasks_listed", extra={"rows": count})
-        return self._wrap(f"Задачи ({status}): {count}", body)
+        meta = f"{status}, {priority}" if priority else status
+        return self._wrap(f"Задачи ({meta}): {count}", body)
 
     def tool_add(self, args: Arguments, timeout: float) -> str:
         text = text_arg(args, "text")
@@ -451,13 +459,20 @@ class Tasks:
             Tool(
                 ToolSpec(
                     "task_list",
-                    "Показать личные задачи (open, done или all; можно фильтровать по тегу).",
+                    "Показать личные задачи (open, done или all; можно фильтровать по приоритету "
+                    "и тегу).",
                     {
                         "status": Parameter(
                             "enum",
                             "Фильтр статуса",
                             required=False,
                             choices=("open", "done", "all"),
+                        ),
+                        "priority": Parameter(
+                            "enum",
+                            "Фильтр по приоритету",
+                            required=False,
+                            choices=("high", "normal", "low"),
                         ),
                         "tag": Parameter(description="Тег без #", required=False),
                     },

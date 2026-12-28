@@ -1130,5 +1130,150 @@ class Step6Stage1UXTests(unittest.TestCase):
             self.assertIn("PolicyGate", res)
 
 
+class Step7Stage2CapabilitiesTests(unittest.TestCase):
+    def test_pdf_file_read_extracts_text_blocks_secrets_and_handles_errors(self) -> None:
+        import shutil
+
+        from agent.files import MAX_PDF_BYTES
+        from agent.tools import ActionError, RejectedArguments
+        from evals.live_eval import make_minimal_pdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "report.pdf").write_bytes(make_minimal_pdf("Quarterly Revenue: 7915 USD"))
+            (work / "secret.pdf").write_bytes(make_minimal_pdf("api_key=sk-1234567890abcdefghij"))
+            (work / "bad.pdf").write_bytes(b"not a real pdf document")
+            (work / "huge.pdf").write_bytes(b"%PDF-1.4\n" + b"0" * MAX_PDF_BYTES)
+            ws = Workspace(work, 4000)
+
+            bad = ws.file_read({"path": "bad.pdf"}, 5.0)
+            self.assertIsInstance(bad, ActionError)
+            self.assertIn("Не удалось прочитать файл .pdf", bad)
+
+            huge = ws.file_read({"path": "huge.pdf"}, 5.0)
+            self.assertIsInstance(huge, ActionError)
+            self.assertIn("превышает лимит 5 МБ", huge)
+
+            with patch("agent.files.shutil.which", return_value=None):
+                missing = ws.file_read({"path": "report.pdf"}, 5.0)
+            self.assertIsInstance(missing, ActionError)
+            self.assertIn("pdftotext не найдена", missing)
+
+            if shutil.which("pdftotext"):
+                ok = ws.file_read({"path": "report.pdf"}, 5.0)
+                self.assertNotIsInstance(ok, ActionError)
+                self.assertIn("Quarterly Revenue: 7915 USD", ok)
+                with self.assertRaises(RejectedArguments):
+                    ws.file_read({"path": "secret.pdf"}, 5.0)
+
+    def test_file_list_substring_glob_and_deeper_search(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            deep = work / "a" / "b" / "c" / "d" / "e" / "Core_Engine.py"
+            deep.parent.mkdir(parents=True)
+            deep.write_text("x = 1\n", encoding="utf-8")
+            ws = Workspace(work, 4000)
+
+            unfiltered = ws.file_list({"path": "."}, 5.0)
+            self.assertNotIn("Core_Engine.py", unfiltered)
+
+            by_sub = ws.file_list({"path": ".", "glob": "core"}, 5.0)
+            self.assertIn("a/b/c/d/e/Core_Engine.py", by_sub)
+
+            by_glob = ws.file_list({"path": ".", "glob": "*engine.py"}, 5.0)
+            self.assertIn("a/b/c/d/e/Core_Engine.py", by_glob)
+
+    def test_builtin_code_review_and_table_audit_skills_lazy_references(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as home:
+            profile = load_profile(DEFAULT_PROFILE)
+            with (
+                patch.dict(os.environ, {"AGENT_HOME": home}),
+                open_session(profile, chat=True) as session,
+            ):
+                listing = session.local("/skills") or ""
+                self.assertNotIn("Пропущено:", listing)
+                self.assertIn("code-review", listing)
+                self.assertIn("checklist.md", listing)
+                self.assertIn("table-audit", listing)
+                self.assertIn("checks.md", listing)
+
+                llm_cr = _stub(
+                    ToolCall("skill_load", {"name": "code-review"}),
+                    ToolCall("skill_load", {"name": "code-review", "file": "checklist.md"}),
+                    ToolCall("skill_load", {"name": "code-review", "file": "checklist.md"}),
+                    Answer("Готово."),
+                )
+                res_cr = run_task("Проведи код-ревью модуля", session, llm_cr)
+                self.assertEqual(res_cr.status, "ok")
+                req2 = llm_cr.complete.call_args_list[1].args[0]
+                self.assertIn("Навык code-review.", req2.instructions)
+                self.assertNotIn("Чек-лист код-ревью", req2.instructions)
+                req3 = llm_cr.complete.call_args_list[2].args[0]
+                self.assertIn("Чек-лист код-ревью", req3.observations[-1].result)
+                req4 = llm_cr.complete.call_args_list[3].args[0]
+                self.assertIn("уже загружен выше", req4.observations[-1].result)
+
+                llm_ta = _stub(
+                    ToolCall("skill_load", {"name": "table-audit"}),
+                    ToolCall("skill_load", {"name": "table-audit", "file": "checks.md"}),
+                    Answer("Проверено."),
+                )
+                res_ta = run_task("Проверь таблицу продаж", session, llm_ta)
+                self.assertEqual(res_ta.status, "ok")
+                req_ta = llm_ta.complete.call_args_list[2].args[0]
+                self.assertIn("Чек-лист аудита таблиц", req_ta.observations[-1].result)
+
+    def test_live_eval_ergonomics_section_fallback_multi_filter_and_task_priority(self) -> None:
+        import os
+
+        from agent.tables import Tables
+        from agent.tasks import Tasks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            home = root / "home"
+            work.mkdir()
+            home.mkdir()
+            (work / "manual.md").write_text("# Гайд\n\nКод проекта: 4280\n", encoding="utf-8")
+            (work / "sales.csv").write_text(
+                "region;status;amount\n"
+                "Север;paid;1 200,50\n"
+                "Юг;paid;300,25\n"
+                "Север;cancelled;999,00\n"
+                "Север;paid;0,10\n",
+                encoding="utf-8",
+            )
+            ws = Workspace(work, 4000)
+            sec_fallback = ws.file_read({"path": "manual.md", "section": "Код проекта"}, 5.0)
+            self.assertIn("4280", sec_fallback)
+
+            tables = Tables(ws)
+            agg = tables.table_aggregate(
+                {
+                    "path": "sales.csv",
+                    "filter_col": "region",
+                    "filter_value": "Север",
+                    "filter_col2": "status",
+                    "filter_value2": "paid",
+                    "agg_col": "amount",
+                    "agg_op": "sum",
+                },
+                5.0,
+            )
+            self.assertIn("1200.6", agg)
+            self.assertNotIn("1500.85", agg)
+
+            with patch.dict(os.environ, {"AGENT_HOME": str(home)}):
+                store = Tasks("agent")
+                store.add_item("Низкий", priority="low", for_tool=False)
+                store.add_item("Высокий", priority="high", due="2027-05-15", for_tool=False)
+                listed = store.tool_list({"status": "open", "priority": "high"}, 5.0)
+                self.assertIn("T2", listed)
+                self.assertNotIn("Низкий", listed)
+
+
 if __name__ == "__main__":
     unittest.main()
