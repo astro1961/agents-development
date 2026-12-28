@@ -205,5 +205,228 @@ class Step1CoreAndPolicyTests(unittest.TestCase):
                 self.assertEqual(res_loop.status, "no_progress")
 
 
+class Step2ParsingSecretsWebAndRetryTests(unittest.TestCase):
+    def test_secret_detection_word_boundaries_and_new_patterns(self) -> None:
+        from agent.storage import has_secret
+
+        for safe_text in (
+            "task-scheduler",
+            "risk-assessment",
+            "disk-space-check",
+            "https://example.com:8443/path?email=a@b.com",
+            "https://alice@example.com/repo",
+        ):
+            self.assertFalse(has_secret(safe_text), safe_text)
+        for leaked in (
+            "sk-12345678abcd",
+            "token = sk-12345678abcd",
+            "ghp_" + "A" * 24,
+            "github_pat_" + "a1B2_" * 6,
+            "AKIAIOSFODNN7EXAMPLE",
+            "postgres://alice:SuperPass99@db.internal:5432/app",
+        ):
+            self.assertTrue(has_secret(leaked), leaked)
+
+    def test_date_hook_date_only_and_language_hook_overrides(self) -> None:
+        from agent.policies import DateHook, _is_wrong_language, detect_language
+        from agent.providers import Request
+
+        req = DateHook().before_model(TaskContext("hi"), Request("base", (), "hi", (), ()))
+        # Date-only ISO format (YYYY-MM-DD), no "T" timestamp breaking KV cache every minute.
+        self.assertRegex(req.instructions, r"Сегодня \d{4}-\d{2}-\d{2}\.")
+        self.assertNotIn("T", req.instructions.split("Сегодня", 1)[1])
+
+        self.assertIsNone(detect_language("Поприветствуй меня по-французски"))
+        self.assertIsNone(detect_language("Ответь по-немецки"))
+        self.assertFalse(_is_wrong_language("ru", "git log --oneline --graph --decorate --all"))
+        self.assertTrue(
+            _is_wrong_language("ru", "Sure, here are the best sci-fi comedy movies for you.")
+        )
+
+    def test_file_read_reports_honest_truncated_line_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "big.txt").write_text(
+                "\n".join(f"line_{i:03d} " + "x" * 35 for i in range(1, 301)),
+                encoding="utf-8",
+            )
+            ws = Workspace(work, 1200)
+            out = ws.file_read({"path": "big.txt"}, 5.0)
+            self.assertNotIn("строки 1–300 из 300", out)
+            self.assertIn("показаны строки 1–", out)
+            self.assertIn("обрезано", out)
+            self.assertIn("продолжение: start_line=", out)
+
+    def test_tables_context_aware_comma_inference(self) -> None:
+        from decimal import Decimal
+
+        from agent.tables import Tables, parse_numeric
+        from agent.tools import ActionError
+
+        self.assertEqual(parse_numeric("$1,234"), (Decimal("1234"), "USD"))
+        self.assertEqual(parse_numeric("0,10"), (Decimal("0.10"), ""))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ws = Workspace(work, 4000)
+            tables = Tables(ws)
+
+            # Purely ambiguous column -> ActionError instead of silently summing to 3.734!
+            (work / "ambig.csv").write_text('item,price\nA,"1,234"\nB,"2,500"\n', encoding="utf-8")
+            res_ambig = tables.table_aggregate(
+                {"path": "ambig.csv", "agg_col": "price", "agg_op": "sum"}, 5.0
+            )
+            self.assertIsInstance(res_ambig, ActionError)
+            self.assertIn("Неоднозначный", res_ambig)
+
+            # USD currency cue -> thousands -> 3734!
+            (work / "usd.csv").write_text('item,price\nA,"$1,234"\nB,"$2,500"\n', encoding="utf-8")
+            res_usd = tables.table_aggregate(
+                {"path": "usd.csv", "agg_col": "price", "agg_op": "sum"}, 5.0
+            )
+            self.assertNotIsInstance(res_usd, ActionError)
+            self.assertIn("3734", res_usd)
+
+            # Dot-decimal cue in another row -> thousands -> 3833.5!
+            (work / "dot.csv").write_text(
+                'item,price\nA,"1,234"\nB,"2,500"\nC,"99.50"\n', encoding="utf-8"
+            )
+            res_dot = tables.table_aggregate(
+                {"path": "dot.csv", "agg_col": "price", "agg_op": "sum"}, 5.0
+            )
+            self.assertNotIsInstance(res_dot, ActionError)
+            self.assertIn("3833.5", res_dot)
+
+            # Decimal-comma cue in another row -> decimal -> 1.75!
+            (work / "dec.csv").write_text('item,weight\nA,"1,250"\nB,"0,500"\n', encoding="utf-8")
+            res_dec = tables.table_aggregate(
+                {"path": "dec.csv", "agg_col": "weight", "agg_op": "sum"}, 5.0
+            )
+            self.assertNotIsInstance(res_dec, ActionError)
+            self.assertIn("1.75", res_dec)
+
+            # Conflicting cues -> ActionError!
+            (work / "mix.csv").write_text(
+                'item,val\nA,"1,234"\nB,"0,50"\nC,"99.50"\n', encoding="utf-8"
+            )
+            res_mix = tables.table_aggregate(
+                {"path": "mix.csv", "agg_col": "val", "agg_op": "sum"}, 5.0
+            )
+            self.assertIsInstance(res_mix, ActionError)
+            self.assertIn("Смешанный", res_mix)
+
+    def test_web_retains_previous_sources_across_turns_and_clears_on_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            work = root / "work"
+            work.mkdir()
+            search_hit = [
+                {"url": "https://docs.example.org/p1", "title": "Page 1", "content": "Snippet 1"}
+            ]
+            extract_hit = [
+                {
+                    "url": "https://docs.example.org/p1",
+                    "title": "Page 1",
+                    "raw_content": "Full body of Page 1",
+                }
+            ]
+            with (
+                isolated_home(home),
+                patch("agent.web._tavily", side_effect=[search_hit, extract_hit]),
+                open_session(_agent_profile(work)) as session,
+            ):
+                t1 = run_task(
+                    "Найди про Page 1",
+                    session,
+                    _stub(ToolCall("web_search", {"query": "Page 1"}), Answer("Нашёл [1].")),
+                )
+                self.assertEqual(t1.status, "ok")
+                t2 = run_task(
+                    "Открой первый источник [1]",
+                    session,
+                    _stub(ToolCall("web_extract", {"source": "1"}), Answer("Содержимое [1].")),
+                )
+                self.assertEqual(t2.status, "ok")
+                self.assertIn("https://docs.example.org/p1", t2.answer or "")
+                # Resetting session clears previous_sources so [1] cannot leak across sessions.
+                session.reset()
+                t3 = run_task(
+                    "Открой [1]",
+                    session,
+                    _stub(ToolCall("web_extract", {"source": "1"})),
+                )
+                self.assertEqual(t3.status, "invalid_arguments")
+
+    def test_tasks_200_cyrillic_items_fit_file_limit(self) -> None:
+        from agent.tasks import Tasks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_home(Path(tmp)):
+                tasks = Tasks("test")
+                for i in range(1, 201):
+                    tasks.add_item(
+                        f"Задача номер {i}: проверить отчёт и документацию", for_tool=False
+                    )
+                count, rendered = tasks.listing()
+                self.assertEqual(count, 200)
+                self.assertIn("T200", rendered)
+
+    def test_fit_context_trims_older_observations_keeping_latest_intact(self) -> None:
+        from agent.providers import Request
+
+        c1 = ToolCall("file_read", {"path": "a.txt"})
+        c2 = ToolCall("file_read", {"path": "b.txt"})
+        o1 = Observation(c1, "A" * 1000)
+        o2 = Observation(c2, "B" * 400)
+        req = Request("inst", (), "q", (), (o1, o2))
+        fitted, size = req.fit_context(800)
+        self.assertLessEqual(size, 800)
+        self.assertIn("сокращено по лимиту контекста", fitted.observations[0].result)
+        self.assertEqual(fitted.observations[1].result, "B" * 400)
+
+    def test_llm_retries_transient_429_and_503_but_not_401(self) -> None:
+        import json
+
+        from agent.llm import OpenAICompatibleProvider
+        from agent.providers import Request
+
+        ok_body = json.dumps(
+            {
+                "choices": [
+                    {"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}
+                ]
+            }
+        ).encode("utf-8")
+
+        def make_resp(status: int, body: bytes = b"err") -> Mock:
+            r = Mock()
+            r.status = status
+            r.read.return_value = body
+            r.getheader.return_value = None
+            return r
+
+        req = Request("inst", (), "hi", (), ())
+        provider = OpenAICompatibleProvider("https://example.invalid/v1", "key")
+        with (
+            patch("agent.llm.HTTPSConnection") as conn_cls,
+            patch("agent.llm.time.sleep") as sleeper,
+        ):
+            conn_cls.return_value.getresponse.side_effect = [
+                make_resp(429),
+                make_resp(503),
+                make_resp(200, ok_body),
+            ]
+            reply = provider.complete(req, timeout=30.0)
+            self.assertEqual(reply.decision, Answer("ok"))
+            self.assertEqual(sleeper.call_count, 2)
+
+            sleeper.reset_mock()
+            conn_cls.return_value.getresponse.side_effect = [make_resp(401)]
+            with self.assertRaises(ProviderFailure) as ctx_err:
+                provider.complete(req, timeout=30.0)
+            self.assertEqual(ctx_err.exception.status, "auth_error")
+            sleeper.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

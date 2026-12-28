@@ -265,9 +265,17 @@ class Web:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.sources: dict[str, Source] = {}
+        self.previous_sources: dict[str, Source] = {}
+        self.begin("")
+
+    def reset(self) -> None:
+        self.sources.clear()
+        self.previous_sources.clear()
         self.begin("")
 
     def begin(self, question: str) -> None:
+        if self.sources:
+            self.previous_sources = dict(self.sources)
         self.sources.clear()
         self.cited: tuple[str, ...] = ()
         self.question = question
@@ -345,11 +353,15 @@ class Web:
     def extract(self, args: Arguments, timeout: float) -> str:
         ref = text_arg(args, "source").strip()
         marker = re.fullmatch(r"\[(\d+)\]", ref)
-        source = self.sources.get(marker[1] if marker else ref)
+        key_ref = marker[1] if marker else ref
+        source = self.sources.get(key_ref) or self.previous_sources.get(key_ref)
+        known_urls = {s.url for s in self.sources.values()} | {
+            s.url for s in self.previous_sources.values()
+        }
         url = source.url if source else public_url(ref)
         if not url or (
             not source
-            and url not in {s.url for s in self.sources.values()}
+            and url not in known_urls
             and ref
             not in [u.rstrip(".,;!?)") for u in re.findall(r'https?://[^\s<>"]+', self.question)]
         ):
@@ -361,7 +373,8 @@ class Web:
             returned = public_url(str(row.get("url", "")))
             if not content or not _same_page(url, returned):
                 continue
-            key = self._register(url, _clean(row.get("title"), 140))
+            title = _clean(row.get("title"), 140) or (source.title if source else "")
+            key = self._register(url, title)
             self.sources[key] = Source(self.sources[key].title, returned)
             return f"[{key}] {self.sources[key].title}\n{content}"[: self.limit]
         return "Текст страницы недоступен. Используй другие результаты или уточни запрос."

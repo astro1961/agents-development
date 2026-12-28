@@ -23,6 +23,15 @@ _SECRET_NEEDLES = (
     "sk-",
     "nvapi-",
     "tvly-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "akia",
+    "asia",
+    "://",
     "-----begin ",
 )
 SECRET = re.compile(
@@ -40,7 +49,11 @@ SECRET = re.compile(
     r"|bearer[ \t]+(?!(?:authentication|authorization|tokens?|auth|scheme)\b)"
     r"(?:[a-z0-9._~+/-]{0,64}[\d._~+/-]|[a-z0-9]{12}|[a-z0-9]{5,64}(?=[ \t]*$))"
     r")"
-    r"|(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8}|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY"
+    r"|(?<!\w)(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8}"
+    r"|(?-i:(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}))"
+    r"|(?-i:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)"
+    r"|[a-z][a-z0-9+.-]*://[^/\s:@?#]+:[^/\s@?#]+@"
+    r"|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY"
 )
 
 

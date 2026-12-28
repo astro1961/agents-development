@@ -798,22 +798,52 @@ class Workspace:
             return self.wrap_data(f"Файл: {rel}", f"В файле всего {total} строк.")
         selected = lines[start_line - 1 : final_end]
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line)]
-        body = "\n".join(numbered)
-        header = f"Файл: {rel} (строки {start_line}–{final_end} из {total})"
-        # If reading a long Markdown/DOCX file that will be truncated, append a compact TOC.
-        if rel.casefold().endswith((".md", ".docx")) and len(body) > self.max_result_chars - 500:
+        cleaned_numbered = [_FILE_DATA_TAG.sub("", safe(line)) for line in numbered]
+        full_header = f"Файл: {rel} (строки {start_line}–{final_end} из {total})"
+        budget = max(64, self.max_result_chars - 160)
+        if len(full_header) + 1 + len("\n".join(cleaned_numbered)) <= budget:
+            LOG.info("file_read", extra={"rows": len(selected)})
+            return self.wrap_data(full_header, "\n".join(numbered))
+        toc = ""
+        if rel.casefold().endswith((".md", ".docx")):
             headings = _extract_headings(lines)
             if headings:
-                toc = "Заголовки:\n" + "\n".join(
-                    f"  L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:20]
-                )
-                preview_budget = max(400, self.max_result_chars - len(toc) - 450)
-                body = (
-                    body[:preview_budget].rstrip()
-                    + "\n… [обрезано; укажите start_line/end_line или section]\n\n"
-                    + toc
-                )
-        LOG.info("file_read", extra={"rows": len(selected)})
+                toc_lines = [f"  L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:20]]
+                toc_cap = max(250, budget // 3)
+                kept_toc: list[str] = []
+                toc_len = len("\n\nЗаголовки:\n")
+                for item in toc_lines:
+                    if kept_toc and toc_len + len(item) + 1 > toc_cap:
+                        break
+                    kept_toc.append(item)
+                    toc_len += len(item) + 1
+                if kept_toc:
+                    toc = "\n\nЗаголовки:\n" + "\n".join(kept_toc)
+        sample_header = (
+            f"Файл: {rel} (показаны строки {start_line}–{final_end} из {total}, обрезано)"
+        )
+        sample_footer = f"\n… [обрезано по лимиту; продолжение: start_line={final_end + 1}]"
+        line_budget = max(128, budget - len(sample_header) - len(sample_footer) - len(toc) - 16)
+        kept: list[str] = []
+        used = 0
+        for raw_line, clean_line in zip(numbered, cleaned_numbered, strict=True):
+            extra = len(clean_line) + (1 if kept else 0)
+            if kept and used + extra > line_budget:
+                break
+            if not kept and extra > line_budget:
+                kept.append(raw_line[: max(32, line_budget - 1)].rstrip() + "…")
+                break
+            kept.append(raw_line)
+            used += extra
+        shown_end = start_line + len(kept) - 1
+        header = f"Файл: {rel} (показаны строки {start_line}–{shown_end} из {total}, обрезано)"
+        footer = (
+            f"\n… [обрезано по лимиту; продолжение: start_line={shown_end + 1}]"
+            if shown_end < total
+            else "\n… [строка обрезана по лимиту]"
+        )
+        body = "\n".join(kept) + footer + toc
+        LOG.info("file_read", extra={"rows": len(kept)})
         return self.wrap_data(header, body)
 
     def file_search(self, args: Arguments, timeout: float) -> str:

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Literal
 from xml.etree import ElementTree as ET
 
 from .files import Workspace
@@ -36,8 +37,14 @@ MAX_TABLE_COLS = 100
 
 _MD_SEP = re.compile(r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\s*$")
 _PLAIN_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
+_AMBIGUOUS_COMMA = re.compile(r"^[+-]?[1-9]\d{0,2},\d{3}$")
+_SINGLE_COMMA_NUM = re.compile(r"^[+-]?\d+,\d+$")
+_SINGLE_DOT_NUM = re.compile(r"^[+-]?\d+\.\d+$")
 _THOUSANDS_COMMA = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+$")
 _THOUSANDS_DOT = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
+_THOUSANDS_COMMA_UNITS = frozenset({"USD", "GBP", "JPY"})
+_DECIMAL_COMMA_UNITS = frozenset({"RUB"})
+CommaMode = Literal["auto", "decimal", "thousands"]
 _CURRENCY_RE = re.compile(
     r"^(?:[₽$€£¥]\s*)+|(?:\s*(?:[₽$€£¥]|руб\.?|р\.|rub|usd|eur|gbp|jpy))+$", re.IGNORECASE
 )
@@ -98,7 +105,69 @@ def _bool_arg(args: Arguments, name: str, default: bool = False) -> bool:
     return value
 
 
-def parse_numeric(raw: str) -> tuple[Decimal | None, str]:
+def _infer_comma_mode(cells: Sequence[str], col_name: str) -> tuple[CommaMode, str | None]:
+    has_ambiguous = False
+    thousands_cue = False
+    decimal_cue = False
+    for raw in cells:
+        text = raw.strip().replace("\u00a0", "").replace("\u202f", "")
+        if not text:
+            continue
+        units: set[str] = set()
+        for match in _CURRENCY_RE.finditer(text):
+            for tok in _UNIT_TOKEN_RE.findall(match.group(0)):
+                units.add(_UNIT_MAP[tok.casefold()])
+        if len(units) > 1:
+            continue
+        unit = next(iter(units), "")
+        if unit in _THOUSANDS_COMMA_UNITS:
+            thousands_cue = True
+        elif unit in _DECIMAL_COMMA_UNITS:
+            decimal_cue = True
+        compact = _CURRENCY_RE.sub("", text).strip().replace(" ", "")
+        if not compact:
+            continue
+        if "," in compact and "." in compact:
+            if compact.rfind(",") > compact.rfind("."):
+                decimal_cue = True
+            else:
+                thousands_cue = True
+        elif "," in compact:
+            if compact.count(",") == 1:
+                if _AMBIGUOUS_COMMA.fullmatch(compact):
+                    if unit not in _THOUSANDS_COMMA_UNITS and unit not in _DECIMAL_COMMA_UNITS:
+                        has_ambiguous = True
+                elif _SINGLE_COMMA_NUM.fullmatch(compact):
+                    decimal_cue = True
+            elif _THOUSANDS_COMMA.fullmatch(compact):
+                thousands_cue = True
+        elif "." in compact:
+            if compact.count(".") == 1 and _SINGLE_DOT_NUM.fullmatch(compact):
+                thousands_cue = True
+            elif _THOUSANDS_DOT.fullmatch(compact):
+                decimal_cue = True
+    if not has_ambiguous:
+        return "auto", None
+    if thousands_cue and decimal_cue:
+        return (
+            "auto",
+            f"Смешанный формат чисел с запятой в колонке «{col_name}» "
+            "(одновременно десятичная запятая и разделитель тысяч). "
+            "Приведите числа к единому формату.",
+        )
+    if thousands_cue:
+        return "thousands", None
+    if decimal_cue:
+        return "decimal", None
+    return (
+        "auto",
+        f"Неоднозначный формат чисел с запятой в колонке «{col_name}» "
+        "(например, 1,234 — это тысячи 1234 или дробь 1.234?). "
+        "Уточните формат или приведите числа к формату без запятой в тысячах.",
+    )
+
+
+def parse_numeric(raw: str, *, comma_mode: CommaMode = "auto") -> tuple[Decimal | None, str]:
     text = raw.strip().replace("\u00a0", "").replace("\u202f", "")
     units: set[str] = set()
     for match in _CURRENCY_RE.finditer(text):
@@ -117,7 +186,13 @@ def parse_numeric(raw: str) -> tuple[Decimal | None, str]:
             text = text.replace(",", "")
     elif "," in text:
         if text.count(",") == 1:
-            text = text.replace(",", ".")
+            if _AMBIGUOUS_COMMA.fullmatch(text) and (
+                comma_mode == "thousands"
+                or (comma_mode == "auto" and unit in _THOUSANDS_COMMA_UNITS)
+            ):
+                text = text.replace(",", "")
+            else:
+                text = text.replace(",", ".")
         elif _THOUSANDS_COMMA.fullmatch(text):
             text = text.replace(",", "")
         else:
@@ -134,8 +209,8 @@ def parse_numeric(raw: str) -> tuple[Decimal | None, str]:
     return (value, unit) if value.is_finite() else (None, "")
 
 
-def parse_decimal(raw: str) -> Decimal | None:
-    return parse_numeric(raw)[0]
+def parse_decimal(raw: str, *, comma_mode: CommaMode = "auto") -> Decimal | None:
+    return parse_numeric(raw, comma_mode=comma_mode)[0]
 
 
 def _format_decimal(value: Decimal) -> str:
@@ -742,7 +817,17 @@ class Tables:
 
         if f_idx is not None:
             op = filter_op or "eq"
-            target_dec = parse_decimal(filter_value)
+            filter_mode: CommaMode = "auto"
+            if op in {"eq", "ne", "gt", "gte", "lt", "lte"}:
+                filter_mode, comma_err = _infer_comma_mode(
+                    [r[f_idx] for r in rows], table.headers[f_idx]
+                )
+                if comma_err is not None and (
+                    op in {"gt", "gte", "lt", "lte"}
+                    or parse_decimal(filter_value, comma_mode=filter_mode) is not None
+                ):
+                    return ActionError(comma_err)
+            target_dec = parse_decimal(filter_value, comma_mode=filter_mode)
             filtered: list[tuple[str, ...]] = []
             for row in rows:
                 cell = row[f_idx]
@@ -750,7 +835,7 @@ class Tables:
                     if filter_value.casefold() in cell.casefold():
                         filtered.append(row)
                 elif op in {"eq", "ne"}:
-                    cell_dec = parse_decimal(cell)
+                    cell_dec = parse_decimal(cell, comma_mode=filter_mode)
                     equal = (
                         cell_dec == target_dec
                         if (cell_dec is not None and target_dec is not None)
@@ -759,7 +844,7 @@ class Tables:
                     if (op == "eq" and equal) or (op == "ne" and not equal):
                         filtered.append(row)
                 elif op in {"gt", "gte", "lt", "lte"}:
-                    cell_dec = parse_decimal(cell)
+                    cell_dec = parse_decimal(cell, comma_mode=filter_mode)
                     if cell_dec is None or target_dec is None:
                         continue
                     if (
@@ -773,14 +858,20 @@ class Tables:
 
         if group_by or agg_op:
             op = agg_op or "count"
+            agg_mode: CommaMode = "auto"
             if a_idx is not None and op in {"sum", "avg", "min", "max"}:
+                agg_mode, comma_err = _infer_comma_mode(
+                    [r[a_idx] for r in rows], table.headers[a_idx]
+                )
+                if comma_err is not None:
+                    return ActionError(comma_err)
                 # Validate unit compatibility across the entire aggregated column before summing.
                 all_units: set[str] = set()
                 for row in rows:
                     raw_cell = row[a_idx].strip()
                     if not raw_cell:
                         continue
-                    dec_val, unit = parse_numeric(raw_cell)
+                    dec_val, unit = parse_numeric(raw_cell, comma_mode=agg_mode)
                     if dec_val is not None:
                         all_units.add(unit)
                 if len(all_units) > 1:
@@ -808,7 +899,7 @@ class Tables:
                     if not raw_cell:
                         blanks += 1
                         continue
-                    dec_val, _ = parse_numeric(raw_cell)
+                    dec_val, _ = parse_numeric(raw_cell, comma_mode=agg_mode)
                     if dec_val is None:
                         invalids += 1
                     else:
@@ -894,10 +985,13 @@ class Tables:
             )
 
         if s_idx is not None:
-            numeric = [r for r in rows if parse_decimal(r[s_idx]) is not None]
-            textual = [r for r in rows if parse_decimal(r[s_idx]) is None]
+            sort_mode, comma_err = _infer_comma_mode([r[s_idx] for r in rows], table.headers[s_idx])
+            if comma_err is not None:
+                return ActionError(comma_err)
+            numeric = [r for r in rows if parse_decimal(r[s_idx], comma_mode=sort_mode) is not None]
+            textual = [r for r in rows if parse_decimal(r[s_idx], comma_mode=sort_mode) is None]
             numeric.sort(
-                key=lambda r: parse_decimal(r[s_idx]) or Decimal(0),
+                key=lambda r: parse_decimal(r[s_idx], comma_mode=sort_mode) or Decimal(0),
                 reverse=descending,
             )
             textual.sort(key=lambda r: r[s_idx].casefold(), reverse=descending)

@@ -64,19 +64,43 @@ class Request:
         return replace(self, history=tuple(self.history[i] for i in sorted(selected))), used
 
     def fit_context(self, limit: int) -> tuple["Request", int]:
-        """Count model input characters after hooks. Drop only whole history pairs."""
-        size = len(self.instructions) + len(self.question)
+        """Count model input characters after hooks. Trim older observations, then history pairs."""
+        base_size = len(self.instructions) + len(self.question)
         for tool in self.tools:
-            size += len(tool.name) + len(tool.description)
-            size += len(json.dumps(tool.schema(), ensure_ascii=False))
-        for item in self.observations:
+            base_size += len(tool.name) + len(tool.description)
+            base_size += len(json.dumps(tool.schema(), ensure_ascii=False))
+
+        def _obs_cost(item: Observation) -> int:
             call = item.call
-            size += len(call.name) + len(call.call_id or "") + len(item.result)
-            size += len(json.dumps(dict(call.arguments), ensure_ascii=False))
+            return (
+                len(call.name)
+                + len(call.call_id or "")
+                + len(item.result)
+                + len(json.dumps(dict(call.arguments), ensure_ascii=False))
+            )
+
+        observations = list(self.observations)
+        size = base_size + sum(_obs_cost(item) for item in observations)
+        if size > limit and len(observations) > 1:
+            # Keep the most recent observation intact; compact older observations first.
+            marker = "\n… [сокращено по лимиту контекста]"
+            for idx in range(len(observations) - 1):
+                if size <= limit:
+                    break
+                obs = observations[idx]
+                if len(obs.result) > 200:
+                    compacted = obs.result[:160].rstrip() + marker
+                    size -= len(obs.result) - len(compacted)
+                    observations[idx] = replace(obs, result=compacted)
         if size > limit:
             raise ProviderFailure("context_limit")
-        costs = [len(pair.question) + len(pair.answer) for pair in self.history]
-        fitted, used = self.select_history(limit - size, costs)
+        trimmed = (
+            replace(self, observations=tuple(observations))
+            if tuple(observations) != self.observations
+            else self
+        )
+        costs = [len(pair.question) + len(pair.answer) for pair in trimmed.history]
+        fitted, used = trimmed.select_history(limit - size, costs)
         return fitted, size + used
 
 

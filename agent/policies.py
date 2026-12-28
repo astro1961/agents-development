@@ -27,7 +27,14 @@ _CODE_AND_URL = re.compile(
 )
 _LANG_OVERRIDE = re.compile(
     r"(?i)(?:перевед|translate|на\s+английск|по-английск|in\s+english|to\s+english|"
-    r"на\s+русск|по-русск|in\s+russian|to\s+russian|на\s+немецк|на\s+французск|на\s+испанск)"
+    r"на\s+русск|по-русск|in\s+russian|to\s+russian|"
+    r"(?:на\s+|по-)(?:немецк|французск|испанск|итальянск|китайск|японск|корейск|польск|португальск)|"
+    r"(?:in|to)\s+(?:french|german|spanish|italian|chinese|japanese|korean|polish|portuguese))"
+)
+_CLI_LINE = re.compile(
+    r"^\s*(?:[$#]\s*)?(?:sudo\s+)?(?:git|docker|kubectl|uv|pip|python3?|pytest|make|"
+    r"npm|npx|pnpm|yarn|cargo|go|curl|wget|ssh|scp|rsync|tar|find|rg|grep|awk|sed|"
+    r"ls|cd|cp|mv|rm|mkdir|chmod|chown|systemctl|journalctl|ffmpeg|sqlite3|psql|smith)\b"
 )
 _CYR = re.compile(r"[а-яА-ЯёЁ]")
 _LAT = re.compile(r"[a-zA-Z]")
@@ -54,6 +61,8 @@ def detect_language(question: str) -> str | None:
 
 def _is_wrong_language(expected: str, answer: str) -> bool:
     prose = _CODE_AND_URL.sub(" ", answer)
+    if expected == "ru":
+        prose = "\n".join(line for line in prose.splitlines() if not _CLI_LINE.match(line))
     cyr = len(_CYR.findall(prose))
     lat = len(_LAT.findall(prose))
     total = cyr + lat
@@ -107,7 +116,7 @@ class DateHook(Hook):
         return replace(
             request,
             instructions=request.instructions
-            + f"\nСегодня {datetime.now().astimezone().isoformat(timespec='minutes')}.",
+            + f"\nСегодня {datetime.now().astimezone().date().isoformat()}.",
         )
 
 
@@ -338,7 +347,7 @@ class WebPolicy(ToolPolicy):
         self.limits = limits
 
     def on_session_reset(self) -> None:
-        self.web.begin("")
+        self.web.reset()
 
     def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         self.web.begin(ctx.question)

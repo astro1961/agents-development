@@ -71,6 +71,9 @@ class WebCapability(Capability):
     def hooks(self) -> tuple[Hook, ...]:
         return (WebPolicy(self.web, self.limits),)
 
+    def reset(self) -> None:
+        self.web.reset()
+
     def local(self, session: "Session", line: str) -> str | None:
         if line.casefold() == "/sources":
             return self.web.links() or "В последнем ответе нет веб-источников."

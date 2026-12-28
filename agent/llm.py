@@ -410,6 +410,26 @@ def read_stream(
         ) from None
 
 
+_MAX_RETRIES = 2
+_RETRY_DELAYS = (0.4, 1.2)
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503})
+
+
+def _retry_delay(response: HTTPResponse, attempt: int) -> float:
+    default = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
+    getheader = getattr(response, "getheader", None)
+    if callable(getheader):
+        raw = getheader("Retry-After")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                seconds = float(raw.strip())
+                if 0.0 < seconds <= 10.0:
+                    return seconds
+            except ValueError:
+                pass
+    return default
+
+
 class OpenAICompatibleProvider:
     def __init__(
         self,
@@ -457,80 +477,101 @@ class OpenAICompatibleProvider:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         status = 0
         LOG.info("model_request")
-        cached: HTTPConnection | None = getattr(self._local, "conn", None)
-        reused = (
-            cached is not None
-            and type(cached) is transport
-            and isinstance(cached, HTTPConnection)
-            and cached.sock is not None
-        )
-        if reused:
-            assert cached is not None
-            self._local.conn = None
-            conn = cached
-            conn.timeout = timeout
-            _set_timeout(conn.sock, deadline)
-        else:
-            if cached is not None:
-                self._local.conn = None
-                cached.close()
-            conn = transport(self.url.netloc, timeout=timeout)
-        keep_alive = False
         try:
-            try:
-                conn.request("POST", path, encoded, headers)
-                _set_timeout(conn.sock, deadline)
-                response = conn.getresponse()
-            except (RemoteDisconnected, ConnectionResetError, BrokenPipeError, BadStatusLine):
-                if not reused:
-                    raise
-                conn.close()
+            for attempt in range(_MAX_RETRIES + 1):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError from None
-                conn = transport(self.url.netloc, timeout=remaining)
-                conn.request("POST", path, encoded, headers)
-                _set_timeout(conn.sock, deadline)
-                response = conn.getresponse()
-            status = response.status
-            if status in (401, 403):
-                raise ProviderFailure("auth_error")
-            if status == 429:
-                raise ProviderFailure("rate_limit")
-            if status in (408, 504):
-                raise TimeoutError
-            if status != 200:
-                raise ProviderFailure("provider_error")
-            workers_ai = self.url.hostname == "api.cloudflare.com"
-            tail_ok = True
-            if streaming:
-                result = read_stream(
-                    response,
-                    self.emit,
-                    deadline,
-                    workers_ai=workers_ai,
-                    sock=conn.sock,
-                    emit_reasoning=self.emit_reasoning,
+                    raise TimeoutError
+                cached: HTTPConnection | None = (
+                    getattr(self._local, "conn", None) if attempt == 0 else None
                 )
-                if isinstance(response, HTTPResponse) and not response.will_close:
-                    tail_ok = _drain_stream_tail(response, conn.sock, deadline)
-            else:
-                raw = _read_body(response, conn.sock, deadline)
-                result = decode(raw, workers_ai=workers_ai)
-            keep_alive = (
-                tail_ok
-                and isinstance(conn, HTTPConnection)
-                and isinstance(response, HTTPResponse)
-                and response.isclosed()
-                and not response.will_close
-                and conn.sock is not None
-            )
-            return result
+                reused = (
+                    cached is not None
+                    and type(cached) is transport
+                    and isinstance(cached, HTTPConnection)
+                    and cached.sock is not None
+                )
+                if reused:
+                    assert cached is not None
+                    self._local.conn = None
+                    conn = cached
+                    conn.timeout = remaining
+                    _set_timeout(conn.sock, deadline)
+                else:
+                    if cached is not None:
+                        self._local.conn = None
+                        cached.close()
+                    conn = transport(self.url.netloc, timeout=remaining)
+                keep_alive = False
+                try:
+                    try:
+                        conn.request("POST", path, encoded, headers)
+                        _set_timeout(conn.sock, deadline)
+                        response = conn.getresponse()
+                    except (
+                        RemoteDisconnected,
+                        ConnectionResetError,
+                        BrokenPipeError,
+                        BadStatusLine,
+                    ):
+                        if not reused:
+                            raise
+                        conn.close()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError from None
+                        conn = transport(self.url.netloc, timeout=remaining)
+                        conn.request("POST", path, encoded, headers)
+                        _set_timeout(conn.sock, deadline)
+                        response = conn.getresponse()
+                    status = response.status
+                    if status in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+                        delay = _retry_delay(response, attempt)
+                        if deadline - time.monotonic() > delay + 0.5:
+                            LOG.warning("model_retry", extra={"status": status})
+                            conn.close()
+                            time.sleep(delay)
+                            continue
+                    if status in (401, 403):
+                        raise ProviderFailure("auth_error")
+                    if status == 429:
+                        raise ProviderFailure("rate_limit")
+                    if status in (408, 504):
+                        raise TimeoutError
+                    if status != 200:
+                        raise ProviderFailure("provider_error")
+                    workers_ai = self.url.hostname == "api.cloudflare.com"
+                    tail_ok = True
+                    if streaming:
+                        result = read_stream(
+                            response,
+                            self.emit,
+                            deadline,
+                            workers_ai=workers_ai,
+                            sock=conn.sock,
+                            emit_reasoning=self.emit_reasoning,
+                        )
+                        if isinstance(response, HTTPResponse) and not response.will_close:
+                            tail_ok = _drain_stream_tail(response, conn.sock, deadline)
+                    else:
+                        raw = _read_body(response, conn.sock, deadline)
+                        result = decode(raw, workers_ai=workers_ai)
+                    keep_alive = (
+                        tail_ok
+                        and isinstance(conn, HTTPConnection)
+                        and isinstance(response, HTTPResponse)
+                        and response.isclosed()
+                        and not response.will_close
+                        and conn.sock is not None
+                    )
+                    return result
+                finally:
+                    if keep_alive:
+                        self._local.conn = conn
+                    else:
+                        conn.close()
+            raise ProviderFailure("provider_error")
         finally:
-            if keep_alive:
-                self._local.conn = conn
-            else:
-                conn.close()
             LOG.info(
                 "model_finished",
                 extra={"status": status, "duration_ms": int((time.monotonic() - start) * 1000)},

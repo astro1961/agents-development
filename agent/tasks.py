@@ -18,7 +18,7 @@ from .tools import (
 )
 
 _HEADER = "# Задачи"
-_MAX_FILE_BYTES = 16_000
+_MAX_FILE_BYTES = 48_000
 _MAX_TASKS = 200
 _PRIORITIES = ("high", "normal", "low")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
