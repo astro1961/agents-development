@@ -168,14 +168,16 @@ class Transcript:
         while self.turn_count > count:
             if not self._fold_oldest():
                 break
-        if limit:
-            if self.size() > limit:
-                fold_file_repeats(self.messages)
-            while self.turn_count > 1 and self.size() > limit:
-                if not self._fold_oldest():
-                    break
-            if self.size() > limit:
-                self._trim_latest(limit)
+        if not limit:
+            return
+        size = self.size()
+        if size <= limit:
+            return
+        size -= fold_file_repeats(self.messages)
+        while size > limit and self._fold_oldest():
+            size = self.size()
+        if size > limit:
+            self._trim_latest(limit)
 
     def _trim_latest(self, limit: int) -> None:
         """Shrink observations oldest first, then discard only complete call batches."""

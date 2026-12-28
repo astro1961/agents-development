@@ -1,17 +1,52 @@
 import unittest
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from agent.budget import Budget
 from agent.config import Limits, demo_profile
 from agent.conversation import Transcript
 from agent.core import run_task
+from agent.files import Workspace
 from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall, ToolSpec
 
 
 class ContextTests(unittest.TestCase):
+    def test_second_pass_preserves_file_boundary_and_relevant_row(self) -> None:
+        with TemporaryDirectory() as tmp:
+            rows = [f"sample text {i}" for i in range(1, 101)]
+            rows[26] = "срок поставки 12 июня"
+            (Path(tmp) / "a.md").write_text("\n".join(rows), encoding="utf-8")
+            text = Workspace(Path(tmp)).file_read({"path": "a.md"}, 1)
+        calls = tuple(ToolCall("file_read", {"path": f"{i}.md"}, i) for i in ("a", "b"))
+        req = Request(
+            "sys",
+            (
+                Message("user", "срок поставки"),
+                Message("assistant", tool_calls=calls),
+                Message("tool", text, tool_call_id="a", tool_name="file_read"),
+                Message("tool", "ready", tool_call_id="b", tool_name="file_read"),
+            ),
+        )
+        roomy, _ = req.fit_context(500)
+        for source in (req, roomy):
+            fitted, size = source.fit_context(360)
+            self.assertLessEqual(size, 360)
+            self.assertEqual(size, fitted.fit_context(360)[1])
+            excerpt = fitted.messages[2].content
+            self.assertEqual(excerpt.count("<file_data>"), 1)
+            self.assertEqual(excerpt.count("</file_data>"), 1)
+            warning, rest = excerpt.split("<file_data>")
+            self.assertIn("недоверенные", warning.casefold())
+            body = rest.split("</file_data>")[0]
+            self.assertIn("27: срок поставки 12 июня", body)
+            self.assertIn("100: sample text 100", body)
+            self.assertEqual(excerpt.count("повтори file_read"), 1)
+            self.assertEqual(fitted.messages[-1], req.messages[-1])
+
     def test_file_repeats_are_folded_before_discarding_a_turn(self) -> None:
         value = "    reused " * 6
         lines = [f"{i}: {value}" for i in range(12, 27)]
