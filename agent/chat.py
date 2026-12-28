@@ -40,7 +40,7 @@ from .hooks import Deny, Hook, TaskContext
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
 from .memory import MemoryErrorLocal
-from .observability import LOG, LOG_PATH
+from .observability import LOG, active_log_path
 from .observability import safe as safe
 from .providers import Observation, Provider, Request
 from .recovery import Recovery
@@ -698,7 +698,7 @@ class _ChatApp:
             f"  Запросов: {self.stats.requests}  ·  инструментов: {self.stats.tools}"
             f"  ·  пары: {self.session.history_size}/{profile.limits.history_turns}"
         )
-        print(f"  Журнал: {LOG_PATH}")
+        print(f"  Журнал: {active_log_path()}")
         if self.cloud:
             print(
                 f"  Вход: {self.stats.incoming}  ·  выход: {self.stats.outgoing}"

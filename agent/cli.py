@@ -58,8 +58,8 @@ class Parser(argparse.ArgumentParser):
 
 def execute(argv: Sequence[str]) -> Result:
     parser = Parser(
-        prog="python3 -m agent",
-        description="Агент. Для диалога запустите python3 -m agent chat",
+        prog="smith",
+        description="Персональный агент. Без аргументов в терминале запускает чат (smith chat).",
         allow_abbrev=False,
     )
     parser.add_argument("task", nargs="?", help="задача в кавычках или ввод через stdin")
@@ -156,16 +156,43 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
     return False
 
 
+_CHAT_VALUE_FLAGS = frozenset({"--model", "--workspace", "--profile"})
+_CHAT_BOOL_FLAGS = frozenset({"--demo", "--recover"})
+
+
+def _is_chat_invocation(argv: Sequence[str]) -> tuple[bool, Sequence[str]]:
+    if argv and argv[0] == "chat":
+        return True, argv[1:]
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False, argv
+    if not argv:
+        return True, ()
+    idx = 0
+    while idx < len(argv):
+        token = argv[idx]
+        if token in _CHAT_BOOL_FLAGS:
+            idx += 1
+        elif token in _CHAT_VALUE_FLAGS:
+            if idx + 1 >= len(argv):
+                return False, argv
+            idx += 2
+        elif any(token.startswith(f"{flag}=") for flag in _CHAT_VALUE_FLAGS):
+            idx += 1
+        else:
+            return False, argv
+    return True, argv
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    subcmd = argv[0] if argv and argv[0] == "chat" else ""
-    json_mode = _has_json_flag(argv) if not subcmd else False
+    is_chat, chat_argv = _is_chat_invocation(argv)
+    json_mode = False if is_chat else _has_json_flag(argv)
     try:
-        with logging_session(json_mode, chat=bool(subcmd)):
-            if subcmd == "chat":
+        with logging_session(json_mode, chat=is_chat):
+            if is_chat:
                 from .chat import chat_main
 
-                return chat_main(argv[1:], _ERRORS)
+                return chat_main(chat_argv, _ERRORS)
             result = execute(argv)
     except OSError:
         result = Result("log_error", None, 0, 0, 0)

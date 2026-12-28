@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  [[ "$TARGET" != /* ]] && TARGET="$DIR/$TARGET"
+  SOURCE="$TARGET"
+done
+
+REPO_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+PYTHON="${REPO_DIR}/.venv/bin/python"
+if [ ! -x "$PYTHON" ]; then
+  PYTHON="python3"
+fi
+
+if [ -z "${AGENT_ENV_DIR+x}" ] && [ -d "$HOME/.env" ]; then
+  export AGENT_ENV_DIR="$HOME/.env"
+fi
+
+if [ -z "${AGENT_LOG_PATH+x}" ]; then
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agents-development"
+  export AGENT_LOG_PATH="${STATE_DIR}/logs/agent.jsonl"
+fi
+
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON" -m agent "$@"

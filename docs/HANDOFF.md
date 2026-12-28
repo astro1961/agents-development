@@ -8,12 +8,13 @@
   - Веб-поиск (`tavily-search`) без лишних `[да/Нет]` в обычном диалоге; подтверждения с читаемым мини-diff/превью для записи файлов/таблиц, переходе локальные файлы/задачи → веб в одном ходу и непрямой правке задач.
   - Компактный старт, `/think on|off` (скрыты по умолчанию, живой таймер `… думает 1.2s`), приватная постоянная история ввода (`history.jsonl` `0600` с фильтром секретов), читаемый рендер Markdown в TTY (многострочные таблицы без обрезки и автопереход в карточки, иерархия заголовков, полный инлайн-Markdown) и `PromptSession` для подтверждений.
   - Файлы и документы в песочнице (`file_*`, `/files`: текст, Markdown, read-only `.docx` на stdlib), таблицы (`.csv` `utf-8`/`cp1251`, `.tsv`, `.md`, read-only `.xlsx` на stdlib, `Decimal`-агрегация), безопасный калькулятор `Decimal` (дроби, скобки, степени, проценты `1000 - 15%`), задачи (`task_*`, `/tasks`, `/task`), память, навыки, архив диалогов и `--recover`.
-  - Консольная точка входа `agent` в [pyproject.toml](pyproject.toml) (`uv tool install -e .` → запуск `agent chat` из любой папки).
+  - Глобальная команда `smith` ([bin/smith](bin/smith) ← `~/.local/bin/smith` и `[project.scripts]` в [pyproject.toml](pyproject.toml)): в терминале `smith` сразу открывает чат в текущей папке, пишет логи в `~/.local/state/agents-development/logs/agent.jsonl` и подхватывает ключи из `~/.env`.
 
 ## Быстрый запуск
 ```bash
-make chat                                  # универсальный чат (NVIDIA по умолчанию)
-make chat MODEL=alibaba WORKSPACE=/path    # выбор модели и рабочей папки
+smith                                      # интерактивный чат из любой папки
+smith --model alibaba --workspace /path    # выбор модели и рабочей папки
+smith '1000 - 15%'                         # однократный расчёт
 make demo                                  # офлайн-показ без сети и ключей
 make check && make eval && make retrieval-benchmark
 ```

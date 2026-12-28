@@ -208,3 +208,33 @@ class CliTests(unittest.TestCase):
         profile.write_text('instructions = "x"\ntools = []\n[limits]\ncontext_chars = 16\n')
         code, out, _ = self.invoke("--profile", str(profile), "--json", stdin="a" * 100 + "\n")
         self.assertEqual((code, json.loads(out)["status"]), (1, "context_limit"))
+
+    def test_tty_auto_chat_and_custom_log_path(self) -> None:
+        custom_log = Path.cwd() / "state" / "logs" / "smith.jsonl"
+        with patch.dict(os.environ, {"AGENT_LOG_PATH": str(custom_log)}):
+            code, out, _ = self.invoke("--json", "12*7")
+            self.assertEqual((code, json.loads(out)["answer"]), (0, "84"))
+            self.assertTrue(custom_log.exists())
+            self.assertEqual(S_IMODE(custom_log.stat().st_mode), 0o600)
+            self.assertFalse(LOG_PATH.exists())
+
+        # Relative AGENT_LOG_PATH must be refused.
+        with patch.dict(os.environ, {"AGENT_LOG_PATH": "relative.jsonl"}):
+            code, out, _ = self.invoke("--json", "12*7")
+            self.assertEqual((code, json.loads(out)["status"]), (1, "log_error"))
+
+        # Interactive TTY with no positional task routes directly to chat_main.
+        fake_in = io.StringIO()
+        fake_out = io.StringIO()
+        with (
+            patch("sys.stdin", fake_in),
+            patch("sys.stdout", fake_out),
+            patch.object(fake_in, "isatty", return_value=True),
+            patch.object(fake_out, "isatty", return_value=True),
+            patch("agent.chat.chat_main", return_value=0) as mocked_chat,
+        ):
+            self.assertEqual(main([]), 0)
+            self.assertEqual(main(["--model", "alibaba"]), 0)
+            self.assertEqual(mocked_chat.call_count, 2)
+            self.assertEqual(mocked_chat.call_args_list[0].args[0], ())
+            self.assertEqual(mocked_chat.call_args_list[1].args[0], ["--model", "alibaba"])

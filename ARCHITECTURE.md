@@ -4,16 +4,17 @@
 
 Приложение — компактный терминальный и CLI-агент на Python 3.11+ с единственной runtime-зависимостью (`prompt-toolkit`). Архитектура разделяет **реестр моделей** ([agent/models.toml](agent/models.toml)) и **единую конфигурацию агента** ([agent/agent.toml](agent/agent.toml)):
 
-- `make chat` (`python3 -m agent chat` или `agent chat` после `uv tool install -e .`) запускает универсального ассистента с файлами, Markdown, документами `.docx`, таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), задачами, веб-поиском Tavily, памятью Markdown, навыками, точным калькулятором, архивом диалогов и рендером Markdown в терминале.
+- `smith` (симлинк `~/.local/bin/smith` → `bin/smith`), `make chat` или `python3 -m agent chat` запускают универсального ассистента из любой рабочей папки с файлами, Markdown, документами `.docx`, таблицами (`.csv`, `.tsv`, `.md`, `.xlsx`), задачами, веб-поиском Tavily, памятью Markdown, навыками, точным калькулятором, архивом диалогов и рендером Markdown в терминале.
 - Модели (`nvidia`, `alibaba`, `cloudflare`, `local`) переключаются единым флагом `--model <имя>` или внутри чата через `/model <имя>` без смены `profile_id` — память, задачи и архив диалогов остаются в одном каталоге профиля `agent`.
 - `make demo` (`python3 -m agent chat --demo`) и однократный `python3 -m agent '12 × 7'` работают офлайн без сети и ключей.
 
 ```sh
-make chat                                  # чат (agent.toml + nvidia из models.toml)
-make chat MODEL=alibaba WORKSPACE=/path    # выбор модели и рабочей папки
+smith                                      # запуск чата из любой папки (через ~/.local/bin/smith)
+smith --model alibaba --workspace /path    # чат с выбранной моделью и папкой
+smith '1000 - 15%'                         # однократный офлайн-расчёт
+smith --model nvidia 'Привет'              # однократный запрос к облачной модели
+make chat                                  # запуск чата из корня репозитория
 make demo                                  # офлайн-показ без сети и LLM
-python3 -m agent '1000 - 15%'              # однократный офлайн-расчёт
-python3 -m agent --model nvidia 'Привет'   # однократный запрос к облачной модели
 ```
 
 ## Схема компонентов

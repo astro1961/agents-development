@@ -10,6 +10,7 @@ dependencies = ["prompt-toolkit>=3.0.48,<4"]
 
 [project.scripts]
 agent = "agent.cli:main"
+smith = "agent.cli:main"
 
 [dependency-groups]
 dev = ["mypy>=1.15", "ruff>=0.9"]

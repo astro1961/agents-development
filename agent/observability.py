@@ -54,10 +54,20 @@ def _private_file(path: str, flags: int) -> int:
     return fd
 
 
+def active_log_path() -> Path:
+    raw = os.environ.get("AGENT_LOG_PATH", "").strip()
+    if not raw:
+        return LOG_PATH
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise OSError("log_error")
+    return candidate
+
+
 def _harden_log_dir(path: Path) -> None:
     if path.is_symlink():
         raise OSError("log_error")
-    path.mkdir(mode=0o700, exist_ok=True)
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
@@ -115,8 +125,9 @@ def logging_session(json_mode: bool, *, chat: bool = False) -> Iterator[None]:
     level = os.environ.get("AGENT_LOG_LEVEL", "info").upper()
     if level not in {"DEBUG", "INFO", "WARN", "ERROR"}:
         raise ValueError("AGENT_LOG_LEVEL")
-    _harden_log_dir(LOG_PATH.parent)
-    file = PrivateLog(LOG_PATH, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
+    target = active_log_path()
+    _harden_log_dir(target.parent)
+    file = PrivateLog(target, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
     handlers: list[logging.Handler] = [file]
     if not json_mode:
         stderr = logging.StreamHandler()
