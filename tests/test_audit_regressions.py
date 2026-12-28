@@ -425,8 +425,43 @@ class AuditRegressionTests(unittest.TestCase):
                 ToolCall("file_write", {"path": "exists.txt", "content": "overwrite"}),
                 Answer("Готово"),
             )
-            run_task("создай", session, bot, approve=lambda _: True)
+            failed_res = run_task("создай", session, bot, approve=lambda _: True)
             self.assertEqual(mon.errors, [True])
+            self.assertEqual(Path("exists.txt").read_text(), "keep")
+            self.assertEqual(failed_res.status, "ok")
+            self.assertIn("Невыполненные изменения:", failed_res.answer or "")
+            self.assertIn("file_write exists.txt", failed_res.answer or "")
+
+            # Valid self-correction resolves the earlier failed write -> no failure notice.
+            bot_fix = _stub(
+                ToolCall("file_write", {"path": "exists.txt", "content": "updated"}),
+                ToolCall(
+                    "file_write",
+                    {"path": "exists.txt", "mode": "overwrite", "content": "updated"},
+                ),
+                Answer("Обновил файл."),
+            )
+            fixed_res = run_task("обнови", session, bot_fix, approve=lambda _: True)
+            self.assertEqual(fixed_res.status, "ok")
+            self.assertEqual(Path("exists.txt").read_text(), "updated")
+            self.assertEqual(fixed_res.answer, "Обновил файл.")
+
+            # User soft decline does not trigger failed-mutation warning.
+            from agent.hooks import Deny
+
+            bot_decline = _stub(
+                ToolCall("file_write", {"path": "declined.txt", "content": "x"}),
+                Answer("Хорошо, не записываю."),
+            )
+            dec_res = run_task(
+                "запиши",
+                session,
+                bot_decline,
+                approve=lambda _: Deny("Пользователь отклонил.", terminal=False),
+            )
+            self.assertEqual(dec_res.status, "ok")
+            self.assertEqual(dec_res.answer, "Хорошо, не записываю.")
+            self.assertFalse(Path("declined.txt").exists())
 
             # Invalid sibling in batch prevents earlier write.
             bad_batch = ToolBatch(
@@ -441,18 +476,6 @@ class AuditRegressionTests(unittest.TestCase):
 
         # Chat prints completed mutations if a later model step fails.
         out = io.StringIO()
-        with open_session(self.profile, chat=True) as session:
-            bot = _stub(
-                ToolCall("file_write", {"path": "written.txt", "content": "saved"}),
-                ProviderFailure("provider_error"),
-            )
-            with (
-                patch("sys.stdin", io.StringIO("создай\nда\n/exit\n")),
-                patch("agent.chat._build_provider", return_value=bot),
-                contextlib.redirect_stdout(out),
-            ):
-                # Force approve path via non-tty patch: allow write via confirm_tools empty.
-                pass
         no_conf = replace(self.profile, confirm_tools=frozenset())
         with open_session(no_conf, chat=True) as session:
             bot = _stub(
@@ -557,6 +580,19 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(res_json.answer, "[1]")
             res_local = run_task("Сделай вывод", session, _stub(Answer("Смотри пункт [1] выше.")))
             self.assertEqual(res_local.answer, "Смотри пункт [1] выше.")
+            res_seq = run_task(
+                "Сделай вывод",
+                session,
+                _stub(Answer("См. приложения [1] и [2] в документе.")),
+            )
+            self.assertEqual(res_seq.answer, "См. приложения [1] и [2] в документе.")
+            # Invented web citations without web_search must still be rejected!
+            res_fake = run_task(
+                "Сделай вывод",
+                session,
+                _stub(Answer("По отчёту рост 10% [1] и [2]."), Answer("Рост 10% [1] и [2].")),
+            )
+            self.assertEqual(res_fake.status, "invalid_citations")
 
     def test_p3_15_and_16_calculator_docx_markdown_and_model_settings(self) -> None:
         # P3 #15: Nested parentheses, percentages, DOCX contiguous tables, narrow markdown width.

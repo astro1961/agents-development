@@ -991,6 +991,9 @@ class _ChatApp:
                 )
         elif not self.view.writing:
             self.view.render_answer(result.answer)
+        elif "\n\nНевыполненные изменения:\n" in result.answer:
+            _, _, tail = result.answer.partition("\n\nНевыполненные изменения:\n")
+            print("\nНевыполненные изменения:\n" + safe(tail))
         self._show_warning()
         if result.status == "ok":
             for cap in self.session.capabilities.values():

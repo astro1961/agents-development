@@ -4,12 +4,13 @@ import time
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import MappingProxyType
 
 from .budget import Budget
 from .harness import Session
 from .hooks import Approval, Cached, Deny, FinishTools, TaskContext
-from .observability import LOG, public_status
+from .observability import LOG, public_status, safe
 from .providers import (
     Answer,
     Decision,
@@ -50,6 +51,20 @@ class Execution:
 
 
 active: ContextVar[Execution] = ContextVar("active_task")
+_UNRESOLVED_HEADER = "\n\nНевыполненные изменения:\n"
+
+
+def _mutation_target(call: ToolCall) -> tuple[tuple[str, str], str]:
+    if call.name in {"file_write", "file_patch", "table_write"} and "path" in call.arguments:
+        raw_path = str(call.arguments["path"]).strip()
+        norm = Path(raw_path).as_posix() if raw_path else ""
+        return ("file", norm), f"{call.name} {safe(raw_path)[:80]}"
+    if call.name in {"task_update", "task_delete"} and "task_id" in call.arguments:
+        ident = str(call.arguments["task_id"]).strip().upper()
+        return ("task", ident), f"{call.name} {safe(ident)}"
+    if call.name == "task_add":
+        return ("task_add", str(call.arguments.get("text", "")).strip().casefold()), call.name
+    return (call.name, ""), call.name
 
 
 def run_task(
@@ -76,6 +91,7 @@ def run_task(
     step_reserved = False
     reserved_calls = 0
     task_charged = 0
+    unresolved_failures: dict[tuple[str, str], tuple[str, str]] = {}
 
     def remaining() -> float:
         seconds = ctx.remaining_s
@@ -209,6 +225,13 @@ def run_task(
         action_failed = isinstance(text, ActionError)
         if action_failed:
             LOG.warning("tool_action_failed")
+        if tool.spec.mutating:
+            target_key, label = _mutation_target(call)
+            if action_failed:
+                reason = safe(str(text)).splitlines()[0][:200]
+                unresolved_failures[target_key] = (label, reason)
+            else:
+                unresolved_failures.pop(target_key, None)
         observation = session.hooks.after_tool(
             ctx, Observation(call, str(text), group, error=action_failed)
         )
@@ -293,8 +316,14 @@ def run_task(
             if isinstance(reply, Answer):
                 if not isinstance(reply.text, str) or not reply.text.strip():
                     return finish("invalid_response")
-                session.remember(question, reply.text)
-                return finish("ok", reply.text)
+                final_text = reply.text
+                if unresolved_failures:
+                    details = "\n".join(
+                        f"- {label}: {reason}" for label, reason in unresolved_failures.values()
+                    )
+                    final_text = f"{final_text.rstrip()}{_UNRESOLVED_HEADER}{details}"
+                session.remember(question, final_text)
+                return finish("ok", final_text)
             batch = reply.calls if isinstance(reply, ToolBatch) else (reply,)
             if not batch or any(
                 not isinstance(c, ToolCall) or not isinstance(c.name, str) for c in batch

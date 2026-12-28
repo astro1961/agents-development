@@ -380,10 +380,14 @@ class Web:
         prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
         if not self.used:
             prose = re.sub(r"(?i)https?://[^\s<>]+", " ", prose)
-            # Ignore explicit local document/section references like "пункт [1]" / "раздел [1]".
+            # Ignore explicit local document references like "пункт [1]", "приложения [1] и [2]",
+            # "разделы [1], [2] и [3]", or "sections [1] and [2]".
             prose = re.sub(
-                r"(?i)\b(?:пункт[а-я]*|п\.|раздел[а-я]*|глав[а-я]*|строк[а-я]*|"
-                r"таблиц[а-я]*|элемент[а-я]*|индекс[а-я]*|section|item|line|row)\s*\[\d+\]",
+                r"(?i)\b(?:пункт[а-яё]*|п\.|раздел[а-яё]*|приложени[а-яё]*|глав[а-яё]*|"
+                r"строк[а-яё]*|таблиц[а-яё]*|рисун[а-яё]*|параграф[а-яё]*|элемент[а-яё]*|"
+                r"индекс[а-яё]*|section[s]?|appendix|appendices|annex(?:es)?|item[s]?|"
+                r"line[s]?|row[s]?|table[s]?|figure[s]?)"
+                r"\s*\[\d+(?:\s*[,–—-]\s*\d+)*\](?:\s*(?:,|и|или|and|or|[–—-])\s*\[\d+\])*",
                 " ",
                 prose,
             )
