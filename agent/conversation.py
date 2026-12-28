@@ -12,7 +12,14 @@ from uuid import uuid4
 
 from .config import Limits
 from .observability import LOG
-from .providers import Message, Turn, compact_tool_text, group_turns, message_cost
+from .providers import (
+    Message,
+    Turn,
+    compact_tool_text,
+    fold_file_repeats,
+    group_turns,
+    message_cost,
+)
 from .search import search_files
 from .storage import (
     MemoryErrorLocal,
@@ -162,6 +169,8 @@ class Transcript:
             if not self._fold_oldest():
                 break
         if limit:
+            if self.size() > limit:
+                fold_file_repeats(self.messages)
             while self.turn_count > 1 and self.size() > limit:
                 if not self._fold_oldest():
                     break
@@ -175,7 +184,13 @@ class Transcript:
             if excess <= 0:
                 return
             if msg.role == "tool":
-                text = compact_tool_text(msg.content, msg.tool_name, head_len=160, tail_len=160)
+                text = compact_tool_text(
+                    msg.content,
+                    msg.tool_name,
+                    head_len=160,
+                    tail_len=160,
+                    question=self.messages[0].content,
+                )
                 excess -= len(msg.content) - len(text)
                 self.messages[index] = replace(msg, content=text)
 

@@ -38,6 +38,14 @@ class ContextBenchmarkTests(unittest.TestCase):
         limits = replace(profile.limits, history_chars=60000)
         retained = run_context(replace(profile, limits=limits), fact_line=50)
         self.assertTrue(all(m.passed for m in retained))
+        for cap in (48000, 12000, 6000):
+            for line in (1, 27, 50, 89, 100):
+                with self.subTest(cap=cap, line=line):
+                    limited = replace(profile.limits, history_chars=cap)
+                    turns = run_context(replace(profile, limits=limited), fact_line=line)
+                    self.assertTrue(all(t.passed for t in turns))
+                    self.assertTrue(all(t.history_chars <= cap for t in turns))
+                    self.assertLess(turns[1].request_chars[0], retained[1].request_chars[0])
         tiny = replace(profile.limits, history_chars=512)
         lost = run_context(replace(profile, limits=tiny), fact_line=50)
         self.assertFalse(lost[1].passed)

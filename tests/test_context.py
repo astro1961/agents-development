@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 from agent.budget import Budget
 from agent.config import Limits, demo_profile
+from agent.conversation import Transcript
 from agent.core import run_task
 from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
@@ -11,6 +12,68 @@ from agent.tools import ToolCall, ToolSpec
 
 
 class ContextTests(unittest.TestCase):
+    def test_file_repeats_are_folded_before_discarding_a_turn(self) -> None:
+        value = "    reused " * 6
+        lines = [f"{i}: {value}" for i in range(12, 27)]
+        lines += ["27: keep me", f"28: {value}", f"30: {value}", f"31: {value} "]
+        text = "data\n<file_data>\nФайл: a.md\n" + "\n".join(lines) + "\n</file_data>\nend"
+        call = ToolCall("file_read", {"path": "a.md"}, "call")
+        original = (
+            Message("user", "прочти"),
+            Message("assistant", tool_calls=(call,)),
+            Message("tool", text, tool_call_id="call", tool_name=call.name),
+            Message("assistant", "готово"),
+            Message("user", "повтори"),
+        )
+        request = Request("sys", original)
+        self.assertIs(request.fit_context(5000)[0], request)
+        fitted, size = request.fit_context(660)
+        self.assertEqual(len(fitted.messages), len(original))
+        self.assertEqual(size, fitted.fit_context(660)[1])
+        self.assertEqual(original[2].content, text)
+        reduced = fitted.messages[2]
+        self.assertIn(f"12–26 (одинаковые): {value}\n", reduced.content)
+        self.assertIn("\n".join(lines[-4:]), reduced.content)
+        self.assertTrue(reduced.content.endswith("</file_data>\nend"))
+        self.assertEqual(reduced.tool_call_id, "call")
+        history = Transcript(Limits(history_chars=660))
+        for msg in original:
+            history.append(msg)
+        history.trim_to_limits()
+        self.assertEqual(history.to_messages(), fitted.messages)
+        self.assertEqual(history.compacted, 0)
+
+    def test_distinct_file_lines_keep_a_relevant_excerpt_and_boundaries(self) -> None:
+        rows = [f"{i}: sample value {i}" for i in range(1, 101)]
+        rows[26] = "27: срок поставки 12 июня"
+        text = "data\n<file_data>\nФайл: a.md\n" + "\n".join(rows) + "\n</file_data>\nend"
+        req = Request(
+            "sys",
+            (
+                Message("user", "Узнай срок поставки"),
+                Message("assistant", tool_calls=(ToolCall("file_read", {"path": "a.md"}, "c"),)),
+                Message("tool", text, tool_call_id="c", tool_name="file_read"),
+                Message("assistant", "готово"),
+            ),
+        )
+        history = Transcript(Limits(history_chars=600))
+        for msg in req.messages:
+            history.append(msg)
+        history.trim_to_limits()
+        self.assertLessEqual(history.size(), 600)
+        for result in (history.to_messages(), req.fit_context(600)[0].messages):
+            excerpt = result[2].content
+            for part in (
+                "<file_data>",
+                rows[0],
+                rows[26],
+                rows[-1],
+                "</file_data>",
+                "повтори file_read",
+            ):
+                self.assertIn(part, excerpt)
+            self.assertNotIn(rows[76], excerpt)
+
     def test_trim_oldest_complete_turns_without_mutating_transcript(self) -> None:
         profile = replace(
             demo_profile(), tools=frozenset(), instructions="role", limits=Limits(context_chars=12)
