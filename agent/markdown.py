@@ -498,7 +498,7 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
     """Convert safe text with Markdown syntax into styled FormattedText for terminals."""
     cleaned = safe(text)
     usable = max(12, width - 2)
-    wrap_width = min(usable, 100)
+    wrap_width = min(usable, 120)
     table_width = usable
     narrow = wrap_width < 40
     lines = cleaned.splitlines()
@@ -562,10 +562,14 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
 
         if in_sources:
             if m_src := _SOURCE_ITEM_RE.match(stripped):
-                emit_line(
-                    [("", "  "), (_STYLE_CITE, m_src.group(1)), ("", " " + m_src.group(2))],
-                    "sources",
+                src_line = _wrap_text_with_breaks(
+                    m_src.group(2),
+                    wrap_width,
+                    first_prefix=[("", "  "), (_STYLE_CITE, m_src.group(1) + " ")],
+                    next_prefix=[("", "  " + " " * (_display_width(m_src.group(1)) + 1))],
+                    allow_hard_break=narrow,
                 )
+                emit_line(src_line, "sources")
                 i += 1
                 continue
             if line.startswith("    ") and stripped.startswith(("http://", "https://")):

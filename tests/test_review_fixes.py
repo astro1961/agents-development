@@ -1549,6 +1549,44 @@ class Step8ChatErgonomicsAndContextCarryoverTests(unittest.TestCase):
                 )
                 self.assertEqual(r2.status, "forbidden_tool")
 
+    def test_thinking_enabled_by_default_web_session_approval_and_wide_markdown(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        from agent.chat import _ChatView
+        from agent.markdown import render_markdown
+
+        # 1. Thinking is on by default in _ChatView and web session approval stays scoped.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, work = root / "home", root / "work"
+            home.mkdir()
+            work.mkdir()
+            with isolated_home(home), open_session(_agent_profile(work), chat=True) as session:
+                view = _ChatView(session, tty=False, cloud=True)
+                self.assertTrue(view.show_thinking)
+                with (
+                    patch("builtins.input", side_effect=["сессия", "нет"]),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    # First web_search asks and latches web_approved_session.
+                    self.assertTrue(view.approve(ToolCall("web_search", {"query": "events"})))
+                    # Second web_search succeeds without prompting again.
+                    self.assertTrue(view.approve(ToolCall("web_search", {"query": "events 2"})))
+                    # Mutating write still asks and rejects on "нет"!
+                    verdict = view.approve(
+                        ToolCall("file_write", {"path": "a.txt", "content": "hi"})
+                    )
+                    self.assertNotIsInstance(verdict, bool)
+
+        # 2. Markdown uses wide terminal width (up to 120) and wraps long source titles cleanly.
+        wide_line = "Слово " * 19  # 114 chars
+        wide_plain = "".join(i[1] for i in render_markdown(wide_line, width=140))
+        self.assertNotIn("\n", wide_plain)
+        src_md = "Источники\n[1] Очень длинный заголовок источника про концерты и афишу\n"
+        narrow_plain = "".join(i[1] for i in render_markdown(src_md, width=32))
+        self.assertTrue(all(len(ln) <= 32 for ln in narrow_plain.splitlines()))
+
 
 if __name__ == "__main__":
     unittest.main()

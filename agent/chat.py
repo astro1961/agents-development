@@ -520,12 +520,13 @@ class _ChatView:
     """Handles terminal output, live timer, optional reasoning, tool badges, and confirmations."""
 
     def __init__(
-        self, session: Session, *, tty: bool, cloud: bool, show_thinking: bool = False
+        self, session: Session, *, tty: bool, cloud: bool, show_thinking: bool = True
     ) -> None:
         self.session = session
         self.tty = tty
         self.cloud = cloud
         self.show_thinking = show_thinking
+        self.web_approved_session = False
         self.writing = False
         self.waiting = False
         self.thinking = False
@@ -665,7 +666,7 @@ class _ChatView:
         line_text = f"  {mark} {name}{detail}  {millis:.1f} ms"
         if self.tty:
             ansi = "\033[31m" if error else "\033[2m"
-            print(f"{ansi}{line_text}\033[0m", flush=True)
+            print(f"\r\033[2K{ansi}{line_text}\033[0m", flush=True)
         else:
             print(line_text, flush=True)
 
@@ -675,6 +676,9 @@ class _ChatView:
         if self.writing:
             print()
             self.writing = False
+        is_web = call.name in {"web_search", "web_extract"}
+        if is_web and self.web_approved_session:
+            return True
         detail = ""
         if call.name == "task_delete":
             tasks_cap = self.session.capabilities.get("tasks")
@@ -687,17 +691,27 @@ class _ChatView:
                 except (OSError, MemoryErrorLocal):
                     pass
         full = False
+        ask_label = (
+            "  Разрешить веб-вызов? [да/сессия/Нет] "
+            if is_web
+            else "  Разрешить этот вызов? [да/Нет] "
+        )
         while True:
             preview = format_approval_preview(call, detail=detail, full=full)
             if self.tty:
                 print_formatted_text(preview)
+                if is_web:
+                    print(
+                        "\033[2m  (подтверждение нужно, т.к. в сессии есть личная память "
+                        "или локальные файлы)\033[0m"
+                    )
             else:
                 print("".join(item[1] for item in preview))
             try:
                 if self.confirm_prompt is not None:
-                    answer = self.confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
+                    answer = self.confirm_prompt.prompt(ask_label)
                 else:
-                    answer = input("  Разрешить этот вызов? [да/Нет] ")
+                    answer = input(ask_label)
             except EOFError:
                 return False
             except UnicodeError:
@@ -711,14 +725,22 @@ class _ChatView:
             if not full and normalized in {"полный", "п", "full", "show"}:
                 full = True
                 continue
+            if is_web and normalized in {"сессия", "с", "session", "всегда", "all"}:
+                self.web_approved_session = True
+                print("  Веб-поиск разрешён до конца текущей сессии (сброс: /new или /private).")
+                return True
             if normalized in {"да", "д", "yes", "y"}:
                 return True
             return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
 
     def render_answer(self, answer: str) -> None:
         if self.tty:
-            print(flush=True)
             width = shutil.get_terminal_size().columns
+            if self.had_intermediate:
+                rule_len = min(max(20, width - 4), 72)
+                print_formatted_text(FormattedText([("#3f5866", "  " + "─" * rule_len)]))
+            else:
+                print(flush=True)
             print_formatted_text(render_markdown(answer, width=width))
             print(flush=True)
         else:
@@ -811,7 +833,7 @@ class _ChatApp:
         *,
         demo: bool,
         recovery: Recovery | None,
-        show_thinking: bool = False,
+        show_thinking: bool = True,
         explicit_model: bool = False,
     ) -> None:
         self.session = session
@@ -1107,6 +1129,7 @@ class _ChatApp:
             except (OSError, ValueError):
                 print(self.errors.get("memory_error", "Ошибка памяти."))
                 return "handled"
+            self.view.web_approved_session = False
             self.stats = Stats()
             LOG.info("chat_reset")
             print("Новая сессия")
@@ -1386,6 +1409,7 @@ class _ChatApp:
                 if local is not None:
                     if command.casefold() in {"/resume", "/private"}:
                         self.stats = Stats()
+                        self.view.web_approved_session = False
                     print(safe(local))
                     self._show_warning()
                     continue
@@ -1471,7 +1495,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             errors,
             demo=args.demo,
             recovery=recovery,
-            show_thinking=bool(saved.get("show_thinking", False)),
+            show_thinking=bool(saved.get("show_thinking", True)),
             explicit_model=bool(args.model),
         )
 
@@ -1482,7 +1506,7 @@ def chat_loop(
     *,
     demo: bool = False,
     recovery: Recovery | None = None,
-    show_thinking: bool = False,
+    show_thinking: bool = True,
     explicit_model: bool = False,
 ) -> int:
     return _ChatApp(

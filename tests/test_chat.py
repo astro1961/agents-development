@@ -167,7 +167,7 @@ class ChatTests(unittest.TestCase):
         output = io.StringIO()
         cmds = (
             "/model\n/files\n/task add Тестовая задача !high\n/tasks\n"
-            "привет\n/think on\nещё раз\n/think off\n"
+            "привет\n/think off\nещё раз\n/think on\n"
             "/model cloudflare\n/model nvidia\n/stats\n/exit\n"
         )
         with (
@@ -186,7 +186,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("alibaba · qwen-flash", text)
         self.assertIn("sample.md", text)
         self.assertIn("Тестовая задача", text)
-        # Thoughts hidden by default (turn 1), shown only after /think on (turn 2).
+        # Thoughts shown by default (turn 1), hidden after /think off (turn 2).
         self.assertEqual(text.count("· мысли: шаг 1"), 1)
         self.assertIn("Показ рассуждений в терминале: включён", text)
         self.assertIn("Показ рассуждений в терминале: скрыт", text)
