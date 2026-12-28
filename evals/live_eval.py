@@ -2,7 +2,8 @@
 
 Usage:
     make live-eval MODEL=alibaba
-    AGENT_ENV_DIR=~/.env .venv/bin/python evals/live_eval.py --model nvidia
+    make context-benchmark
+    AGENT_ENV_DIR=~/.env .venv/bin/python -m evals.live_eval --model nvidia
 
 All scenarios run inside fresh TemporaryDirectory sandboxes with purely synthetic
 public fixtures — zero repository or user files are touched or sent externally.
@@ -24,10 +25,12 @@ from tempfile import TemporaryDirectory
 
 from agent.config import DEFAULT_PROFILE, Profile, apply_model, load_models, load_profile
 from agent.core import Result, run_task
+from agent.observability import logging_session
 from agent.providers import Provider, ProviderFailure
 from agent.runtime import open_session, provider_for
 from agent.tasks import Tasks
 from agent.tools import ToolCall
+from evals.context_eval import report_context
 
 
 def make_minimal_pdf(text: str) -> bytes:
@@ -378,7 +381,51 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--skip-web", action="store_true", help="пропустить веб-сценарий")
     parser.add_argument("--json", action="store_true", help="вывести отчёт в JSON")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="локальное воспроизведение --scenario context без ключей и сети",
+    )
+    parser.add_argument(
+        "--history-chars", type=int, help="временный лимит истории для --scenario context"
+    )
+    parser.add_argument(
+        "--fact-line",
+        type=int,
+        help="строка с кодом в тестовых файлах (1–100) для --scenario context",
+    )
     args = parser.parse_args(argv)
+
+    if (
+        "context" in args.scenario
+        or args.offline
+        or args.history_chars is not None
+        or args.fact_line is not None
+    ):
+        if args.scenario != ["context"]:
+            parser.error("Контекст проверяется отдельно через --scenario context")
+        if not args.offline and not args.model:
+            parser.error("Для реального диалога укажи --model, для автономного — --offline")
+        if args.history_chars is not None and not 512 <= args.history_chars <= 500_000:
+            parser.error("Для проверки /compact выбери --history-chars от 512 до 500000")
+        if args.fact_line is not None and not 1 <= args.fact_line <= 100:
+            parser.error("Выбери --fact-line от 1 до 100")
+        with logging_session(json_mode=args.json):
+            try:
+                profile = load_profile(model=args.model)
+                if args.history_chars is not None:
+                    profile = replace(
+                        profile, limits=replace(profile.limits, history_chars=args.history_chars)
+                    )
+                remote = None if args.offline else provider_for(profile)
+            except (ProviderFailure, ValueError) as exc:
+                print(f"Не удалось выбрать модель: {exc}", file=sys.stderr)
+                return 2
+            try:
+                return report_context(profile, remote, args.json, args.fact_line or 1)
+            finally:
+                if remote is not None and hasattr(remote, "close"):
+                    remote.close()
 
     try:
         profile, provider = _select_model(args.model)

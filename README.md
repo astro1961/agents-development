@@ -58,6 +58,9 @@ smith
 ```bash
 make check               # unittest, ruff check, ruff format --check, mypy --strict
 make eval                # 20 автономных сценариев поведения ядра и политик
+make context-benchmark   # пять ходов на тестовых файлах без ключей и сети
 make retrieval-benchmark # оценка качества поиска FTS5 по заметкам
 make live-eval           # ручной прогон реальных сценариев на облачной модели
 ```
+
+[Сравнение лимитов истории](docs/ROADMAP.md#v22-контекст-и-измерения) показывает, какие факты остаются доступны после чтения семи файлов и локального `/compact`.
