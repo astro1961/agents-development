@@ -40,8 +40,9 @@ _LAT_WORD = re.compile(r"\b[a-zA-Z]{2,}\b")
 
 def detect_language(question: str) -> str | None:
     text = question.strip()
-    if text.casefold().startswith("/search "):
-        text = text[8:].strip()
+    parts = text.split(None, 1)
+    if parts and parts[0].casefold() == "/search" and len(parts) > 1:
+        text = parts[1].strip()
     if _LANG_OVERRIDE.search(text):
         return None
     cleaned = _CODE_AND_URL.sub(" ", text)
@@ -167,6 +168,8 @@ class MemoryHook(Hook):
         self.memory.pending = None
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
+        if self.memory.has_user_data():
+            ctx.flags.add("private_context")
         soul = self.memory.soul.strip()
         data = re.sub(
             r"</?user_memory_data\b[^>]*>", "", self.memory.data_context(), flags=re.IGNORECASE
@@ -198,6 +201,15 @@ class ToolPolicy(Hook):
 
 
 class Isolation(ToolPolicy):
+    def __init__(self) -> None:
+        self.session_private = False
+
+    def on_session_reset(self) -> None:
+        self.session_private = False
+
+    def on_history_restored(self) -> None:
+        self.session_private = True
+
     def permits(self, ctx: TaskContext, name: str) -> bool:
         seen = {o.call.name for o in ctx.observations if not o.error}
         if name in _WEB:
@@ -207,9 +219,24 @@ class Isolation(ToolPolicy):
     def before_tool(self, ctx: TaskContext, call: ToolCall) -> Verdict:
         if not self.permits(ctx, call.name):
             return Deny()
-        if call.name in _WEB and ctx.step > 0 and "private_context" in ctx.flags:
+        if (
+            call.name in _WEB
+            and ctx.step > 0
+            and (self.session_private or "private_context" in ctx.flags)
+        ):
             return AskUser()
         return Allow()
+
+    def on_task_end(self, ctx: TaskContext, result: "Result") -> None:
+        if result.status == "ok" and (
+            "private_context" in ctx.flags
+            or any(
+                not o.error
+                and o.call.name in (_FILE_READ | _FILE_WRITE | _TASK_READ | _TASK_WRITE | _PRIVATE)
+                for o in ctx.observations
+            )
+        ):
+            self.session_private = True
 
 
 class FilesHook(Hook):
@@ -232,7 +259,7 @@ class FilesHook(Hook):
         return Allow()
 
     def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
-        if not observation.error and observation.call.name in _FILE_READ:
+        if not observation.error and observation.call.name in (_FILE_READ | _FILE_WRITE):
             ctx.flags.add("private_context")
         return observation.result
 
@@ -253,7 +280,7 @@ class TasksHook(Hook):
         return Allow()
 
     def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
-        if not observation.error and observation.call.name in _TASK_READ:
+        if not observation.error and observation.call.name in (_TASK_READ | _TASK_WRITE):
             ctx.flags.add("private_context")
         return observation.result
 
@@ -292,9 +319,9 @@ class WebPolicy(ToolPolicy):
 
     def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         self.web.begin(ctx.question)
-        command, _, query = ctx.question.partition(" ")
-        if command == "/search":
-            return ToolCall("web_search", {"query": query.strip()}, "search_1")
+        parts = ctx.question.strip().split(None, 1)
+        if parts and parts[0].casefold() == "/search" and len(parts) > 1 and parts[1].strip():
+            return ToolCall("web_search", {"query": parts[1].strip()}, "search_1")
         return None
 
     def permits(self, ctx: TaskContext, name: str) -> bool:

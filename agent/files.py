@@ -1,6 +1,7 @@
 """Sandboxed workspace file operations with O_NOFOLLOW traversal and secret guards."""
 
 import errno
+import fcntl
 import fnmatch
 import io
 import os
@@ -17,6 +18,7 @@ from xml.etree import ElementTree as ET
 from .observability import LOG, safe
 from .storage import has_secret
 from .tools import (
+    ActionError,
     Arguments,
     InvalidArguments,
     Parameter,
@@ -253,10 +255,12 @@ def _parse_docx(raw: bytes) -> str:
             if rows:
                 width = max(len(r) for r in rows)
                 norm = [r + [""] * (width - len(r)) for r in rows]
-                out.append("| " + " | ".join(norm[0]) + " |")
-                out.append("| " + " | ".join("---" for _ in range(width)) + " |")
-                for row in norm[1:]:
-                    out.append("| " + " | ".join(row) + " |")
+                table_lines = [
+                    "| " + " | ".join(norm[0]) + " |",
+                    "| " + " | ".join("---" for _ in range(width)) + " |",
+                    *("| " + " | ".join(row) + " |" for row in norm[1:]),
+                ]
+                out.append("\n".join(table_lines))
     joined = "\n\n".join(out)
     if has_secret(joined):
         raise RejectedArguments
@@ -316,6 +320,92 @@ class Workspace:
             marker = "\n… [обрезано]"
             combined = combined[: max(0, budget - len(marker))].rstrip() + marker
         return prefix + combined + suffix
+
+    @contextmanager
+    def _lock_dir(self, dir_fd: int, *, timeout: float = 2.0) -> Iterator[None]:
+        deadline = time.monotonic() + max(0.0, timeout)
+        delay = 0.005
+        while True:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.05)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+    def _publish_bytes(
+        self,
+        parent_fd: int,
+        leaf: str,
+        final_bytes: bytes,
+        *,
+        create_only: bool,
+        target_mode: int | None,
+    ) -> None:
+        tmp_name = f".tmp-agent-{secrets.token_hex(8)}"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                if target_mode is not None and target_mode != 0o600:
+                    os.fchmod(handle.fileno(), target_mode)
+                handle.write(final_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if create_only:
+                try:
+                    os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except FileExistsError:
+                    raise FileExistsError from None
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
+                        raise
+                    fd = os.open(
+                        leaf,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=parent_fd,
+                    )
+                    with os.fdopen(fd, "wb") as direct:
+                        direct.write(final_bytes)
+                        direct.flush()
+                        os.fsync(direct.fileno())
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            else:
+                try:
+                    post = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    post = None
+                if post is not None and (
+                    stat.S_ISLNK(post.st_mode)
+                    or not stat.S_ISREG(post.st_mode)
+                    or post.st_nlink != 1
+                ):
+                    raise RejectedArguments
+                os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
 
     @contextmanager
     def _open_dir(self, parts: tuple[str, ...], *, create: bool = False) -> Iterator[int]:
@@ -418,9 +508,10 @@ class Workspace:
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_WRITE_BYTES:
             raise ValueError("write_too_large")
-        with self._open_dir(parent_parts, create=True) as parent_fd:
+        with self._open_dir(parent_parts, create=True) as parent_fd, self._lock_dir(parent_fd):
             existing_text = ""
             exists = False
+            target_mode: int | None = None
             try:
                 info = os.lstat(leaf, dir_fd=parent_fd)
             except FileNotFoundError:
@@ -433,6 +524,7 @@ class Workspace:
                 ):
                     raise RejectedArguments
                 exists = True
+                target_mode = stat.S_IMODE(info.st_mode)
                 if mode == "create":
                     raise FileExistsError from None
                 if mode == "append":
@@ -441,6 +533,7 @@ class Workspace:
                         finfo = os.fstat(fd)
                         if not stat.S_ISREG(finfo.st_mode) or finfo.st_nlink != 1:
                             raise RejectedArguments
+                        target_mode = stat.S_IMODE(finfo.st_mode)
                         if finfo.st_size + len(encoded) > MAX_WRITE_BYTES:
                             raise ValueError("write_too_large")
                         raw_old = os.read(fd, MAX_WRITE_BYTES + 1)
@@ -467,36 +560,73 @@ class Workspace:
             final_bytes = final_text.encode("utf-8")
             if len(final_bytes) > MAX_WRITE_BYTES:
                 raise ValueError("write_too_large")
-            tmp_name = f".tmp-agent-{secrets.token_hex(8)}"
-            tmp_fd = os.open(
-                tmp_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o644,
-                dir_fd=parent_fd,
+            self._publish_bytes(
+                parent_fd,
+                leaf,
+                final_bytes,
+                create_only=(mode == "create"),
+                target_mode=target_mode,
             )
+        return "/".join(parts), len(final_bytes)
+
+    def patch_text(self, raw_path: str, old_text: str, new_text: str) -> tuple[str, int]:
+        parts = normalize_rel(raw_path)
+        parent_parts, leaf = parts[:-1], parts[-1]
+        if has_secret(new_text):
+            raise RejectedArguments
+        with self._open_dir(parent_parts) as parent_fd, self._lock_dir(parent_fd):
             try:
-                with os.fdopen(tmp_fd, "wb") as handle:
-                    handle.write(final_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                # Re-verify target wasn't swapped for a symlink before atomic replace.
-                try:
-                    post = os.lstat(leaf, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    post = None
-                if post is not None and (
-                    stat.S_ISLNK(post.st_mode)
-                    or not stat.S_ISREG(post.st_mode)
-                    or post.st_nlink != 1
-                ):
-                    raise RejectedArguments
-                os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
+                fd = os.open(leaf, _OPEN_FILE_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                raise FileNotFoundError from None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise RejectedArguments from None
                 raise
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISDIR(info.st_mode):
+                    raise IsADirectoryError
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise RejectedArguments
+                if info.st_size > MAX_READ_BYTES:
+                    raise ValueError("file_too_large")
+                target_mode = stat.S_IMODE(info.st_mode)
+                raw = os.read(fd, MAX_READ_BYTES + 1)
+            finally:
+                os.close(fd)
+            if len(raw) > MAX_READ_BYTES:
+                raise ValueError("file_too_large")
+            if b"\x00" in raw:
+                raise ValueError("binary_file")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("binary_file") from None
+            if has_secret(text):
+                raise RejectedArguments
+            use_crlf = False
+            working = text
+            count = working.count(old_text)
+            if count == 0 and "\r\n" in text and "\r" not in old_text:
+                working = text.replace("\r\n", "\n")
+                count = working.count(old_text)
+                use_crlf = count == 1
+            if count == 0:
+                raise LookupError("not_found")
+            if count > 1:
+                raise ValueError(f"ambiguous:{count}")
+            updated = working.replace(old_text, new_text, 1)
+            if use_crlf:
+                updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
+            if has_secret(updated):
+                raise RejectedArguments
+            final_bytes = updated.encode("utf-8")
+            if len(final_bytes) > MAX_WRITE_BYTES:
+                raise ValueError("write_too_large")
+            self._publish_bytes(
+                parent_fd, leaf, final_bytes, create_only=False, target_mode=target_mode
+            )
         return "/".join(parts), len(final_bytes)
 
     def _walk_entries(
@@ -750,14 +880,14 @@ class Workspace:
         except InvalidArguments:
             raise
         except FileExistsError:
-            return (
+            return ActionError(
                 "Файл уже существует. Используйте mode='overwrite' или mode='append', "
                 "либо file_patch для точечной правки."
             )
         except ValueError as exc:
             if str(exc) == "write_too_large":
-                return f"Содержимое превышает лимит {MAX_WRITE_BYTES // 1024} КБ."
-            return "Не удалось записать файл."
+                return ActionError(f"Содержимое превышает лимит {MAX_WRITE_BYTES // 1024} КБ.")
+            return ActionError("Не удалось записать файл.")
         LOG.info("file_written", extra={"rows": size})
         return (
             f"Записан файл {rel} ({_format_size(size)}, режим: {mode}). "
@@ -769,35 +899,27 @@ class Workspace:
         old_text = text_arg(args, "old_text")
         new_text = text_arg(args, "new_text")
         try:
-            rel, text = self.read_text(raw_path, max_bytes=MAX_READ_BYTES)
+            rel, size = self.patch_text(raw_path, old_text, new_text)
         except InvalidArguments:
             raise
         except IsADirectoryError:
-            return "Указан каталог, а не файл. Используйте file_list."
+            return ActionError("Указан каталог, а не файл. Используйте file_list.")
         except FileNotFoundError:
-            return "Файл не найден. Проверьте список через file_list."
-        except ValueError:
-            return "Нельзя редактировать этот файл (бинарный или превышает лимит размера)."
-        use_crlf = False
-        working = text
-        count = working.count(old_text)
-        if count == 0 and "\r\n" in text and "\r" not in old_text:
-            working = text.replace("\r\n", "\n")
-            count = working.count(old_text)
-            use_crlf = count == 1
-        if count == 0:
-            return "Фрагмент old_text не найден в файле."
-        if count > 1:
-            return f"Фрагмент old_text встречается {count} раз; уточните более длинный контекст."
-        updated = working.replace(old_text, new_text, 1)
-        if use_crlf:
-            updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
-        try:
-            rel, size = self.write_text(rel, updated, mode="overwrite")
-        except InvalidArguments:
-            raise
-        except ValueError:
-            return f"Итоговый файл превышает лимит {MAX_WRITE_BYTES // 1024} КБ."
+            return ActionError("Файл не найден. Проверьте список через file_list.")
+        except LookupError:
+            return ActionError("Фрагмент old_text не найден в файле.")
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("ambiguous:"):
+                count = msg.split(":", 1)[1]
+                return ActionError(
+                    f"Фрагмент old_text встречается {count} раз; уточните более длинный контекст."
+                )
+            if msg == "write_too_large":
+                return ActionError(f"Итоговый файл превышает лимит {MAX_WRITE_BYTES // 1024} КБ.")
+            return ActionError(
+                "Нельзя редактировать этот файл (бинарный или превышает лимит размера)."
+            )
         LOG.info("file_patched", extra={"rows": size})
         return (
             f"Обновлён файл {rel} ({_format_size(size)}). "

@@ -99,10 +99,12 @@ class _Parser:
     def _expr(self, depth: int) -> _Value:
         if depth > _MAX_DEPTH:
             raise InvalidArguments
-        left = self._term(depth + 1)
+        left = self._term(depth)
         while (tok := self._peek()) is not None and tok[0] == "OP" and tok[1] in ("+", "-"):
             op = self._consume()[1]
-            right = self._term(depth + 1)
+            right = self._term(depth)
+            # In addition/subtraction, bare `10 + 15%` means +15% of 10 (=11.5);
+            # parenthesized `10 + (15%)` evaluates (15%) to 0.15 first (=10.15).
             if right.percent and not left.percent:
                 delta = left.number * (right.number / Decimal(100))
                 res = left.number + delta if op == "+" else left.number - delta
@@ -116,10 +118,10 @@ class _Parser:
     def _term(self, depth: int) -> _Value:
         if depth > _MAX_DEPTH:
             raise InvalidArguments
-        left = self._unary(depth + 1)
+        left = self._unary(depth)
         while (tok := self._peek()) is not None and tok[0] == "OP" and tok[1] in ("*", "/"):
             op = self._consume()[1]
-            right = self._unary(depth + 1)
+            right = self._unary(depth)
             lnum = self._real(left)
             rnum = self._real(right)
             if op == "*":
@@ -138,12 +140,12 @@ class _Parser:
             op = self._consume()[1]
             inner = self._unary(depth + 1)
             return _Value(-inner.number if op == "-" else inner.number, inner.percent)
-        return self._power(depth + 1)
+        return self._power(depth)
 
     def _power(self, depth: int) -> _Value:
         if depth > _MAX_DEPTH:
             raise InvalidArguments
-        base = self._postfix(depth + 1)
+        base = self._postfix(depth)
         if (tok := self._peek()) is not None and tok == ("OP", "**"):
             self._consume()
             exp_val = self._unary(depth + 1)
@@ -159,7 +161,7 @@ class _Parser:
         return base
 
     def _postfix(self, depth: int) -> _Value:
-        val = self._atom(depth + 1)
+        val = self._atom(depth)
         if (tok := self._peek()) is not None and tok == ("OP", "%"):
             self._consume()
             if val.percent:

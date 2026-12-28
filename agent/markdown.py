@@ -274,13 +274,14 @@ def _wrap_spans(
     *,
     first_prefix: list[tuple[str, str]] | None = None,
     next_prefix: list[tuple[str, str]] | None = None,
+    allow_hard_break: bool = False,
 ) -> list[tuple[str, str]]:
     first_pref = first_prefix or []
     cont_pref = next_prefix if next_prefix is not None else first_pref
-    limit = max(24, width)
-    first_avail = max(12, limit - _spans_width(first_pref))
-    cont_avail = max(12, limit - _spans_width(cont_pref))
-    wrapped = _wrap_spans_lines(spans, first_avail, cont_avail, allow_hard_break=False)
+    limit = max(12, width)
+    first_avail = max(6, limit - _spans_width(first_pref))
+    cont_avail = max(6, limit - _spans_width(cont_pref))
+    wrapped = _wrap_spans_lines(spans, first_avail, cont_avail, allow_hard_break=allow_hard_break)
 
     out: list[tuple[str, str]] = []
     for idx, line_spans in enumerate(wrapped):
@@ -298,6 +299,7 @@ def _wrap_text_with_breaks(
     base_style: str = "",
     first_prefix: list[tuple[str, str]] | None = None,
     next_prefix: list[tuple[str, str]] | None = None,
+    allow_hard_break: bool = False,
 ) -> list[tuple[str, str]]:
     parts = _BR_RE.split(text)
     first_pref = first_prefix or []
@@ -313,6 +315,7 @@ def _wrap_text_with_breaks(
                 width,
                 first_prefix=first_pref if idx == 0 else cont_pref,
                 next_prefix=cont_pref,
+                allow_hard_break=allow_hard_break,
             )
         )
     return out
@@ -379,13 +382,14 @@ def _render_table_cards(
 ) -> list[tuple[str, str]]:
     """Fallback vertical card layout for wide tables so zero text is ever truncated."""
     ncols = len(headers)
-    card_width = max(40, max_width)
+    card_width = max(16, max_width)
     if not rows:
         return _wrap_spans(
             _parse_inline(" · ".join(h.strip() for h in headers if h.strip()), _STYLE_TABLE_HEAD),
             card_width,
             first_prefix=[("", "  ")],
             next_prefix=[("", "  ")],
+            allow_hard_break=True,
         )
     out: list[tuple[str, str]] = []
     for idx, raw_row in enumerate(rows, start=1):
@@ -397,17 +401,17 @@ def _render_table_cards(
         use_first_as_title = bool(
             first_val
             and not _BR_RE.search(first_val)
-            and _spans_width(first_spans) <= max(20, card_width - 14)
+            and _spans_width(first_spans) <= max(8, card_width - 12)
         )
         if use_first_as_title:
             prefix = f"  ── {idx}. "
             title_spans: list[tuple[str, str]] = [(_STYLE_TABLE_GRID, prefix), *first_spans]
-            tail_len = max(3, card_width - _display_width(prefix) - _spans_width(first_spans) - 1)
+            tail_len = max(2, card_width - _display_width(prefix) - _spans_width(first_spans) - 1)
             title_spans.append((_STYLE_TABLE_GRID, " " + "─" * tail_len))
             start_col = 1
         else:
-            label = f"  ── Запись {idx} "
-            tail_len = max(3, card_width - _display_width(label))
+            label = f"  ── #{idx} " if card_width < 28 else f"  ── Запись {idx} "
+            tail_len = max(2, card_width - _display_width(label))
             title_spans = [(_STYLE_CARD_TITLE, label), (_STYLE_TABLE_GRID, "─" * tail_len)]
             start_col = 0
         out.extend(title_spans)
@@ -421,6 +425,7 @@ def _render_table_cards(
                     card_width,
                     first_prefix=[("", "    "), (_STYLE_CARD_KEY, key + ": ")],
                     next_prefix=[("", "      ")],
+                    allow_hard_break=(card_width < 40),
                 )
             )
     return out
@@ -445,7 +450,7 @@ def _render_table(
     avail = max_width - overhead
 
     if ncols == 1:
-        widths = [min(natural[0], max(12, avail))]
+        widths = [min(natural[0], max(8, avail))]
     else:
         floor = [_floor_width(w) for w in natural]
         if avail < 12 or sum(floor) > avail:
@@ -492,8 +497,10 @@ def _render_table(
 def render_markdown(text: str, *, width: int = 100) -> FormattedText:
     """Convert safe text with Markdown syntax into styled FormattedText for terminals."""
     cleaned = safe(text)
-    wrap_width = min(max(40, width - 2), 100)
-    table_width = max(44, width - 2)
+    usable = max(12, width - 2)
+    wrap_width = min(usable, 100)
+    table_width = usable
+    narrow = wrap_width < 40
     lines = cleaned.splitlines()
     fragments: list[tuple[str, str]] = []
     in_sources = False
@@ -532,11 +539,11 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
             ensure_gap()
             header_label = f"  ── {lang} " if lang else "  ── "
             rail_width = min(wrap_width, 76)
-            rule_tail = "─" * max(4, rail_width - _display_width(header_label))
+            rule_tail = "─" * max(2, rail_width - _display_width(header_label))
             emit_line([(_STYLE_CODE_HEADER, header_label + rule_tail)], "code")
             for cl in code_lines:
                 emit_line([(_STYLE_CODE_BLOCK, "    " + cl)], "code")
-            emit_line([(_STYLE_CODE_HEADER, "  " + "─" * max(8, rail_width - 2))], "code")
+            emit_line([(_STYLE_CODE_HEADER, "  " + "─" * max(4, rail_width - 2))], "code")
             continue
 
         # Blank line
@@ -595,13 +602,27 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
             ensure_gap()
             if level == 1:
                 title_spans = _parse_inline(m_head.group(2), _STYLE_H1)
-                emit_line(_wrap_spans(title_spans, wrap_width), "h1")
-                underline_len = min(wrap_width, max(12, _spans_width(title_spans)))
+                emit_line(_wrap_spans(title_spans, wrap_width, allow_hard_break=narrow), "h1")
+                underline_len = min(wrap_width, max(6, _spans_width(title_spans)))
                 emit_line([(_STYLE_H1_RULE, "─" * underline_len)], "h1")
             elif level == 2:
-                emit_line(_wrap_spans(_parse_inline(m_head.group(2), _STYLE_H2), wrap_width), "h2")
+                emit_line(
+                    _wrap_spans(
+                        _parse_inline(m_head.group(2), _STYLE_H2),
+                        wrap_width,
+                        allow_hard_break=narrow,
+                    ),
+                    "h2",
+                )
             else:
-                emit_line(_wrap_spans(_parse_inline(m_head.group(2), _STYLE_H3), wrap_width), "h3")
+                emit_line(
+                    _wrap_spans(
+                        _parse_inline(m_head.group(2), _STYLE_H3),
+                        wrap_width,
+                        allow_hard_break=narrow,
+                    ),
+                    "h3",
+                )
             i += 1
             continue
 
@@ -669,7 +690,7 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
         # Regular paragraph line
         if last_block in {"table", "code", "hr", "h1", "sources"}:
             ensure_gap()
-        emit_line(_wrap_text_with_breaks(line, wrap_width), "para")
+        emit_line(_wrap_text_with_breaks(line, wrap_width, allow_hard_break=narrow), "para")
         i += 1
 
     while fragments and fragments[-1] == ("", "\n"):

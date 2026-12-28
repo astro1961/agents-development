@@ -7,7 +7,7 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
-from .storage import read_md
+from .storage import read_builtin_text, read_md
 
 DEFAULT_PROFILE = Path(__file__).with_name("agent.toml")
 MODELS_FILE = Path(__file__).with_name("models.toml")
@@ -140,8 +140,18 @@ def _validate_provider_model(provider: str, model_data: dict[str, object]) -> Mo
     return Model(**model_data)  # type: ignore[arg-type]
 
 
+def _read_config_text(path: Path, limit: int) -> str:
+    pkg_dir = DEFAULT_PROFILE.parent.resolve()
+    try:
+        if path.resolve().parent == pkg_dir and not path.is_symlink():
+            return read_builtin_text(path, limit)
+    except OSError:
+        pass
+    return read_md(path, limit)
+
+
 def load_models(path: Path = MODELS_FILE) -> dict[str, ModelPreset]:
-    raw = read_md(path, 32000)
+    raw = _read_config_text(path, 32000)
     if not raw:
         raise ValueError("Invalid models registry")
     data = tomllib.loads(raw)
@@ -172,7 +182,7 @@ def apply_model(profile: Profile, name: str, *, models_path: Path = MODELS_FILE)
     preset = model_preset(name, path=models_path)
     merged = replace(
         preset.model,
-        max_tokens=max(profile.model.max_tokens, preset.model.max_tokens),
+        max_tokens=min(profile.model.max_tokens, preset.model.max_tokens),
         final_thinking=(
             preset.model.final_thinking
             if preset.model.final_thinking is not None
@@ -211,7 +221,7 @@ def load_profile(
     model: str | None = None,
     models_path: Path = MODELS_FILE,
 ) -> Profile:
-    raw = read_md(path, 32000)
+    raw = _read_config_text(path, 32000)
     if not raw:
         raise ValueError("Invalid profile")
     data = tomllib.loads(raw)

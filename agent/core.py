@@ -19,7 +19,14 @@ from .providers import (
     ProviderFailure,
     ToolBatch,
 )
-from .tools import InvalidArguments, RejectedArguments, ToolCall, ToolFailure, canonical_call
+from .tools import (
+    ActionError,
+    InvalidArguments,
+    RejectedArguments,
+    ToolCall,
+    ToolFailure,
+    canonical_call,
+)
 
 
 @dataclass(frozen=True)
@@ -81,7 +88,7 @@ def run_task(
             budget.stop(status)
         elapsed = ctx.duration_ms
         usage: dict[str, int] = {}
-        for response in (*ctx.responses, *ctx.child_responses):
+        for response in ctx.responses:
             for name, count in response.usage.items():
                 usage[name] = usage.get(name, 0) + count
         result = Result(
@@ -92,7 +99,7 @@ def run_task(
             elapsed,
             usage,
             ctx.responses[-1].finish_reason if ctx.responses else None,
-            sum(r.reasoning_chars for r in (*ctx.responses, *ctx.child_responses)),
+            sum(r.reasoning_chars for r in ctx.responses),
         )
         if session.archive and not session.archive.enabled:
             ctx.flags.add("private")
@@ -199,18 +206,23 @@ def run_task(
             raise ToolFailure("tool_error")
         if len(text) > limits.max_result_chars:
             raise ToolFailure("result_too_large")
-        observation = session.hooks.after_tool(ctx, Observation(call, text, group))
+        action_failed = isinstance(text, ActionError)
+        if action_failed:
+            LOG.warning("tool_action_failed")
+        observation = session.hooks.after_tool(
+            ctx, Observation(call, str(text), group, error=action_failed)
+        )
         if len(observation.result) > limits.max_result_chars:
             raise ToolFailure("result_too_large")
         obs_key = canonical_call(observation.call)
-        if any(
+        if not action_failed and any(
             not obs.error
             and obs.result == observation.result
             and canonical_call(obs.call) == obs_key
             for obs in ctx.observations
         ):
             raise ToolFailure("no_progress")
-        ctx.end_attempt("cached" if ctx.cached else "ok")
+        ctx.end_attempt("tool_failed" if action_failed else ("cached" if ctx.cached else "ok"))
         ctx.observations += (observation,)
         return False
 
@@ -294,6 +306,48 @@ def run_task(
                 return finish("step_limit")
             if len(batch) > limits.max_tool_calls - ctx.tool_calls:
                 return finish("tool_limit")
+            # Pre-validate the entire batch before any mutating tool can execute.
+            phase = "tool"
+            batch_mutating = False
+            for pending in batch:
+                try:
+                    session.authorize(pending.name)
+                except LookupError:
+                    raise ToolFailure("unknown_tool") from None
+                except PermissionError:
+                    raise ToolFailure("forbidden_tool") from None
+                if not isinstance(pending.arguments, Mapping):
+                    raise InvalidArguments
+                if pending.name in ctx.declined:
+                    raise ToolFailure("forbidden_tool")
+                spec = next((t for t in session.tools if t.name == pending.name), None)
+                if spec and spec.mutating:
+                    batch_mutating = True
+            if len(batch) > 1 and batch_mutating:
+                bad_call: ToolCall | None = None
+                for pending in batch:
+                    try:
+                        session.resolve(pending)
+                    except RejectedArguments:
+                        return finish("invalid_arguments")
+                    except InvalidArguments:
+                        bad_call = pending
+                        break
+                if bad_call is not None:
+                    if (
+                        ctx.step == 0
+                        or repairs >= limits.argument_retries
+                        or ctx.total_steps + 1 >= limits.max_steps
+                        or ctx.tool_calls >= limits.max_tool_calls
+                    ):
+                        return finish("invalid_arguments")
+                    repairs += 1
+                    LOG.warning("tool_arguments_retry")
+                    hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                    ctx.observations += (
+                        Observation(bad_call, hint[: limits.max_result_chars], None, error=True),
+                    )
+                    continue
             budget.reserve_batch(len(batch), need_step=True)
             reserved_calls = len(batch)
             step_reserved = True

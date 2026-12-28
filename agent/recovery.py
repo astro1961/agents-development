@@ -12,6 +12,7 @@ from uuid import uuid4
 from .config import Profile
 from .conversation import Archive
 from .demo import calculate
+from .files import resolve_workspace
 from .hooks import Allow, FinishTools, Hook, TaskContext, Verdict
 from .observability import LOG
 from .providers import Observation, Request
@@ -37,10 +38,16 @@ class Recovery(Hook):
 
     def _revision(self) -> str:
         profile = asdict(self.profile)
+        workspace = str(self.profile.workspace)
+        if "files" in self.profile.toolsets:
+            try:
+                workspace = str(resolve_workspace(self.profile.workspace))
+            except (OSError, ValueError):
+                workspace = str(self.profile.workspace)
         profile.update(
             tools=sorted(self.profile.tools),
             confirm_tools=sorted(self.profile.confirm_tools),
-            workspace=str(self.profile.workspace),
+            workspace=workspace,
         )
         return sha256((json.dumps(profile) + self.archive.revision).encode()).hexdigest()
 

@@ -1,0 +1,603 @@
+"""Regression tests covering all confirmed defects from the 2026-12-28 Smith audit."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from agent.chat import (
+    _MAX_HISTORY_BYTES,
+    _PrivateFileHistory,
+    chat_loop,
+    format_approval_preview,
+)
+from agent.cli import _ERRORS, main, smith_main
+from agent.config import apply_model, load_profile
+from agent.core import run_task
+from agent.demo import DemoProvider, calculate
+from agent.files import Workspace
+from agent.hooks import Hook, TaskContext
+from agent.markdown import _display_width, render_markdown
+from agent.observability import LOG, logging_session
+from agent.providers import Answer, ModelResponse, Observation, ProviderFailure, ToolBatch
+from agent.recovery import Recovery
+from agent.runtime import open_session
+from agent.storage import MemoryErrorLocal, isolated_home, profile_path, read_builtin_text
+from agent.tables import Tables, parse_numeric
+from agent.tasks import Tasks
+from agent.tools import ActionError, InvalidArguments, ToolCall
+
+
+def _stub(*decisions: object) -> Mock:
+    client = Mock()
+    client.complete.side_effect = [
+        d if isinstance(d, Exception) else ModelResponse(d)  # type: ignore[arg-type]
+        for d in decisions
+    ]
+    return client
+
+
+def _build_formula_xlsx(*, cached: str | None) -> bytes:
+    v_tag = f"<v>{cached}</v>" if cached is not None else ""
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>'
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>One</t></is></c>'
+        '<c r="B2"><v>30</v></c></row>'
+        '<row r="3"><c r="A3" t="inlineStr"><is><t>Calc</t></is></c>'
+        f'<c r="B3"><f>3*4</f>{v_tag}</c></row>'
+        "</sheetData></worksheet>"
+    ).encode()
+    wb_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        b'<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    rels_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
+        b'2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+
+class AuditRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(
+            patch.dict(os.environ, {"LANG": "C.UTF-8", "HOME": str(self.base)}, clear=True)
+        )
+        self.enterContext(isolated_home(self.base / "state"))
+        self.work = self.base / "files"
+        self.work.mkdir()
+        self.enterContext(contextlib.chdir(self.work))
+        self.profile = replace(load_profile(), workspace=self.work)
+        self.fs = Workspace(self.work)
+        self.tables = Tables(self.fs)
+        self.net = self.enterContext(
+            patch(
+                "agent.web._tavily",
+                return_value=[
+                    {"title": "Example", "url": "https://example.org/report", "content": "Тест"}
+                ],
+            )
+        )
+
+    def test_p1_1_private_history_sessions_false_memory_cmds_and_rotation(self) -> None:
+        # 1. /private and /remember never land in history.jsonl.
+        pipe = self.enterContext(create_pipe_input())
+        self.enterContext(create_app_session(input=pipe, output=DummyOutput()))
+        with open_session(self.profile, chat=True) as session:
+            pipe.send_text(
+                "/remember secret-note\r/private\rprivate-marker\r/new\rnormal-line\r/exit\r"
+            )
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(sys.stdout, "isatty", return_value=True),
+                patch("agent.chat._build_provider", return_value=DemoProvider()),
+            ):
+                chat_loop(session, _ERRORS)
+            hist_path = profile_path(self.profile.profile_id) / "history.jsonl"
+            content = hist_path.read_text(encoding="utf-8") if hist_path.exists() else ""
+            self.assertNotIn("private-marker", content)
+            self.assertNotIn("secret-note", content)
+            self.assertIn("normal-line", content)
+
+        # 2. sessions=False must not create history.jsonl.
+        no_sess = replace(self.profile, profile_id="nosess", sessions=False)
+        pipe2 = self.enterContext(create_pipe_input())
+        self.enterContext(create_app_session(input=pipe2, output=DummyOutput()))
+        with open_session(no_sess, chat=True) as session:
+            pipe2.send_text("hello-nosess\r/exit\r")
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(sys.stdout, "isatty", return_value=True),
+                patch("agent.chat._build_provider", return_value=DemoProvider()),
+            ):
+                chat_loop(session, _ERRORS)
+            self.assertFalse((profile_path("nosess") / "history.jsonl").exists())
+
+        # 3. History rotates cleanly past _MAX_HISTORY_BYTES retaining newest entries with 0600.
+        rot_path = self.base / "rot_history.jsonl"
+        hist = _PrivateFileHistory(rot_path)
+        for i in range(180):
+            hist.store_string(f"entry-{i:04d}-" + "x" * 400)
+        self.assertLessEqual(rot_path.stat().st_size, _MAX_HISTORY_BYTES)
+        self.assertEqual(stat.S_IMODE(rot_path.stat().st_mode), 0o600)
+        loaded = hist.load_history_strings()
+        self.assertTrue(loaded and loaded[0].startswith("entry-0179-"))
+
+    def test_p1_2_private_taint_across_turns_memory_and_task_mutations(self) -> None:
+        with open_session(self.profile) as session:
+            session.local("/task add synthetic-tag")
+            bot = _stub(
+                ToolCall("task_update", {"task_id": "T1", "status": "done"}),
+                ToolCall("web_search", {"query": "synthetic-tag"}),
+                Answer("Итог [1]"),
+            )
+            res = run_task("Проверь статус", session, bot)
+            self.assertEqual(res.status, "forbidden_tool")
+            self.net.assert_not_called()
+
+        # /resume preserves private taint (in same & new session), while /new clears it cleanly.
+        Path("doc.txt").write_text("resume-secret-tag\n", encoding="utf-8")
+        with open_session(self.profile, chat=True) as session:
+            t1 = run_task(
+                "прочитай doc.txt",
+                session,
+                _stub(
+                    ToolCall("file_read", {"path": "doc.txt"}),
+                    Answer("В файле resume-secret-tag."),
+                ),
+            )
+            self.assertEqual(t1.status, "ok")
+            assert session.archive is not None
+            saved_id = session.archive.id
+
+            # Same-session /resume must still guard web_search.
+            session.local(f"/resume {saved_id}")
+            blocked_same = run_task(
+                "поищи это",
+                session,
+                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Ок [1]")),
+            )
+            self.assertEqual(blocked_same.status, "forbidden_tool")
+            self.net.assert_not_called()
+
+            # /new resets privacy taint cleanly when memory is empty.
+            session.reset()
+            ok_fresh = run_task(
+                "открытый вопрос",
+                session,
+                _stub(ToolCall("web_search", {"query": "open topic"}), Answer("Ответ [1]")),
+            )
+            self.assertEqual(ok_fresh.status, "ok")
+            self.net.assert_called_once()
+
+        # New session after restart with /resume must also guard web_search.
+        self.net.reset_mock()
+        with open_session(self.profile, chat=True) as reopened:
+            reopened.local(f"/resume {saved_id}")
+            blocked_reopen = run_task(
+                "поищи это",
+                reopened,
+                _stub(ToolCall("web_search", {"query": "resume-secret-tag"}), Answer("Ок [1]")),
+            )
+            self.assertEqual(blocked_reopen.status, "forbidden_tool")
+            self.net.assert_not_called()
+
+    def test_p1_3_table_limits_and_wide_rows_stop_aggregation(self) -> None:
+        # 10000 rows -> OK; 10001 rows -> stopped with ActionError.
+        Path("exact.csv").write_text("k,n\n" + "x,1\n" * 10000, encoding="utf-8")
+        ok = self.tables.table_aggregate({"path": "exact.csv", "agg_col": "n", "agg_op": "sum"}, 2)
+        self.assertNotIsInstance(ok, ActionError)
+        self.assertIn("| sum(n) | 10000 | 10000 |", ok)
+
+        Path("over.csv").write_text("k,n\n" + "x,1\n" * 10001, encoding="utf-8")
+        stopped = self.tables.table_aggregate(
+            {"path": "over.csv", "agg_col": "n", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(stopped, ActionError)
+        self.assertNotIn("10000 из 10000", stopped)
+
+        # 101 columns -> stopped.
+        hdr = ",".join(f"c{i}" for i in range(101))
+        vals = ",".join("1" for _ in range(101))
+        Path("wide_cols.csv").write_text(f"{hdr}\n{vals}\n", encoding="utf-8")
+        col_err = self.tables.table_aggregate(
+            {"path": "wide_cols.csv", "agg_col": "c0", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(col_err, ActionError)
+
+        # Row wider than header -> stopped.
+        Path("ragged.csv").write_text("a,b\n1,2,3\n", encoding="utf-8")
+        rag_err = self.tables.table_aggregate(
+            {"path": "ragged.csv", "agg_col": "a", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(rag_err, ActionError)
+
+    def test_p1_4_currency_mismatch_skipped_rows_ambiguous_headers_and_xlsx_formulas(self) -> None:
+        self.assertEqual(parse_numeric("$100")[1], "USD")
+        self.assertEqual(parse_numeric("100 ₽")[1], "RUB")
+
+        # Mixed currencies rejected.
+        Path("mixed.csv").write_text("item,price\nA,$100\nB,100 ₽\n", encoding="utf-8")
+        mix_err = self.tables.table_aggregate(
+            {"path": "mixed.csv", "agg_col": "price", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(mix_err, ActionError)
+        self.assertIn("Несовместимые валюты", mix_err)
+
+        # Non-numeric rows explicitly reported.
+        Path("dirty.csv").write_text("n\n100\nнет данных\n50\n", encoding="utf-8")
+        dirty = self.tables.table_aggregate(
+            {"path": "dirty.csv", "agg_col": "n", "agg_op": "sum"}, 2
+        )
+        self.assertIn("нечисловых (пропущено): 1", dirty)
+        self.assertIn("2 из 3", dirty)
+
+        # Duplicate case-colliding headers rejected.
+        Path("dup.csv").write_text("Price,price\n1,99\n", encoding="utf-8")
+        dup = self.tables.table_aggregate(
+            {"path": "dup.csv", "agg_col": "price", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(dup, ActionError)
+        self.assertIn("Неоднозначное имя колонки", dup)
+
+        # XLSX formulas: missing cached <v> stops aggregation; cached <v> warns clearly.
+        Path("f_missing.xlsx").write_bytes(_build_formula_xlsx(cached=None))
+        f_err = self.tables.table_aggregate(
+            {"path": "f_missing.xlsx", "agg_col": "Amount", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(f_err, ActionError)
+        self.assertIn("формулы XLSX без сохранённого", f_err)
+
+        Path("f_cached.xlsx").write_bytes(_build_formula_xlsx(cached="12"))
+        f_ok = self.tables.table_aggregate(
+            {"path": "f_cached.xlsx", "agg_col": "Amount", "agg_op": "sum"}, 2
+        )
+        self.assertNotIsInstance(f_ok, ActionError)
+        self.assertIn("| sum(Amount) | 42 | 2 |", f_ok)
+        self.assertIn("кэшированные значения", f_ok)
+
+        # XLSX missing formula <v> in filter_col or group_by must also stop aggregation!
+        filter_sheet = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            b"<sheetData>"
+            b'<row r="1"><c r="A1" t="inlineStr"><is><t>flag</t></is></c>'
+            b'<c r="B1" t="inlineStr"><is><t>amount</t></is></c></row>'
+            b'<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>30</v></c></row>'
+            b'<row r="3"><c r="A3"><f>2-1</f></c><c r="B3"><v>12</v></c></row>'
+            b"</sheetData></worksheet>"
+        )
+        wb_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            b'<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        )
+        rels_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
+            b'2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", wb_xml)
+            zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+            zf.writestr("xl/worksheets/sheet1.xml", filter_sheet)
+        Path("f_filter.xlsx").write_bytes(buf.getvalue())
+        f_filt_err = self.tables.table_aggregate(
+            {
+                "path": "f_filter.xlsx",
+                "filter_col": "flag",
+                "filter_op": "eq",
+                "filter_value": "1",
+                "agg_col": "amount",
+                "agg_op": "sum",
+            },
+            2,
+        )
+        self.assertIsInstance(f_filt_err, ActionError)
+        self.assertIn("flag", f_filt_err)
+        f_grp_err = self.tables.table_aggregate(
+            {"path": "f_filter.xlsx", "group_by": "flag", "agg_col": "amount", "agg_op": "sum"}, 2
+        )
+        self.assertIsInstance(f_grp_err, ActionError)
+        self.assertIn("flag", f_grp_err)
+
+    def test_p1_5_table_write_append_schema_delimiter_and_new_header(self) -> None:
+        # Named JSON dicts align to existing column order & preserve semicolon delimiter.
+        Path("semi.csv").write_text("item;qty\nA;42\n", encoding="utf-8")
+        ok = self.tables.table_write(
+            {"path": "semi.csv", "mode": "append", "data": json.dumps([{"qty": 7, "item": "B"}])},
+            2,
+        )
+        self.assertNotIsInstance(ok, ActionError)
+        self.assertEqual(Path("semi.csv").read_text(encoding="utf-8"), "item;qty\nA;42\nB;7\n")
+
+        # Unknown column rejected before writing.
+        bad = self.tables.table_write(
+            {"path": "semi.csv", "mode": "append", "data": json.dumps([{"other": 1}])}, 2
+        )
+        self.assertIsInstance(bad, ActionError)
+        self.assertEqual(Path("semi.csv").read_text(encoding="utf-8"), "item;qty\nA;42\nB;7\n")
+
+        # Appending to a brand-new CSV includes header row.
+        new_res = self.tables.table_write(
+            {"path": "brand_new.csv", "mode": "append", "data": json.dumps([{"a": 1, "b": 2}])}, 2
+        )
+        self.assertNotIsInstance(new_res, ActionError)
+        self.assertEqual(Path("brand_new.csv").read_text(encoding="utf-8"), "a,b\n1,2\n")
+
+        # Wide CSV rows & >10000 CSV rows must be rejected before writing (create and append).
+        wide_res = self.tables.table_write(
+            {"path": "lossy.csv", "mode": "create", "data": "qty,item\n1,2,3\n"}, 2
+        )
+        self.assertIsInstance(wide_res, ActionError)
+        self.assertFalse(Path("lossy.csv").exists())
+
+        wide_app = self.tables.table_write(
+            {"path": "brand_new.csv", "mode": "append", "data": "a,b\n3,4,5\n"}, 2
+        )
+        self.assertIsInstance(wide_app, ActionError)
+        self.assertEqual(Path("brand_new.csv").read_text(encoding="utf-8"), "a,b\n1,2\n")
+
+        over_res = self.tables.table_write(
+            {"path": "too_many.csv", "mode": "create", "data": "k,n\n" + "x,1\n" * 10001}, 2
+        )
+        self.assertIsInstance(over_res, ActionError)
+        self.assertFalse(Path("too_many.csv").exists())
+
+    def test_p1_6_permissions_preserved_and_concurrent_create_append_safe(self) -> None:
+        path = Path("secret_mode.txt")
+        path.write_text("base\n", encoding="utf-8")
+        path.chmod(0o600)
+        old_umask = os.umask(0o022)
+        try:
+            self.fs.write_text(path.name, "more\n", mode="append")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.fs.patch_text(path.name, "base", "BASE")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.fs.write_text(path.name, "final\n", mode="overwrite")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+        # Two concurrent appends preserve both lines.
+        Path("conc.txt").write_text("start\n", encoding="utf-8")
+        barrier = threading.Barrier(2, timeout=2)
+
+        def do_append(tag: str) -> None:
+            barrier.wait()
+            self.fs.write_text("conc.txt", tag + "\n", mode="append")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(do_append, ("alpha", "beta")))
+        text = Path("conc.txt").read_text(encoding="utf-8")
+        self.assertIn("alpha", text)
+        self.assertIn("beta", text)
+
+    def test_p1_7_action_error_batch_prevalidation_and_mutation_notice_on_failure(self) -> None:
+        Path("exists.txt").write_text("keep", encoding="utf-8")
+
+        class Monitor(Hook):
+            def __init__(self) -> None:
+                self.errors: list[bool] = []
+
+            def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
+                self.errors.append(observation.error)
+                return observation.result
+
+        mon = Monitor()
+        with open_session(self.profile, hooks=[mon]) as session:
+            bot = _stub(
+                ToolCall("file_write", {"path": "exists.txt", "content": "overwrite"}),
+                Answer("Готово"),
+            )
+            run_task("создай", session, bot, approve=lambda _: True)
+            self.assertEqual(mon.errors, [True])
+
+            # Invalid sibling in batch prevents earlier write.
+            bad_batch = ToolBatch(
+                (
+                    ToolCall("file_write", {"path": "never.txt", "content": "x"}),
+                    ToolCall("unknown_tool_xyz", {}),
+                )
+            )
+            res = run_task("пакет", session, _stub(bad_batch), approve=lambda _: True)
+            self.assertEqual(res.status, "unknown_tool")
+            self.assertFalse(Path("never.txt").exists())
+
+        # Chat prints completed mutations if a later model step fails.
+        out = io.StringIO()
+        with open_session(self.profile, chat=True) as session:
+            bot = _stub(
+                ToolCall("file_write", {"path": "written.txt", "content": "saved"}),
+                ProviderFailure("provider_error"),
+            )
+            with (
+                patch("sys.stdin", io.StringIO("создай\nда\n/exit\n")),
+                patch("agent.chat._build_provider", return_value=bot),
+                contextlib.redirect_stdout(out),
+            ):
+                # Force approve path via non-tty patch: allow write via confirm_tools empty.
+                pass
+        no_conf = replace(self.profile, confirm_tools=frozenset())
+        with open_session(no_conf, chat=True) as session:
+            bot = _stub(
+                ToolCall("file_write", {"path": "written.txt", "content": "saved"}),
+                ProviderFailure("provider_error"),
+            )
+            with (
+                patch("sys.stdin", io.StringIO("создай\n/exit\n")),
+                patch("agent.chat._build_provider", return_value=bot),
+                contextlib.redirect_stdout(out),
+            ):
+                chat_loop(session, _ERRORS)
+            self.assertTrue(Path("written.txt").exists())
+            self.assertIn("до сбоя уже выполнены изменения", out.getvalue())
+
+    def test_p2_8_to_14_recovery_tasks_previews_hardlinks_logs_commands_and_citations(self) -> None:
+        # P2 #8: Recovery binds resolved workspace even for relative "." / AGENT_WORKSPACE.
+        rel_profile = replace(self.profile, workspace=Path("."))
+        with open_session(rel_profile, chat=True) as first:
+            assert first.archive is not None
+            rec = Recovery(first.archive, first.profile)
+            first.hooks.entries += (rec,)
+            bot = Mock()
+            bot.complete.side_effect = TimeoutError
+            self.assertEqual(run_task("проверь", first, bot).status, "timeout")
+            ident = next(rec.root.glob("*/task.json")).parent.name
+        other = self.work / "sub"
+        other.mkdir()
+        with contextlib.chdir(other), open_session(rel_profile, chat=True) as second:
+            assert second.archive is not None
+            rec = Recovery(second.archive, second.profile)
+            with self.assertRaises(MemoryErrorLocal):
+                rec.restore(ident)
+
+        # P2 #9: Monotonic task IDs, duplicate ID rejection, and task_delete in confirm_tools.
+        self.assertIn("task_delete", self.profile.confirm_tools)
+        tasks = Tasks("mono")
+        t1 = tasks.add_item("Первая", for_tool=False)[0]
+        assert t1 is not None
+        tasks.delete_item(t1.ident, for_tool=False)
+        t2 = tasks.add_item("Вторая", for_tool=False)[0]
+        assert t2 is not None
+        self.assertEqual((t1.ident, t2.ident), ("T1", "T2"))
+        tasks.file.write_text(
+            "# Задачи\n\n- [ ] T1 [normal] Раз\n- [ ] T1 [normal] Два\n", encoding="utf-8"
+        )
+        with self.assertRaises(MemoryErrorLocal):
+            tasks.delete_item("T1", for_tool=False)
+
+        # P2 #10: Unambiguous previews for web_search and clipped file_write/file_patch.
+        self.assertNotEqual(
+            format_approval_preview(ToolCall("web_search", {"query": "a" * 210 + "x"})),
+            format_approval_preview(ToolCall("web_search", {"query": "a" * 210 + "y"})),
+        )
+        self.assertNotEqual(
+            format_approval_preview(
+                ToolCall("file_write", {"path": "a.txt", "content": "a" * 130 + "x"})
+            ),
+            format_approval_preview(
+                ToolCall("file_write", {"path": "a.txt", "content": "a" * 130 + "y"})
+            ),
+        )
+        full_preview = "".join(
+            item[1]
+            for item in format_approval_preview(
+                ToolCall("file_write", {"path": "a.txt", "content": "a" * 130 + "END"}), full=True
+            )
+        )
+        self.assertIn("END", full_preview)
+
+        # P2 #11: read_builtin_text tolerates hardlinks (uv tool install .), smith_main sets log.
+        orig = self.base / "res.toml"
+        orig.write_text("ok = true\n", encoding="utf-8")
+        link = self.base / "res_hard.toml"
+        os.link(orig, link)
+        self.assertEqual(read_builtin_text(orig, 1024), "ok = true\n")
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(self.base / "xdg")}, clear=False),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(smith_main(["--json", "1000 - 15%"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["answer"], "850")
+            self.assertTrue((self.base / "xdg/agents-development/logs/agent.jsonl").exists())
+
+        # P2 #12: Existing parent dir mode preserved.
+        existing = self.work / "shared_logs"
+        existing.mkdir()
+        existing.chmod(0o755)
+        with patch.dict(os.environ, {"AGENT_LOG_PATH": str(existing / "a.jsonl")}):
+            with logging_session(True):
+                LOG.info("ping")
+        self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
+
+        # P2 #13 & #14: Command parsing + JSON / local reference not rejected as citation.
+        with open_session(self.profile, chat=True) as session:
+            session.remember("Q", "tab-forget-marker")
+            session.local("/remember tab-forget-marker")
+            session.local("/FORGET\tM1")
+            self.assertNotIn("tab-forget-marker", str(session.request("X").history))
+            res_json = run_task("Верни JSON", session, _stub(Answer("[1]")))
+            self.assertEqual(res_json.answer, "[1]")
+            res_local = run_task("Сделай вывод", session, _stub(Answer("Смотри пункт [1] выше.")))
+            self.assertEqual(res_local.answer, "Смотри пункт [1] выше.")
+
+    def test_p3_15_and_16_calculator_docx_markdown_and_model_settings(self) -> None:
+        # P3 #15: Nested parentheses, percentages, DOCX contiguous tables, narrow markdown width.
+        self.assertEqual(calculate({"expression": "((12+3)*2)"}, 1), "30")
+        self.assertEqual(calculate({"expression": "((((1+1))))"}, 1), "2")
+        self.assertEqual(calculate({"expression": "10 + 15%"}, 1), "11.5")
+        self.assertEqual(calculate({"expression": "10 + (15%)"}, 1), "10.15")
+        with self.assertRaises(InvalidArguments):
+            calculate({"expression": "(" * 20 + "1" + ")" * 20}, 1)
+
+        # DOCX table rows have no blank lines between them.
+        ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xml = (
+            f'<?xml version="1.0"?><w:document xmlns:w="{ns}"><w:body><w:tbl>'
+            "<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>"
+            "</w:tbl></w:body></w:document>"
+        ).encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", xml)
+        Path("tbl.docx").write_bytes(buf.getvalue())
+        docx_out = self.fs.file_read({"path": "tbl.docx"}, 2)
+        self.assertIn("| A |\n2: | --- |\n3: | 1 |", docx_out)
+
+        # Narrow terminal width=30 does not blow up to 44 columns.
+        narrow_md = "# Заголовок\n\n| A | B | C |\n| --- | --- | --- |\n| Раз | Два | Три |\n"
+        rendered = "".join(item[1] for item in render_markdown(narrow_md, width=30))
+        self.assertLessEqual(max(_display_width(ln) for ln in rendered.splitlines()), 30)
+
+        # P3 #16: apply_model preserves stricter max_tokens; --model demo stays isolated.
+        strict_prof = replace(self.profile, model=replace(self.profile.model, max_tokens=512))
+        switched = apply_model(strict_prof, "alibaba")
+        self.assertEqual(switched.model.max_tokens, 512)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["--model", "demo", "--json", "12 * 7"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["answer"], "84")
+        self.assertFalse((profile_path("agent") / "tasks.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -105,8 +105,12 @@ class MemoryCapability(Capability):
         self.memory.reload()
 
     def local(self, session: "Session", line: str) -> str | None:
-        command, _, rest = line.partition(" ")
-        ident, _, text = rest.strip().partition(" ")
+        parts = line.strip().split(None, 1)
+        command = parts[0] if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        sub = rest.split(None, 1)
+        ident = sub[0] if sub else ""
+        text = sub[1].strip() if len(sub) > 1 else ""
         if command.casefold() == "/cite" and session.web:
             source = session.web.sources.get(ident)
             if not source or not text.strip() or not (url := public_url(source.url)):

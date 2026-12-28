@@ -119,6 +119,10 @@ class Tool:
     execute: Callable[[Arguments, float], str]
 
 
+class ActionError(str):
+    """Recoverable tool-level action failure; recorded with Observation.error=True."""
+
+
 class InvalidArguments(ValueError):
     """A tool rejected its input before performing an action."""
 

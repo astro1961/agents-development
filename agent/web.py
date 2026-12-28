@@ -368,9 +368,27 @@ class Web:
         """Validate references in prose and render web links only from current evidence."""
         if self.used and not self.sources:
             return "Не удалось найти подходящие источники. Попробуйте уточнить запрос."
+        if not self.used:
+            stripped = text.strip()
+            if stripped.startswith(("[", "{")):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (list, dict)):
+                    return text
         prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
         if not self.used:
             prose = re.sub(r"(?i)https?://[^\s<>]+", " ", prose)
+            # Ignore explicit local document/section references like "пункт [1]" / "раздел [1]".
+            prose = re.sub(
+                r"(?i)\b(?:пункт[а-я]*|п\.|раздел[а-я]*|глав[а-я]*|строк[а-я]*|"
+                r"таблиц[а-я]*|элемент[а-я]*|индекс[а-я]*|section|item|line|row)\s*\[\d+\]",
+                " ",
+                prose,
+            )
+            # Ignore inline JSON array literals like `items: [1]` or `= [1, 2]`.
+            prose = re.sub(r"[:=]\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]", " ", prose)
         ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
         multi = re.search(r"(?<!\w)\[\d+\s*[,;–—\-\s]\s*\d+", prose)
         if not self.used:

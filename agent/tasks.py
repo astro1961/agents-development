@@ -7,6 +7,7 @@ from datetime import date
 from .observability import LOG, safe
 from .storage import MemoryErrorLocal, has_secret, locked, profile_path, read_md, write_md
 from .tools import (
+    ActionError,
     Arguments,
     InvalidArguments,
     Parameter,
@@ -29,6 +30,7 @@ _LINE_RE = re.compile(
     r"(?: \[#([a-zA-Zа-яА-ЯёЁ0-9_-]{1,32})\])? (.+)$"
 )
 _PLAIN_LINE_RE = re.compile(r"^- \[([ xX])\] (.+)$")
+_NEXT_ID_RE = re.compile(r"^<!--\s*next_id:\s*(\d+)\s*-->$")
 _TASKS_DATA_TAG = re.compile(r"</?tasks_data\b[^>]*>", re.IGNORECASE)
 
 
@@ -147,23 +149,33 @@ class Tasks:
         with locked(self.path):
             if not self.file.exists() and not self.file.is_symlink():
                 write_md(self.file, _HEADER + "\n")
-            items, _ = self._load_unlocked()
+            items, _, _, _ = self._load_unlocked()
             count = len(items)
         LOG.info("tasks_opened", extra={"rows": count})
 
-    def _load_unlocked(self) -> tuple[list[TaskItem], list[str]]:
+    def _load_unlocked(self) -> tuple[list[TaskItem], list[str], int, list[str]]:
         raw = read_md(self.file, _MAX_FILE_BYTES)
         items: list[TaskItem] = []
         plain: list[tuple[bool, str]] = []
         extra: list[str] = []
+        stored_next = 1
+        seen_ids: set[str] = set()
+        duplicates: list[str] = []
         for raw_line in raw.splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped == _HEADER:
                 continue
+            if nmatch := _NEXT_ID_RE.match(stripped):
+                stored_next = max(stored_next, int(nmatch.group(1)))
+                continue
             if match := _LINE_RE.match(stripped):
+                ident = match.group(2).upper()
+                if ident in seen_ids:
+                    duplicates.append(ident)
+                seen_ids.add(ident)
                 items.append(
                     TaskItem(
-                        ident=match.group(2).upper(),
+                        ident=ident,
                         done=match.group(1).lower() == "x",
                         priority=match.group(3),
                         due=match.group(4) or "",
@@ -175,18 +187,21 @@ class Tasks:
                 plain.append((pmatch.group(1).lower() == "x", pmatch.group(2).strip()))
             else:
                 extra.append(raw_line)
+        next_id = max(stored_next, max((it.num for it in items), default=0) + 1)
         if plain:
-            next_num = max((it.num for it in items), default=0) + 1
             for done, text in plain:
                 if text:
-                    items.append(TaskItem(f"T{next_num}", done, "normal", "", "", text))
-                    next_num += 1
-        return items, extra
+                    items.append(TaskItem(f"T{next_id}", done, "normal", "", "", text))
+                    next_id += 1
+        return items, extra, next_id, duplicates
 
-    def _save_unlocked(self, items: list[TaskItem], extra: list[str] | None = None) -> None:
+    def _save_unlocked(
+        self, items: list[TaskItem], extra: list[str] | None = None, next_id: int | None = None
+    ) -> None:
         if len(items) > _MAX_TASKS:
             raise MemoryErrorLocal(f"Список задач заполнен (максимум {_MAX_TASKS}).")
-        lines = [_HEADER, "", *(item.render_md() for item in items)]
+        counter = max(next_id or 1, max((it.num for it in items), default=0) + 1)
+        lines = [_HEADER, f"<!-- next_id: {counter} -->", "", *(item.render_md() for item in items)]
         if extra:
             lines.extend(["", *extra])
         content = "\n".join(lines).rstrip() + "\n"
@@ -222,9 +237,18 @@ class Tasks:
 
     def count_open(self) -> tuple[int, int]:
         with locked(self.path):
-            items, _ = self._load_unlocked()
+            items, _, _, _ = self._load_unlocked()
         open_count = sum(1 for it in items if not it.done)
         return open_count, len(items)
+
+    def get_item(self, raw_id: str) -> TaskItem | None:
+        try:
+            ident = _normalize_id(raw_id, for_tool=False)
+        except MemoryErrorLocal:
+            return None
+        with locked(self.path):
+            items, _, _, _ = self._load_unlocked()
+        return next((it for it in items if it.ident == ident), None)
 
     def add_item(
         self, text: str, *, priority: str = "normal", due: str = "", tag: str = "", for_tool: bool
@@ -237,13 +261,17 @@ class Tasks:
         clean_due = _validate_due(due, for_tool=for_tool)
         clean_tag = _validate_tag(tag, for_tool=for_tool)
         with locked(self.path):
-            items, extra = self._load_unlocked()
+            items, extra, next_id, duplicates = self._load_unlocked()
+            if duplicates:
+                raise MemoryErrorLocal(
+                    f"В tasks.md есть дублирующиеся ID ({', '.join(sorted(set(duplicates)))}). "
+                    "Исправьте файл вручную."
+                )
             if any(not it.done and it.text.casefold() == clean_text.casefold() for it in items):
                 return None, "Такая открытая задача уже есть."
-            next_num = max((it.num for it in items), default=0) + 1
-            created = TaskItem(f"T{next_num}", False, priority, clean_due, clean_tag, clean_text)
+            created = TaskItem(f"T{next_id}", False, priority, clean_due, clean_tag, clean_text)
             items.append(created)
-            self._save_unlocked(items, extra)
+            self._save_unlocked(items, extra, next_id=next_id + 1)
         return created, f"Добавлена задача {created.ident}: {created.text}"
 
     def update_item(
@@ -272,7 +300,12 @@ class Tasks:
         clear_tag = tag.strip().casefold() == "none"
         clean_tag = "" if clear_tag else (_validate_tag(tag, for_tool=for_tool) if tag else "")
         with locked(self.path):
-            items, extra = self._load_unlocked()
+            items, extra, next_id, duplicates = self._load_unlocked()
+            if duplicates:
+                raise MemoryErrorLocal(
+                    f"В tasks.md есть дублирующиеся ID ({', '.join(sorted(set(duplicates)))}). "
+                    "Исправьте файл вручную."
+                )
             idx = next((i for i, it in enumerate(items) if it.ident == ident), None)
             if idx is None:
                 return f"Задача {ident} не найдена."
@@ -286,23 +319,28 @@ class Tasks:
                 tag="" if clear_tag else (clean_tag or cur.tag),
             )
             items[idx] = updated
-            self._save_unlocked(items, extra)
+            self._save_unlocked(items, extra, next_id=next_id)
         state = "выполнена" if updated.done else "открыта"
         return f"Обновлена задача {updated.ident} ({state}): {updated.text}"
 
     def delete_item(self, raw_id: str, *, for_tool: bool) -> str:
         ident = _normalize_id(raw_id, for_tool=for_tool)
         with locked(self.path):
-            items, extra = self._load_unlocked()
+            items, extra, next_id, duplicates = self._load_unlocked()
+            if duplicates:
+                raise MemoryErrorLocal(
+                    f"В tasks.md есть дублирующиеся ID ({', '.join(sorted(set(duplicates)))}). "
+                    "Исправьте файл вручную."
+                )
             kept = [it for it in items if it.ident != ident]
             if len(kept) == len(items):
                 return f"Задача {ident} не найдена."
-            self._save_unlocked(kept, extra)
+            self._save_unlocked(kept, extra, next_id=next_id)
         return f"Задача {ident} удалена."
 
     def listing(self, *, status: str = "open", tag: str = "") -> tuple[int, str]:
         with locked(self.path):
-            items, _ = self._load_unlocked()
+            items, _, _, _ = self._load_unlocked()
         clean_tag = tag.strip().lstrip("#").casefold()
         filtered = [
             it
@@ -373,10 +411,10 @@ class Tasks:
         due = text_arg(args, "due", "")
         tag = text_arg(args, "tag", "")
         try:
-            _, msg = self.add_item(text, priority=priority, due=due, tag=tag, for_tool=True)
+            created, msg = self.add_item(text, priority=priority, due=due, tag=tag, for_tool=True)
         except MemoryErrorLocal as exc:
-            return str(exc)
-        return msg
+            return ActionError(str(exc))
+        return msg if created is not None else ActionError(msg)
 
     def tool_update(self, args: Arguments, timeout: float) -> str:
         task_id = text_arg(args, "task_id")
@@ -388,7 +426,7 @@ class Tasks:
         if not any((status, text, priority, due, tag)):
             raise InvalidArguments
         try:
-            return self.update_item(
+            msg = self.update_item(
                 task_id,
                 status=status,
                 text=text,
@@ -398,10 +436,15 @@ class Tasks:
                 for_tool=True,
             )
         except MemoryErrorLocal as exc:
-            return str(exc)
+            return ActionError(str(exc))
+        return ActionError(msg) if "не найдена" in msg else msg
 
     def tool_delete(self, args: Arguments, timeout: float) -> str:
-        return self.delete_item(text_arg(args, "task_id"), for_tool=True)
+        try:
+            msg = self.delete_item(text_arg(args, "task_id"), for_tool=True)
+        except MemoryErrorLocal as exc:
+            return ActionError(str(exc))
+        return ActionError(msg) if "не найдена" in msg else msg
 
     def tools(self) -> tuple[Tool, ...]:
         return (

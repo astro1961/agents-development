@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -84,12 +85,12 @@ def execute(argv: Sequence[str]) -> Result:
         try:
             if args.profile is not None:
                 loaded = load_profile(args.profile)
-            elif args.model is not None:
-                loaded = load_profile(DEFAULT_PROFILE)
-            else:
+                if args.model is not None:
+                    loaded = apply_model(loaded, args.model)
+            elif args.model is None or args.model == "demo":
                 loaded = demo_profile()
-            if args.model is not None:
-                loaded = apply_model(loaded, args.model)
+            else:
+                loaded = apply_model(load_profile(DEFAULT_PROFILE), args.model)
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
             session = stack.enter_context(open_session(loaded))
@@ -210,3 +211,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.status == "cancelled":
         return 130
     return 0 if result.status == "ok" else 1
+
+
+def smith_main(argv: Sequence[str] | None = None) -> int:
+    """Global `smith` console entry point with shared state log path and ~/.env lookup."""
+    if "AGENT_ENV_DIR" not in os.environ:
+        default_env = Path.home() / ".env"
+        if default_env.is_dir() and not default_env.is_symlink():
+            os.environ["AGENT_ENV_DIR"] = str(default_env)
+    if "AGENT_LOG_PATH" not in os.environ:
+        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        os.environ["AGENT_LOG_PATH"] = str(
+            state_root / "agents-development" / "logs" / "agent.jsonl"
+        )
+    return main(argv)

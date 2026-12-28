@@ -67,12 +67,15 @@ def active_log_path() -> Path:
 def _harden_log_dir(path: Path) -> None:
     if path.is_symlink():
         raise OSError("log_error")
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    existed = path.exists()
+    if not existed:
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(fd)
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            os.fchmod(fd, 0o700)
+        if not existed:
+            info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
 

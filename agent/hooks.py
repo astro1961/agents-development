@@ -28,8 +28,6 @@ class TaskContext:
     started: float = field(default_factory=time.monotonic)
     deadline: float = float("inf")
     responses: list[ModelResponse] = field(default_factory=list)
-    child_responses: list[ModelResponse] = field(default_factory=list)
-    children: list["Result"] = field(default_factory=list)
     step: int = 0
     tool_calls: int = 0
     observations: tuple[Observation, ...] = ()
@@ -42,7 +40,7 @@ class TaskContext:
 
     @property
     def total_steps(self) -> int:
-        return self.step + sum(child.steps for child in self.children)
+        return self.step
 
     def start_attempt(self, call: ToolCall | None = None) -> None:
         if self.attempts is not None:
@@ -101,6 +99,9 @@ class Hook:
     def on_session_reset(self) -> None:
         pass
 
+    def on_history_restored(self) -> None:
+        pass
+
     def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         return None
 
@@ -129,6 +130,10 @@ class Hooks:
     def on_session_reset(self) -> None:
         for hook in self.entries:
             hook.on_session_reset()
+
+    def on_history_restored(self) -> None:
+        for hook in self.entries:
+            hook.on_history_restored()
 
     def on_task_start(self, ctx: TaskContext) -> ToolCall | None:
         initial = None

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .observability import LOG
-from .storage import MemoryErrorLocal, private_dir, profile_path, read_md
+from .storage import MemoryErrorLocal, private_dir, profile_path, read_builtin_text, read_md
 from .tools import Arguments, RejectedArguments, Tool, ToolSpec, text_arg
 
 _BUILTIN = Path(__file__).with_name("builtin_skills")
@@ -27,11 +27,12 @@ def _safe_markdown(text: str) -> bool:
     return all(c.isprintable() or c in "\n\t" for c in text)
 
 
-def _parse(folder: Path) -> Skill:
+def _parse(folder: Path, *, builtin: bool = False) -> Skill:
     """Only top-level name and description have meaning to the host."""
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError
-    text = read_md(folder / "SKILL.md", 4500).replace("\r\n", "\n").replace("\r", "\n")
+    reader = read_builtin_text if builtin else read_md
+    text = reader(folder / "SKILL.md", 4500).replace("\r\n", "\n").replace("\r", "\n")
     header, sep, body = text.partition("\n---\n")
     if (
         not header.startswith("---\n")
@@ -74,7 +75,7 @@ def _parse(folder: Path) -> Skill:
     if len(ref_files) > 4:
         raise ValueError
     for ref in ref_files:
-        ref_text = read_md(ref, 2000).replace("\r\n", "\n").replace("\r", "\n").strip()
+        ref_text = reader(ref, 2000).replace("\r\n", "\n").replace("\r", "\n").strip()
         if ref_text:
             if not _safe_markdown(ref_text):
                 raise ValueError
@@ -109,7 +110,7 @@ class Skills:
                     skipped += 1
                     continue
                 try:
-                    skill = _parse(folder)
+                    skill = _parse(folder, builtin=(root == _BUILTIN))
                 except (ValueError, OSError):
                     skipped += 1
                     continue

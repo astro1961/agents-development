@@ -55,6 +55,26 @@ class MemoryErrorLocal(ValueError):
     """A safe, user-facing error without file contents."""
 
 
+def read_builtin_text(path: Path, limit: int) -> str:
+    """Read packaged read-only files (allows uv hardlinks while still refusing symlinks)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MemoryErrorLocal("Ссылки в системных ресурсах запрещены.") from None
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise MemoryErrorLocal("Нужен обычный файл.")
+        data = handle.read(limit + 1)
+        if len(data) > limit or has_secret(data):
+            raise MemoryErrorLocal("Проверьте размер и содержимое ресурса.")
+        return data
+
+
 def read_md(path: Path, limit: int) -> str:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

@@ -181,15 +181,26 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("Нет предложения", self.session.local("/accept") or "")
 
     def test_normal_chat_web_no_nag_and_local_file_isolation(self) -> None:
-        # 1. Ordinary multi-turn chat and saved base memory do NOT nag before web_search.
+        # 1. Ordinary multi-turn chat without private memory or file reads does NOT nag.
         with open_session(self.profile) as session:
-            session.local("/remember Предпочитаю краткие ответы")
             session.remember("Какое кино посмотреть?", "Какой жанр предпочитаете?")
             res = run_task("фантастика смешное", session, model(SEARCH, Answer("Ответ [1].")))
             self.assertEqual(res.status, "ok")
             self.tavily.assert_called_once()
 
-        # 2. Reading a local workspace file in the same turn DOES require confirmation before web.
+        # 2. Auto-injected user memory DOES require confirmation before model web_search.
+        self.tavily.reset_mock()
+        with open_session(self.profile) as session:
+            session.local("/remember Проект СекретныйМаркер")
+            blocked = run_task("найди новости", session, model(SEARCH, Answer("Ответ [1].")))
+            self.assertEqual(blocked.status, "forbidden_tool")
+            self.tavily.assert_not_called()
+            # Direct user /search remains fast without extra confirmation.
+            direct = run_task("/search новости", session, model(Answer("Ответ [1].")))
+            self.assertEqual(direct.status, "ok")
+            self.tavily.assert_called_once()
+
+        # 3. Local file read taints BOTH same turn and subsequent turns in the same session.
         self.tavily.reset_mock()
         (self.home / "secret_notes.md").write_text("Локальный проект\n", encoding="utf-8")
         with open_session(replace(self.profile, workspace=self.home)) as session:
@@ -198,6 +209,15 @@ class ResearchTests(unittest.TestCase):
                 run_task("проверь", session, model(read_file, SEARCH)).status, "forbidden_tool"
             )
             self.tavily.assert_not_called()
+            # Turn 1 reads local file and answers; Turn 2 attempts web_search -> must ask user.
+            t1 = run_task(
+                "прочитай", session, model(read_file, Answer("В файле Локальный проект."))
+            )
+            self.assertEqual(t1.status, "ok")
+            t2_blocked = run_task("поищи в сети", session, model(SEARCH, Answer("Ответ [1].")))
+            self.assertEqual(t2_blocked.status, "forbidden_tool")
+            self.tavily.assert_not_called()
+
             seen_calls: list[ToolCall] = []
 
             def approve(call: ToolCall) -> bool:
@@ -207,7 +227,7 @@ class ResearchTests(unittest.TestCase):
             ok = run_task(
                 "проверь",
                 session,
-                model(read_file, SEARCH, Answer("Ответ [1].")),
+                model(SEARCH, Answer("Ответ [1].")),
                 approve=approve,
             )
             self.assertEqual(ok.status, "ok")

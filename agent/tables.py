@@ -15,6 +15,7 @@ from .files import Workspace
 from .observability import LOG
 from .storage import has_secret
 from .tools import (
+    ActionError,
     Arguments,
     InvalidArguments,
     Parameter,
@@ -38,8 +39,24 @@ _PLAIN_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
 _THOUSANDS_COMMA = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+$")
 _THOUSANDS_DOT = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
 _CURRENCY_RE = re.compile(
-    r"^(?:[₽$€£¥]\s*)+|(?:\s*(?:[₽$€£¥]|руб\.?|р\.|rub|usd|eur))+$", re.IGNORECASE
+    r"^(?:[₽$€£¥]\s*)+|(?:\s*(?:[₽$€£¥]|руб\.?|р\.|rub|usd|eur|gbp|jpy))+$", re.IGNORECASE
 )
+_UNIT_TOKEN_RE = re.compile(r"([₽$€£¥]|руб\.?|р\.|rub|usd|eur|gbp|jpy)", re.IGNORECASE)
+_UNIT_MAP = {
+    "₽": "RUB",
+    "руб": "RUB",
+    "руб.": "RUB",
+    "р.": "RUB",
+    "rub": "RUB",
+    "$": "USD",
+    "usd": "USD",
+    "€": "EUR",
+    "eur": "EUR",
+    "£": "GBP",
+    "gbp": "GBP",
+    "¥": "JPY",
+    "jpy": "JPY",
+}
 _CELL_REF = re.compile(r"^([A-Za-z]{1,4})\d+$")
 _DOCTYPE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -52,6 +69,13 @@ class TableData:
     headers: tuple[str, ...]
     rows: tuple[tuple[str, ...], ...]
     meta: str
+    raw_headers: tuple[str, ...] = ()
+    delimiter: str = ","
+    rows_truncated: bool = False
+    cols_truncated: bool = False
+    wide_rows: int = 0
+    formula_cols: tuple[int, ...] = ()
+    missing_formula_cols: tuple[int, ...] = ()
 
 
 def _int_arg(
@@ -74,11 +98,18 @@ def _bool_arg(args: Arguments, name: str, default: bool = False) -> bool:
     return value
 
 
-def parse_decimal(raw: str) -> Decimal | None:
+def parse_numeric(raw: str) -> tuple[Decimal | None, str]:
     text = raw.strip().replace("\u00a0", "").replace("\u202f", "")
+    units: set[str] = set()
+    for match in _CURRENCY_RE.finditer(text):
+        for tok in _UNIT_TOKEN_RE.findall(match.group(0)):
+            units.add(_UNIT_MAP[tok.casefold()])
+    if len(units) > 1:
+        return None, ""
+    unit = next(iter(units), "")
     text = _CURRENCY_RE.sub("", text).strip().replace(" ", "")
     if not text:
-        return None
+        return None, ""
     if "," in text and "." in text:
         if text.rfind(",") > text.rfind("."):
             text = text.replace(".", "").replace(",", ".")
@@ -90,17 +121,21 @@ def parse_decimal(raw: str) -> Decimal | None:
         elif _THOUSANDS_COMMA.fullmatch(text):
             text = text.replace(",", "")
         else:
-            return None
+            return None, ""
     elif text.count(".") > 1:
         if _THOUSANDS_DOT.fullmatch(text):
             text = text.replace(".", "")
         else:
-            return None
+            return None, ""
     try:
         value = Decimal(text)
     except InvalidOperation:
-        return None
-    return value if value.is_finite() else None
+        return None, ""
+    return (value, unit) if value.is_finite() else (None, "")
+
+
+def parse_decimal(raw: str) -> Decimal | None:
+    return parse_numeric(raw)[0]
 
 
 def _format_decimal(value: Decimal) -> str:
@@ -148,27 +183,61 @@ def _split_md_row(line: str) -> list[str]:
     return cells
 
 
-def _normalize_table(raw_headers: list[str], raw_rows: list[list[str]], meta: str) -> TableData:
+def _normalize_table(
+    raw_headers: list[str],
+    raw_rows: list[list[str]],
+    meta: str,
+    *,
+    delimiter: str = ",",
+    rows_truncated: bool = False,
+    cols_truncated: bool = False,
+    wide_rows: int = 0,
+    formula_cols: tuple[int, ...] = (),
+    missing_formula_cols: tuple[int, ...] = (),
+) -> TableData:
     if not raw_headers:
         raise ValueError("empty_table")
-    width = min(len(raw_headers), MAX_TABLE_COLS)
+    orig_col_count = len(raw_headers)
+    cols_truncated = cols_truncated or (orig_col_count > MAX_TABLE_COLS)
+    rows_truncated = rows_truncated or (len(raw_rows) > MAX_TABLE_ROWS)
+    width = min(orig_col_count, MAX_TABLE_COLS)
     seen: dict[str, int] = {}
     headers: list[str] = []
+    orig_headers: list[str] = []
     for idx, col in enumerate(raw_headers[:width], start=1):
-        name = col.strip() or f"col_{idx}"
-        if name in seen:
-            seen[name] += 1
-            name = f"{name}_{seen[name]}"
+        stripped = col.strip()
+        orig_headers.append(stripped)
+        name = stripped or f"col_{idx}"
+        key = name.casefold()
+        if key in seen:
+            seen[key] += 1
+            name = f"{name}_{seen[key]}"
         else:
-            seen[name] = 1
+            seen[key] = 1
         headers.append(name)
     rows: list[tuple[str, ...]] = []
+    extra_wide = wide_rows
     for raw_row in raw_rows[:MAX_TABLE_ROWS]:
+        if len(raw_row) > orig_col_count and any(c.strip() for c in raw_row[orig_col_count:]):
+            extra_wide += 1
         padded = [cell.strip() for cell in raw_row[:width]]
         if len(padded) < width:
             padded.extend("" for _ in range(width - len(padded)))
         rows.append(tuple(padded))
-    return TableData(tuple(headers), tuple(rows), meta)
+    f_cols = formula_cols[:width] + (0,) * max(0, width - len(formula_cols))
+    mf_cols = missing_formula_cols[:width] + (0,) * max(0, width - len(missing_formula_cols))
+    return TableData(
+        tuple(headers),
+        tuple(rows),
+        meta,
+        raw_headers=tuple(orig_headers),
+        delimiter=delimiter,
+        rows_truncated=rows_truncated,
+        cols_truncated=cols_truncated,
+        wide_rows=extra_wide,
+        formula_cols=f_cols,
+        missing_formula_cols=mf_cols,
+    )
 
 
 def _parse_csv(text: str, *, delimiter: str | None = None) -> TableData:
@@ -184,7 +253,12 @@ def _parse_csv(text: str, *, delimiter: str | None = None) -> TableData:
     all_rows = [row for row in reader if any(cell.strip() for cell in row)]
     if not all_rows:
         raise ValueError("empty_table")
-    return _normalize_table(all_rows[0], all_rows[1:], f"формат: CSV (разделитель {chosen!r})")
+    return _normalize_table(
+        all_rows[0],
+        all_rows[1:],
+        f"формат: CSV (разделитель {chosen!r})",
+        delimiter=chosen,
+    )
 
 
 def _parse_markdown_tables(text: str, table_index: int) -> TableData:
@@ -302,11 +376,14 @@ def _parse_xlsx(raw: bytes, sheet_name: str = "") -> TableData:
         except (KeyError, ET.ParseError):
             raise ValueError("invalid_xlsx") from None
         grid: list[list[str]] = []
+        formula_rows: list[dict[int, bool]] = []
         max_col = 0
+        rows_truncated = False
+        cols_truncated = False
         for row_el in sheet_root.findall(f".//{{{_NS_MAIN}}}sheetData/{{{_NS_MAIN}}}row"):
-            if len(grid) > MAX_TABLE_ROWS:
-                break
             row_map: dict[int, str] = {}
+            row_formulas: dict[int, bool] = {}
+            row_has_overflow = False
             seq_col = 0
             for cell in row_el.findall(f"{{{_NS_MAIN}}}c"):
                 ref = cell.attrib.get("r", "")
@@ -315,9 +392,8 @@ def _parse_xlsx(raw: bytes, sheet_name: str = "") -> TableData:
                 else:
                     col_idx = seq_col
                 seq_col = col_idx + 1
-                if col_idx >= MAX_TABLE_COLS:
-                    continue
                 ctype = cell.attrib.get("t", "")
+                has_formula = cell.find(f"{{{_NS_MAIN}}}f") is not None
                 val = ""
                 if ctype == "s":
                     v_el = cell.find(f"{{{_NS_MAIN}}}v")
@@ -334,15 +410,33 @@ def _parse_xlsx(raw: bytes, sheet_name: str = "") -> TableData:
                     v_el = cell.find(f"{{{_NS_MAIN}}}v")
                     if v_el is not None and v_el.text is not None:
                         val = v_el.text
+                if col_idx >= MAX_TABLE_COLS:
+                    if val or has_formula:
+                        row_has_overflow = True
+                    continue
+                if has_formula:
+                    row_formulas[col_idx] = not bool(val.strip())
                 if val:
                     row_map[col_idx] = val
+                if val or has_formula:
                     if col_idx + 1 > max_col:
                         max_col = col_idx + 1
-            if row_map:
+            if row_map or row_formulas or row_has_overflow:
+                if len(grid) > MAX_TABLE_ROWS:
+                    rows_truncated = True
+                    break
+                if row_has_overflow:
+                    cols_truncated = True
                 row = [row_map.get(i, "") for i in range(max_col)]
                 grid.append(row)
+                formula_rows.append(row_formulas)
         if not grid:
             raise ValueError("empty_table")
+        header_len = len(grid[0])
+        wide_rows = 0
+        for row in grid[1:]:
+            if len(row) > header_len and any(c.strip() for c in row[header_len:]):
+                wide_rows += 1
         for row in grid:
             if len(row) < max_col:
                 row.extend("" for _ in range(max_col - len(row)))
@@ -350,9 +444,24 @@ def _parse_xlsx(raw: bytes, sheet_name: str = "") -> TableData:
         joined = "\n".join("\t".join(r) for r in grid)
         if has_secret(joined):
             raise RejectedArguments
+        f_counts = [0] * max_col
+        mf_counts = [0] * max_col
+        for fmap in formula_rows[1:]:
+            for c_idx, missing_val in fmap.items():
+                if c_idx < max_col:
+                    f_counts[c_idx] += 1
+                    if missing_val:
+                        mf_counts[c_idx] += 1
         sheet_list = ", ".join(s[0] for s in sheets)
         return _normalize_table(
-            grid[0], grid[1:], f"формат: XLSX · лист: {chosen_name} (листы: {sheet_list})"
+            grid[0],
+            grid[1:],
+            f"формат: XLSX · лист: {chosen_name} (листы: {sheet_list})",
+            rows_truncated=rows_truncated,
+            cols_truncated=cols_truncated,
+            wide_rows=wide_rows,
+            formula_cols=tuple(f_counts),
+            missing_formula_cols=tuple(mf_counts),
         )
 
 
@@ -366,15 +475,71 @@ def _render_md_table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) 
     return "\n".join([head, sep, *body])
 
 
-def _resolve_column(headers: tuple[str, ...], name: str) -> int | None:
+def _resolve_column(table: TableData, name: str) -> tuple[int | None, str]:
     target = name.strip().casefold()
-    for idx, col in enumerate(headers):
+    raw = table.raw_headers or table.headers
+    raw_matches = [idx for idx, col in enumerate(raw) if col.casefold() == target]
+    if len(raw_matches) > 1:
+        names = ", ".join(raw[i] for i in raw_matches)
+        return None, (
+            f"Неоднозначное имя колонки «{name.strip()}»: совпадает с несколькими заголовками "
+            f"({names}). Устраните дубли заголовков."
+        )
+    if len(raw_matches) == 1:
+        return raw_matches[0], ""
+    for idx, col in enumerate(table.headers):
         if col.casefold() == target:
-            return idx
-    return None
+            return idx, ""
+    return None, f"Колонка «{name.strip()}» не найдена. Доступны: {', '.join(table.headers)}"
 
 
-def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]]]:
+def _table_warnings(table: TableData) -> list[str]:
+    notes: list[str] = []
+    if table.rows_truncated:
+        notes.append(f"таблица превышает лимит {MAX_TABLE_ROWS} строк (загружена часть строк)")
+    if table.cols_truncated:
+        notes.append(f"таблица превышает лимит {MAX_TABLE_COLS} колонок (загружена часть колонок)")
+    if table.wide_rows:
+        notes.append(f"обнаружены строки шире заголовка: {table.wide_rows}")
+    total_f = sum(table.formula_cols)
+    missing_f = sum(table.missing_formula_cols)
+    if total_f:
+        msg = f"формул XLSX: {total_f} (использованы кэшированные значения <v>)"
+        if missing_f:
+            msg += f", без сохранённого значения: {missing_f}"
+        notes.append(msg)
+    return notes
+
+
+def _check_formula_columns(table: TableData, indices: Sequence[int]) -> tuple[str | None, str]:
+    seen: list[int] = []
+    for idx in indices:
+        if idx not in seen:
+            seen.append(idx)
+    missing_parts: list[str] = []
+    cached_parts: list[str] = []
+    for idx in seen:
+        name = table.headers[idx]
+        if idx < len(table.missing_formula_cols) and table.missing_formula_cols[idx]:
+            missing_parts.append(f"«{name}» ({table.missing_formula_cols[idx]})")
+        elif idx < len(table.formula_cols) and table.formula_cols[idx]:
+            cached_parts.append(f"«{name}» ({table.formula_cols[idx]})")
+    if missing_parts:
+        return (
+            f"В задействованных колонках есть формулы XLSX без сохранённого результата (<v>): "
+            f"{', '.join(missing_parts)}. Пересчитайте и сохраните файл перед точным расчётом.",
+            "",
+        )
+    if cached_parts:
+        return (
+            None,
+            f"\nВнимание: формулы XLSX в колонках {', '.join(cached_parts)} "
+            "(использованы кэшированные значения <v>).",
+        )
+    return None, ""
+
+
+def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], bool]:
     stripped = raw_data.strip()
     if stripped.startswith("["):
         try:
@@ -389,14 +554,31 @@ def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]]]:
                         skey = str(key)
                         if skey not in headers:
                             headers.append(skey)
+                if len(headers) > MAX_TABLE_COLS:
+                    raise ValueError("payload_cols_limit")
+                if len(parsed) > MAX_TABLE_ROWS:
+                    raise ValueError("payload_rows_limit")
                 rows = [[str(item.get(h, "")) for h in headers] for item in parsed]
-                return headers, rows
+                return headers, rows, True
             if all(isinstance(item, list) for item in parsed):
                 headers = [str(c) for c in parsed[0]]
-                rows = [[str(c) for c in row] for row in parsed[1:]]
-                return headers, rows
+                body = parsed[1:]
+                if len(headers) > MAX_TABLE_COLS:
+                    raise ValueError("payload_cols_limit")
+                if len(body) > MAX_TABLE_ROWS:
+                    raise ValueError("payload_rows_limit")
+                if any(len(row) > len(headers) for row in body):
+                    raise ValueError("payload_wide_rows")
+                rows = [[str(c) for c in row] for row in body]
+                return headers, rows, False
     table = _parse_csv(stripped)
-    return list(table.headers), [list(r) for r in table.rows]
+    if table.rows_truncated:
+        raise ValueError("payload_rows_limit")
+    if table.cols_truncated:
+        raise ValueError("payload_cols_limit")
+    if table.wide_rows:
+        raise ValueError("payload_wide_rows")
+    return list(table.headers), [list(r) for r in table.rows], False
 
 
 class Tables:
@@ -454,27 +636,28 @@ class Tables:
         except InvalidArguments:
             raise
         except (FileNotFoundError, IsADirectoryError, ValueError) as exc:
-            return self._format_load_error(exc)
+            return ActionError(self._format_load_error(exc))
         col_indices = list(range(len(table.headers)))
         if cols_arg:
             col_indices = []
             for name in cols_arg.split(","):
                 if not name.strip():
                     continue
-                idx = _resolve_column(table.headers, name)
+                idx, err = _resolve_column(table, name)
                 if idx is None:
-                    return (
-                        f"Колонка «{name.strip()}» не найдена. Доступны: {', '.join(table.headers)}"
-                    )
+                    return ActionError(err)
                 col_indices.append(idx)
         chosen_headers = tuple(table.headers[i] for i in col_indices)
         sliced = [tuple(row[i] for i in col_indices) for row in table.rows[offset : offset + limit]]
         rendered = _render_md_table(chosen_headers, sliced)
         shown = f"показаны {offset + 1}–{offset + len(sliced)}" if sliced else "показано 0"
+        row_count_label = f">{MAX_TABLE_ROWS}" if table.rows_truncated else str(len(table.rows))
         header = (
-            f"Таблица: {rel} · {table.meta} · строк: {len(table.rows)} ({shown})\n"
+            f"Таблица: {rel} · {table.meta} · строк: {row_count_label} ({shown})\n"
             f"Колонки: {', '.join(table.headers)}"
         )
+        if warnings := _table_warnings(table):
+            header += "\nВнимание: " + "; ".join(warnings) + "."
         LOG.info("table_read", extra={"rows": len(sliced)})
         return self.workspace.wrap_data(header, rendered)
 
@@ -496,17 +679,68 @@ class Tables:
         except InvalidArguments:
             raise
         except (FileNotFoundError, IsADirectoryError, ValueError) as exc:
-            return self._format_load_error(exc)
+            return ActionError(self._format_load_error(exc))
+
+        if table.rows_truncated or table.cols_truncated or table.wide_rows:
+            reasons: list[str] = []
+            if table.rows_truncated:
+                reasons.append(f"превышен лимит {MAX_TABLE_ROWS} строк")
+            if table.cols_truncated:
+                reasons.append(f"превышен лимит {MAX_TABLE_COLS} колонок")
+            if table.wide_rows:
+                reasons.append(f"строк шире заголовка: {table.wide_rows}")
+            return ActionError(
+                f"Полная агрегация {rel} остановлена ({'; '.join(reasons)}). "
+                "Уменьшите файл или исправьте структуру таблицы, чтобы не получить частичный итог."
+            )
 
         rows = list(table.rows)
+        involved_cols: list[int] = []
+        f_idx: int | None = None
         if (filter_op or filter_value) and not filter_col:
-            return f"Укажите filter_col для фильтрации. Доступны: {', '.join(table.headers)}"
+            return ActionError(
+                f"Укажите filter_col для фильтрации. Доступны: {', '.join(table.headers)}"
+            )
         if filter_col:
-            f_idx = _resolve_column(table.headers, filter_col)
+            f_idx, err = _resolve_column(table, filter_col)
             if f_idx is None:
-                return f"Колонка «{filter_col}» не найдена. Доступны: {', '.join(table.headers)}"
+                return ActionError(err)
             if not filter_value:
-                return f"Укажите filter_value для фильтрации по колонке «{table.headers[f_idx]}»."
+                return ActionError(
+                    f"Укажите filter_value для фильтрации по колонке «{table.headers[f_idx]}»."
+                )
+            involved_cols.append(f_idx)
+
+        a_idx: int | None = None
+        g_idx: int | None = None
+        s_idx: int | None = None
+        if group_by or agg_op:
+            op = agg_op or "count"
+            if op != "count":
+                if not agg_col:
+                    return ActionError(
+                        f"Для операции {op} укажите agg_col. Доступны: {', '.join(table.headers)}"
+                    )
+                a_idx, err = _resolve_column(table, agg_col)
+                if a_idx is None:
+                    return ActionError(err)
+                involved_cols.append(a_idx)
+            if group_by:
+                g_idx, err = _resolve_column(table, group_by)
+                if g_idx is None:
+                    return ActionError(err)
+                involved_cols.append(g_idx)
+        elif sort_by:
+            s_idx, err = _resolve_column(table, sort_by)
+            if s_idx is None:
+                return ActionError(err)
+            involved_cols.append(s_idx)
+
+        formula_err, formula_note = _check_formula_columns(table, involved_cols)
+        if formula_err is not None:
+            return ActionError(formula_err)
+
+        if f_idx is not None:
             op = filter_op or "eq"
             target_dec = parse_decimal(filter_value)
             filtered: list[tuple[str, ...]] = []
@@ -539,26 +773,48 @@ class Tables:
 
         if group_by or agg_op:
             op = agg_op or "count"
-            a_idx: int | None = None
-            if op != "count":
-                if not agg_col:
-                    return (
-                        f"Для операции {op} укажите agg_col. Доступны: {', '.join(table.headers)}"
+            if a_idx is not None and op in {"sum", "avg", "min", "max"}:
+                # Validate unit compatibility across the entire aggregated column before summing.
+                all_units: set[str] = set()
+                for row in rows:
+                    raw_cell = row[a_idx].strip()
+                    if not raw_cell:
+                        continue
+                    dec_val, unit = parse_numeric(raw_cell)
+                    if dec_val is not None:
+                        all_units.add(unit)
+                if len(all_units) > 1:
+                    labels = ", ".join(u or "без валюты" for u in sorted(all_units))
+                    return ActionError(
+                        f"Несовместимые валюты/единицы в колонке «{table.headers[a_idx]}»: "
+                        f"{labels}. Приведите значения к одной единице перед расчётом."
                     )
-                a_idx = _resolve_column(table.headers, agg_col)
-                if a_idx is None:
-                    return f"Колонка «{agg_col}» не найдена. Доступны: {', '.join(table.headers)}"
 
-            def compute(bucket: list[tuple[str, ...]]) -> tuple[Decimal | int | None, str]:
+            def compute(
+                bucket: list[tuple[str, ...]],
+            ) -> tuple[Decimal | int | None, str, int, int, int]:
                 if op == "count":
-                    return len(bucket), str(len(bucket))
+                    return len(bucket), str(len(bucket)), len(bucket), 0, 0
                 assert a_idx is not None
                 if op == "distinct":
-                    cnt = len({r[a_idx] for r in bucket if r[a_idx] != ""})
-                    return cnt, str(cnt)
-                nums = [d for r in bucket if (d := parse_decimal(r[a_idx])) is not None]
+                    non_empty = [r[a_idx] for r in bucket if r[a_idx] != ""]
+                    cnt = len(set(non_empty))
+                    return cnt, str(cnt), len(non_empty), len(bucket) - len(non_empty), 0
+                nums: list[Decimal] = []
+                blanks = 0
+                invalids = 0
+                for row in bucket:
+                    raw_cell = row[a_idx].strip()
+                    if not raw_cell:
+                        blanks += 1
+                        continue
+                    dec_val, _ = parse_numeric(raw_cell)
+                    if dec_val is None:
+                        invalids += 1
+                    else:
+                        nums.append(dec_val)
                 if not nums:
-                    return None, "—"
+                    return None, "—", 0, blanks, invalids
                 if op == "sum":
                     val = sum(nums, Decimal(0))
                 elif op == "avg":
@@ -567,56 +823,77 @@ class Tables:
                     val = min(nums)
                 else:
                     val = max(nums)
-                return val, _format_decimal(val)
+                return val, _format_decimal(val), len(nums), blanks, invalids
 
-            if group_by:
-                g_idx = _resolve_column(table.headers, group_by)
-                if g_idx is None:
-                    return f"Колонка «{group_by}» не найдена. Доступны: {', '.join(table.headers)}"
+            if g_idx is not None:
                 groups: dict[str, list[tuple[str, ...]]] = {}
                 for row in rows:
                     key = row[g_idx] or "(пусто)"
                     groups.setdefault(key, []).append(row)
                 val_col = f"{op}({table.headers[a_idx]})" if a_idx is not None else "count"
-                computed: list[tuple[str, Decimal | int | None, str, int]] = []
+                computed: list[tuple[str, Decimal | int | None, str, int, int]] = []
+                tot_valid = tot_blank = tot_invalid = 0
                 for key, bucket in groups.items():
-                    num_val, str_val = compute(bucket)
-                    computed.append((key, num_val, str_val, len(bucket)))
+                    num_val, str_val, v_cnt, b_cnt, inv_cnt = compute(bucket)
+                    tot_valid += v_cnt
+                    tot_blank += b_cnt
+                    tot_invalid += inv_cnt
+                    computed.append((key, num_val, str_val, v_cnt, len(bucket)))
                 sort_by_key = sort_by.casefold() == table.headers[g_idx].casefold()
                 if sort_by_key:
                     computed.sort(key=lambda item: item[0].casefold(), reverse=descending)
                 else:
-                    valid = [item for item in computed if item[1] is not None]
-                    missing = [item for item in computed if item[1] is None]
-                    valid.sort(
+                    valid_items = [item for item in computed if item[1] is not None]
+                    missing_items = [item for item in computed if item[1] is None]
+                    valid_items.sort(
                         key=lambda item: Decimal(item[1]) if item[1] is not None else Decimal(0),
                         reverse=descending,
                     )
-                    computed = valid + missing
-                out_rows = [(k, s, str(cnt)) for k, _, s, cnt in computed[:limit]]
+                    computed = valid_items + missing_items
+                out_rows = [
+                    (k, s, str(cnt) if v_cnt == cnt else f"{v_cnt}/{cnt}")
+                    for k, _, s, v_cnt, cnt in computed[:limit]
+                ]
                 rendered = _render_md_table((table.headers[g_idx], val_col, "строк"), out_rows)
                 LOG.info("table_aggregated", extra={"rows": len(out_rows)})
+                quality_note = ""
+                if op in {"sum", "avg", "min", "max"} and (tot_blank or tot_invalid):
+                    quality_note = (
+                        f"\nРаспознано чисел: {tot_valid} · пустых: {tot_blank} · "
+                        f"нечисловых (пропущено): {tot_invalid}"
+                    )
                 return self.workspace.wrap_data(
-                    f"Агрегация: {rel} · строк после фильтра: {len(rows)} · групп: {len(groups)}",
+                    f"Агрегация: {rel} · строк после фильтра: {len(rows)} · групп: {len(groups)}"
+                    + quality_note
+                    + formula_note,
                     rendered,
                 )
 
-            _, str_val = compute(rows)
+            _, str_val, v_cnt, b_cnt, inv_cnt = compute(rows)
             label = f"{op}({table.headers[a_idx]})" if a_idx is not None else "count"
-            rendered = _render_md_table(
-                ("показатель", "значение", "строк"), [(label, str_val, str(len(rows)))]
+            count_cell = (
+                str(len(rows))
+                if (op not in {"sum", "avg", "min", "max"} or v_cnt == len(rows))
+                else f"{v_cnt} из {len(rows)}"
             )
+            rendered = _render_md_table(
+                ("показатель", "значение", "строк"), [(label, str_val, count_cell)]
+            )
+            quality_note = ""
+            if op in {"sum", "avg", "min", "max"} and (b_cnt or inv_cnt):
+                quality_note = (
+                    f"\nРаспознано чисел: {v_cnt} · пустых: {b_cnt} · "
+                    f"нечисловых (пропущено): {inv_cnt}"
+                )
             LOG.info("table_aggregated", extra={"rows": 1})
             return self.workspace.wrap_data(
-                f"Итог по таблице {rel} (отфильтровано строк: {len(rows)} из {len(table.rows)})",
+                f"Итог по таблице {rel} (отфильтровано строк: {len(rows)} из {len(table.rows)})"
+                + quality_note
+                + formula_note,
                 rendered,
             )
 
-        if sort_by:
-            s_idx = _resolve_column(table.headers, sort_by)
-            if s_idx is None:
-                return f"Колонка «{sort_by}» не найдена. Доступны: {', '.join(table.headers)}"
-
+        if s_idx is not None:
             numeric = [r for r in rows if parse_decimal(r[s_idx]) is not None]
             textual = [r for r in rows if parse_decimal(r[s_idx]) is None]
             numeric.sort(
@@ -630,7 +907,8 @@ class Tables:
         rendered = _render_md_table(table.headers, out)
         LOG.info("table_aggregated", extra={"rows": len(out)})
         return self.workspace.wrap_data(
-            f"Выборка из {rel} (подходит строк: {len(rows)}, показано: {len(out)})", rendered
+            f"Выборка из {rel} (подходит строк: {len(rows)}, показано: {len(out)})" + formula_note,
+            rendered,
         )
 
     def table_write(self, args: Arguments, timeout: float) -> str:
@@ -642,13 +920,31 @@ class Tables:
         if not fmt:
             fmt = {".csv": "csv", ".tsv": "tsv", ".md": "md"}.get(suffix, "")
         if fmt not in {"csv", "tsv", "md"}:
-            return "Поддерживается запись таблиц только в форматах csv, tsv и md."
+            return ActionError("Поддерживается запись таблиц только в форматах csv, tsv и md.")
         if suffix not in {".csv", ".tsv", ".md"}:
-            return "Расширение файла должно быть .csv, .tsv или .md."
+            return ActionError("Расширение файла должно быть .csv, .tsv или .md.")
         try:
-            headers, rows = _parse_write_payload(raw_data)
-        except ValueError:
-            return "Не удалось разобрать data (передайте JSON-массив строк/объектов или CSV)."
+            headers, rows, named = _parse_write_payload(raw_data)
+        except ValueError as exc:
+            code = str(exc)
+            if code == "payload_rows_limit":
+                return ActionError(
+                    f"Данные превышают лимит {MAX_TABLE_ROWS} строк; запись отклонена, "
+                    "чтобы избежать потери данных."
+                )
+            if code == "payload_cols_limit":
+                return ActionError(
+                    f"Данные превышают лимит {MAX_TABLE_COLS} колонок; запись отклонена, "
+                    "чтобы избежать потери данных."
+                )
+            if code == "payload_wide_rows":
+                return ActionError(
+                    "В переданных данных есть строки шире заголовка; запись отклонена, "
+                    "чтобы не потерять лишние значения."
+                )
+            return ActionError(
+                "Не удалось разобрать data (передайте JSON-массив строк/объектов или CSV)."
+            )
         if not headers or len(headers) > MAX_TABLE_COLS or len(rows) > MAX_TABLE_ROWS:
             raise InvalidArguments
         if fmt == "md":
@@ -656,9 +952,61 @@ class Tables:
             content = _render_md_table(norm.headers, list(norm.rows)) + "\n"
         else:
             delimiter = "\t" if fmt == "tsv" else ","
+            write_header = True
+            if mode == "append":
+                try:
+                    fallbacks = ("cp1251",) if suffix in {".csv", ".tsv"} else ()
+                    _, existing_text = self.workspace.read_text(
+                        raw_path, max_bytes=MAX_CSV_BYTES, fallback_encodings=fallbacks
+                    )
+                except FileNotFoundError:
+                    existing_text = ""
+                except InvalidArguments:
+                    raise
+                except (IsADirectoryError, ValueError):
+                    return ActionError("Не удалось прочитать схему существующего файла таблицы.")
+                if existing_text.strip():
+                    try:
+                        existing = _parse_csv(
+                            existing_text, delimiter="\t" if fmt == "tsv" else None
+                        )
+                    except ValueError:
+                        return ActionError("Не удалось разобрать схему существующего файла.")
+                    existing_raw = existing.raw_headers or existing.headers
+                    if len({h.casefold() for h in existing_raw}) != len(existing_raw):
+                        return ActionError(
+                            "В существующей таблице есть дублирующиеся заголовки; append отклонён."
+                        )
+                    existing_map = {h.casefold(): i for i, h in enumerate(existing.headers)}
+                    incoming_keys = [h.strip().casefold() for h in headers]
+                    if len(set(incoming_keys)) != len(incoming_keys):
+                        return ActionError("В добавляемых данных есть дублирующиеся колонки.")
+                    unknown = [h for h in headers if h.strip().casefold() not in existing_map]
+                    if unknown:
+                        return ActionError(
+                            f"Несовместимая схема для append (лишние колонки: "
+                            f"{', '.join(unknown)}; ожидаются: {', '.join(existing.headers)})."
+                        )
+                    if not named and len(incoming_keys) != len(existing.headers):
+                        return ActionError(
+                            f"Число колонок для append ({len(incoming_keys)}) не совпадает "
+                            f"с файлом ({', '.join(existing.headers)})."
+                        )
+                    col_order = [existing_map[k] for k in incoming_keys]
+                    aligned_rows: list[list[str]] = []
+                    for row in rows:
+                        aligned = [""] * len(existing.headers)
+                        for src_i, dst_i in enumerate(col_order):
+                            if src_i < len(row):
+                                aligned[dst_i] = row[src_i]
+                        aligned_rows.append(aligned)
+                    headers = list(existing.headers)
+                    rows = aligned_rows
+                    delimiter = existing.delimiter
+                    write_header = False
             buf = io.StringIO()
             writer = csv.writer(buf, delimiter=delimiter, lineterminator="\n")
-            if mode != "append":
+            if write_header:
                 writer.writerow([sanitize_csv_cell(h) for h in headers])
             for row in rows:
                 padded = list(row[: len(headers)])
@@ -674,9 +1022,9 @@ class Tables:
         except InvalidArguments:
             raise
         except FileExistsError:
-            return "Файл уже существует. Укажите mode='overwrite' или mode='append'."
+            return ActionError("Файл уже существует. Укажите mode='overwrite' или mode='append'.")
         except ValueError:
-            return "Размер таблицы превышает допустимый лимит записи."
+            return ActionError("Размер таблицы превышает допустимый лимит записи.")
         LOG.info("table_written", extra={"rows": len(rows)})
         return (
             f"Записана таблица {rel} (строк: {len(rows)}, колонок: {len(headers)}, {size} B). "

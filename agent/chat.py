@@ -1,5 +1,6 @@
 """Interactive terminal session backed by agent.toml and models.toml."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -140,14 +141,36 @@ def _web_ready() -> bool:
     return True
 
 
-class _PrivateFileHistory(PromptHistory):
-    """Profile-scoped persistent prompt history (0600, symlink-safe, secret-filtered)."""
+_SENSITIVE_HISTORY_CMDS = frozenset({"/remember", "/edit", "/cite", "/private"})
 
-    def __init__(self, path: Path) -> None:
+
+def _is_sensitive_history_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    head = stripped.split(None, 1)[0].casefold().rstrip(":,")
+    return head in _SENSITIVE_HISTORY_CMDS or head == "запомни"
+
+
+class _PrivateFileHistory(PromptHistory):
+    """Profile-scoped persistent prompt history (0600, symlink-safe, secret/private-filtered)."""
+
+    def __init__(self, path: Path, *, enabled: Callable[[], bool] | None = None) -> None:
         self.path = path
+        self._enabled = enabled
         super().__init__()
 
-    def load_history_strings(self) -> list[str]:
+    def _can_persist(self) -> bool:
+        return True if self._enabled is None else bool(self._enabled())
+
+    def append_string(self, string: str) -> None:
+        if not self._can_persist():
+            return
+        if _is_sensitive_history_line(string) or has_secret(string):
+            return
+        super().append_string(string)
+
+    def _read_entries(self) -> list[str]:
         if self.path.is_symlink() or not self.path.exists():
             return []
         try:
@@ -156,75 +179,155 @@ class _PrivateFileHistory(PromptHistory):
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return []
-                raw = os.read(fd, _MAX_HISTORY_BYTES + 1)
+                raw = os.read(fd, _MAX_HISTORY_BYTES * 2)
             finally:
                 os.close(fd)
-            entries: list[str] = []
-            for line in raw.decode("utf-8", errors="ignore").splitlines():
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(value, str) and value.strip() and not has_secret(value):
-                    entries.append(value)
-            # prompt_toolkit expects most-recent-first from load_history_strings().
-            return list(reversed(entries[-_MAX_HISTORY_ENTRIES:]))
         except OSError:
             return []
+        entries: list[str] = []
+        for line in raw.decode("utf-8", errors="ignore").splitlines():
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(value, str)
+                and value.strip()
+                and not _is_sensitive_history_line(value)
+                and not has_secret(value)
+            ):
+                entries.append(value)
+        return entries
+
+    def load_history_strings(self) -> list[str]:
+        # prompt_toolkit expects most-recent-first from load_history_strings().
+        return list(reversed(self._read_entries()[-_MAX_HISTORY_ENTRIES:]))
+
+    def _rewrite_rotated(self, entries: list[str]) -> None:
+        kept: list[bytes] = []
+        total = 0
+        for item in reversed(entries[-_MAX_HISTORY_ENTRIES:]):
+            encoded = (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+            if total + len(encoded) > _MAX_HISTORY_BYTES:
+                break
+            kept.append(encoded)
+            total += len(encoded)
+        kept.reverse()
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}")
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.writelines(kept)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            os.replace(tmp_path, self.path)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
 
     def store_string(self, string: str) -> None:
         cleaned = string.strip()
-        if not cleaned or len(cleaned) > 2000 or has_secret(cleaned):
+        if (
+            not self._can_persist()
+            or not cleaned
+            or len(cleaned) > 2000
+            or _is_sensitive_history_line(cleaned)
+            or has_secret(cleaned)
+        ):
             return
         try:
             if self.path.is_symlink():
                 return
+            line = (json.dumps(cleaned, ensure_ascii=False) + "\n").encode("utf-8")
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            need_rotate = False
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return
                 if stat.S_IMODE(info.st_mode) != 0o600:
                     os.fchmod(fd, 0o600)
-                if info.st_size < _MAX_HISTORY_BYTES:
-                    line = (json.dumps(cleaned, ensure_ascii=False) + "\n").encode("utf-8")
+                if info.st_size + len(line) <= _MAX_HISTORY_BYTES:
                     os.write(fd, line)
+                else:
+                    need_rotate = True
             finally:
                 os.close(fd)
+            if need_rotate:
+                entries = self._read_entries()
+                entries.append(cleaned)
+                self._rewrite_rotated(entries)
         except OSError:
             return
 
 
-def _build_history(profile_id: str, *, persistent: bool) -> PromptHistory:
+def _build_history(
+    profile_id: str, *, persistent: bool, enabled: Callable[[], bool] | None = None
+) -> PromptHistory:
     if not persistent:
         return InMemoryHistory()
     try:
-        return _PrivateFileHistory(profile_path(profile_id) / "history.jsonl")
+        return _PrivateFileHistory(profile_path(profile_id) / "history.jsonl", enabled=enabled)
     except (OSError, MemoryErrorLocal):
         return InMemoryHistory()
 
 
-def format_approval_preview(call: ToolCall) -> FormattedText:
+def _clip_line(line: str, limit: int = 120) -> tuple[str, bool]:
+    if len(line) <= limit:
+        return line, False
+    return f"{line[:limit]}… (+{len(line) - limit} симв.)", True
+
+
+def _payload_digest(call: ToolCall) -> str:
+    encoded = json.dumps(
+        dict(call.arguments), ensure_ascii=False, sort_keys=True, default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:8]
+
+
+def format_approval_preview(
+    call: ToolCall, *, detail: str = "", full: bool = False
+) -> FormattedText:
     """Build a human-readable, safe preview for tool confirmation prompts."""
     args = call.arguments
     name = call.name
     frags: list[tuple[str, str]] = [("bold #e0af68", f"  Подтверждение · {name}")]
+    truncated = False
 
     if name == "file_patch":
         path = safe(str(args.get("path", "")))
         old_lines = safe(str(args.get("old_text", ""))).splitlines()
         new_lines = safe(str(args.get("new_text", ""))).splitlines()
         frags.append(("bold", f"  {path}"))
-        for line in old_lines[:8]:
+        shown_old = old_lines if full else old_lines[:8]
+        for line in shown_old:
+            shown, clipped = (line, False) if full else _clip_line(line)
+            truncated = truncated or clipped
             frags.append(("", "\n"))
-            frags.append(("#f7768e", f"    - {line[:120]}"))
-        if len(old_lines) > 8:
+            frags.append(("#f7768e", f"    - {shown}"))
+        if not full and len(old_lines) > 8:
+            truncated = True
             frags.append(("#6f8b99", f"\n    … (+{len(old_lines) - 8} уд. строк)"))
-        for line in new_lines[:8]:
+        shown_new = new_lines if full else new_lines[:8]
+        for line in shown_new:
+            shown, clipped = (line, False) if full else _clip_line(line)
+            truncated = truncated or clipped
             frags.append(("", "\n"))
-            frags.append(("#9ece6a", f"    + {line[:120]}"))
-        if len(new_lines) > 8:
+            frags.append(("#9ece6a", f"    + {shown}"))
+        if not full and len(new_lines) > 8:
+            truncated = True
             frags.append(("#6f8b99", f"\n    … (+{len(new_lines) - 8} доб. строк)"))
+        if truncated:
+            frags.append(
+                (
+                    "italic #6f8b99",
+                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
+                )
+            )
         return FormattedText(frags)
 
     if name == "file_write":
@@ -238,12 +341,23 @@ def format_approval_preview(call: ToolCall) -> FormattedText:
         size = len(content.encode("utf-8"))
         frags.append(("bold", f"  {path}"))
         frags.append(("#6f8b99", f"  ({mode_ru} · {size} B · строк: {len(lines)})"))
-        for line in lines[:8]:
+        shown_lines = lines if full else lines[:8]
+        for line in shown_lines:
+            shown, clipped = (line, False) if full else _clip_line(line)
+            truncated = truncated or clipped
             frags.append(("", "\n"))
             frags.append(("#3b5563", "    │ "))
-            frags.append(("#b1d6d4", line[:120]))
-        if len(lines) > 8:
+            frags.append(("#b1d6d4", shown))
+        if not full and len(lines) > 8:
+            truncated = True
             frags.append(("#6f8b99", f"\n    … (+{len(lines) - 8} строк)"))
+        if truncated:
+            frags.append(
+                (
+                    "italic #6f8b99",
+                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
+                )
+            )
         return FormattedText(frags)
 
     if name == "table_write":
@@ -256,30 +370,61 @@ def format_approval_preview(call: ToolCall) -> FormattedText:
         lines = raw_data.splitlines()
         frags.append(("bold", f"  {path}"))
         frags.append(("#6f8b99", f"  ({mode_ru} · {len(raw_data.encode('utf-8'))} B)"))
-        for line in lines[:6]:
+        shown_lines = lines if full else lines[:6]
+        for line in shown_lines:
+            shown, clipped = (line, False) if full else _clip_line(line)
+            truncated = truncated or clipped
             frags.append(("", "\n"))
             frags.append(("#3b5563", "    │ "))
-            frags.append(("#b1d6d4", line[:120]))
-        if len(lines) > 6:
+            frags.append(("#b1d6d4", shown))
+        if not full and len(lines) > 6:
+            truncated = True
             frags.append(("#6f8b99", f"\n    … (+{len(lines) - 6} строк)"))
+        if truncated:
+            frags.append(
+                (
+                    "italic #6f8b99",
+                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
+                )
+            )
+        return FormattedText(frags)
+
+    if name == "task_delete":
+        task_id = safe(str(args.get("task_id", "")))
+        frags.append(("bold", f"  {task_id}"))
+        if detail:
+            frags.append(("", f"  «{safe(detail)}»"))
         return FormattedText(frags)
 
     if name == "web_search":
-        query = safe(str(args.get("query", "")))[:200]
+        query = safe(str(args.get("query", "")))
         frags.append(("", f"  «{query}»"))
         return FormattedText(frags)
 
     if name == "web_extract":
-        source = safe(str(args.get("source", "")))[:200]
+        source = safe(str(args.get("source", "")))
         frags.append(("", f"  {source}"))
         return FormattedText(frags)
 
-    parts = [f"{k}={safe(str(v))[:100]}" for k, v in args.items()]
+    parts: list[str] = []
+    for k, v in args.items():
+        raw_v = safe(str(v))
+        shown, clipped = (raw_v, False) if full else _clip_line(raw_v, 100)
+        truncated = truncated or clipped
+        parts.append(f"{k}={shown}")
     summary = ", ".join(parts)
-    if len(summary) > 300:
-        summary = summary[:300] + "…"
+    if not full and len(summary) > 300:
+        truncated = True
+        summary = f"{summary[:300]}… (+{len(summary) - 300} симв.)"
     if summary:
         frags.append(("", f"  {summary}"))
+    if truncated:
+        frags.append(
+            (
+                "italic #6f8b99",
+                f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
+            )
+        )
     return FormattedText(frags)
 
 
@@ -334,6 +479,7 @@ class _ChatView:
         self._wait_thread: threading.Thread | None = None
         self._wait_started = 0.0
         self._hidden_thought_chars = 0
+        self.completed_mutations: list[str] = []
         self.confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
 
     def reset_turn(self) -> None:
@@ -342,6 +488,7 @@ class _ChatView:
         self.thinking = False
         self.had_intermediate = False
         self._hidden_thought_chars = 0
+        self.completed_mutations.clear()
 
     def start_wait(self) -> None:
         if not (self.tty and self.cloud):
@@ -421,7 +568,7 @@ class _ChatView:
         print(cleaned, end="", flush=True)
         self.writing = True
 
-    def show_tool(self, call: ToolCall, millis: float) -> None:
+    def show_tool(self, call: ToolCall, millis: float, *, error: bool = False) -> None:
         self.clear_wait()
         self.end_thinking()
         if self.writing:
@@ -438,8 +585,17 @@ class _ChatView:
             detail = " " + safe(str(call.arguments["path"]))[:60]
         elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:
             detail = " " + safe(str(call.arguments["task_id"]))
-        line_text = f"  ✓ {name}{detail}  {millis:.1f} ms"
-        print(f"\033[2m{line_text}\033[0m" if self.tty else line_text, flush=True)
+        if not error:
+            spec = next((t for t in self.session.tools if t.name == call.name), None)
+            if spec and spec.mutating:
+                self.completed_mutations.append(f"{name}{detail}")
+        mark = "✗" if error else "✓"
+        line_text = f"  {mark} {name}{detail}  {millis:.1f} ms"
+        if self.tty:
+            ansi = "\033[31m" if error else "\033[2m"
+            print(f"{ansi}{line_text}\033[0m", flush=True)
+        else:
+            print(line_text, flush=True)
 
     def approve(self, call: ToolCall) -> bool | Deny:
         self.clear_wait()
@@ -447,26 +603,45 @@ class _ChatView:
         if self.writing:
             print()
             self.writing = False
-        preview = format_approval_preview(call)
-        if self.tty:
-            print_formatted_text(preview)
-        else:
-            print("".join(item[1] for item in preview))
-        try:
-            if self.confirm_prompt is not None:
-                answer = self.confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
+        detail = ""
+        if call.name == "task_delete":
+            tasks_cap = self.session.capabilities.get("tasks")
+            tasks_obj = getattr(tasks_cap, "tasks", None)
+            if tasks_obj is not None and "task_id" in call.arguments:
+                try:
+                    item = tasks_obj.get_item(str(call.arguments["task_id"]))
+                    if item is not None:
+                        detail = item.text
+                except (OSError, MemoryErrorLocal):
+                    pass
+        full = False
+        while True:
+            preview = format_approval_preview(call, detail=detail, full=full)
+            if self.tty:
+                print_formatted_text(preview)
             else:
-                answer = input("  Разрешить этот вызов? [да/Нет] ")
-        except EOFError:
-            return False
-        except UnicodeError:
-            return Deny("Некорректный ввод при подтверждении. Повторите запрос.", terminal=False)
-        except KeyboardInterrupt:
-            print()
-            raise
-        if answer.strip().casefold() in {"да", "д", "yes", "y"}:
-            return True
-        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+                print("".join(item[1] for item in preview))
+            try:
+                if self.confirm_prompt is not None:
+                    answer = self.confirm_prompt.prompt("  Разрешить этот вызов? [да/Нет] ")
+                else:
+                    answer = input("  Разрешить этот вызов? [да/Нет] ")
+            except EOFError:
+                return False
+            except UnicodeError:
+                return Deny(
+                    "Некорректный ввод при подтверждении. Повторите запрос.", terminal=False
+                )
+            except KeyboardInterrupt:
+                print()
+                raise
+            normalized = answer.strip().casefold()
+            if not full and normalized in {"полный", "п", "full", "show"}:
+                full = True
+                continue
+            if normalized in {"да", "д", "yes", "y"}:
+                return True
+            return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
 
     def render_answer(self, answer: str) -> None:
         if self.tty:
@@ -494,13 +669,13 @@ class _ChatView:
             def on_task_end(self, ctx: TaskContext, result: Result) -> None:
                 view.clear_wait()
                 cur = get_stats()
-                for response in (*ctx.child_responses, *ctx.responses):
+                for response in ctx.responses:
                     cur.record(response.usage)
                 cur.reasoning_chars += result.reasoning_chars
 
             def after_tool(self, ctx: TaskContext, observation: Observation) -> str:
                 if not ctx.cached:
-                    view.show_tool(observation.call, ctx.tool_ms)
+                    view.show_tool(observation.call, ctx.tool_ms, error=observation.error)
                 return observation.result
 
         return Display()
@@ -676,18 +851,28 @@ class _ChatApp:
             extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
         )
         print(f"Модель переключена: {self.model_badge} · {self.model_name}")
+        if self.session.history_size:
+            print(
+                "  Внимание: история текущего диалога будет передана новой модели (сбросить: /new)."
+            )
 
     def _handle_think(self, arg: str) -> None:
         mode = arg.casefold()
         if not mode:
             state = "включены (on)" if self.view.show_thinking else "скрыты (off)"
-            print(f"Рассуждения модели: {state}. Переключить: /think on или /think off")
+            print(
+                f"Показ рассуждений в терминале: {state} "
+                "(не влияет на генерацию модели). Переключить: /think on или /think off"
+            )
         elif mode in {"on", "вкл", "1", "true"}:
             self.view.show_thinking = True
-            print("Рассуждения модели: включены.")
+            print("Показ рассуждений в терминале: включён.")
         elif mode in {"off", "выкл", "0", "false"}:
             self.view.show_thinking = False
-            print("Рассуждения модели: скрыты.")
+            print(
+                "Показ рассуждений в терминале: скрыт "
+                "(расход токенов на рассуждения задаётся настройкой модели)."
+            )
         else:
             print("Используйте /think on или /think off.")
 
@@ -799,6 +984,11 @@ class _ChatApp:
             print()
         if result.answer is None:
             print(self.errors.get(result.status, self.errors.get("error", result.status)))
+            if self.view.completed_mutations:
+                print(
+                    "  Внимание: до сбоя уже выполнены изменения: "
+                    + ", ".join(self.view.completed_mutations)
+                )
         elif not self.view.writing:
             self.view.render_answer(result.answer)
         self._show_warning()
@@ -834,7 +1024,9 @@ class _ChatApp:
             self.provider = remote
 
         history = _build_history(
-            self.session.profile.profile_id, persistent=self.tty and not self.demo
+            self.session.profile.profile_id,
+            persistent=self.tty and not self.demo and self.session.profile.sessions,
+            enabled=lambda: bool(self.session.archive and self.session.archive.enabled),
         )
         prompt = (
             _make_prompt(

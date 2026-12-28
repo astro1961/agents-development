@@ -188,11 +188,12 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Тестовая задача", text)
         # Thoughts hidden by default (turn 1), shown only after /think on (turn 2).
         self.assertEqual(text.count("· мысли: шаг 1"), 1)
-        self.assertIn("Рассуждения модели: включены", text)
-        self.assertIn("Рассуждения модели: скрыты", text)
+        self.assertIn("Показ рассуждений в терминале: включён", text)
+        self.assertIn("Показ рассуждений в терминале: скрыт", text)
         self.assertIn("ответ от qwen-flash", text)
         self.assertIn("Проверьте ключ модели", text)
         self.assertIn("Модель переключена: nvidia", text)
+        self.assertIn("история текущего диалога будет передана новой модели", text)
         self.assertIn("nvidia ·", text)
         self.assertIn(".logs/agent.jsonl", text)
         # First provider closed on switch, second closed on /exit.
