@@ -87,7 +87,7 @@ class Transcript:
         return sum(message_cost(m) for m in self.to_messages())
 
     def append(self, message: Message) -> None:
-        self.messages.append(message)
+        self.messages.append(fold_file_repeats(message))
 
     def add_pair(self, question: str, answer: str) -> None:
         self.messages.append(Message("user", question))
@@ -171,9 +171,6 @@ class Transcript:
         if not limit:
             return
         size = self.size()
-        if size <= limit:
-            return
-        size -= fold_file_repeats(self.messages)
         while size > limit and self._fold_oldest():
             size = self.size()
         if size > limit:

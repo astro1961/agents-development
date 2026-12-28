@@ -15,6 +15,26 @@ from agent.tools import ToolCall, ToolSpec
 
 
 class ContextTests(unittest.TestCase):
+    def test_fold_only_successful_file_results_before_the_next_model_step(self) -> None:
+        value = "повторяемая строка " * 6
+        text = f"data\n<file_data>\n1: {value}\n2: {value}\n3: конец\n</file_data>"
+        msg = Message("tool", text, tool_name="file_read", tool_call_id="t1")
+        history = Transcript(Limits(history_chars=48000))
+        history.append(msg)
+        folded = history.messages[0]
+        self.assertIn(f"1–2 (одинаковые): {value}\n3: конец", folded.content)
+        self.assertEqual(folded.tool_call_id, "t1")
+        self.assertEqual(msg.content, text)
+        for untouched in (
+            folded,
+            replace(msg, role="user"),
+            replace(msg, error=True),
+            replace(msg, tool_name="web_extract"),
+            replace(msg, content=text.replace("</file_data>", "")),
+        ):
+            history.append(untouched)
+            self.assertIs(history.messages[-1], untouched)
+
     def test_second_pass_preserves_file_boundary_and_relevant_row(self) -> None:
         with TemporaryDirectory() as tmp:
             rows = [f"sample text {i}" for i in range(1, 101)]

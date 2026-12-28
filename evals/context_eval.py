@@ -36,6 +36,7 @@ class TurnMetrics:
     status: str
     answer_ok: bool
     tools_ok: bool
+    facts_visible: bool | None
     calls: int
     requested_calls: int
     request_chars: list[int]
@@ -45,7 +46,21 @@ class TurnMetrics:
 
     @property
     def passed(self) -> bool:
-        return self.status == "ok" and self.answer_ok and self.tools_ok
+        return (
+            self.status == "ok"
+            and self.answer_ok
+            and self.tools_ok
+            and self.facts_visible is not False
+        )
+
+
+def _visible_codes(request: Request) -> dict[int, str]:
+    return {
+        int(code[1]): code
+        for message in request.messages
+        if message.role in ("tool", "assistant")
+        for code in _CODE.findall(message.content)
+    }
 
 
 class _Replay:
@@ -60,12 +75,7 @@ class _Replay:
             return ToolCall("file_read", {"path": path})
         if not self.indices:
             return Answer("Готово")
-        visible = {
-            int(code[1]): code
-            for message in request.messages
-            if message.role in ("tool", "assistant")
-            for code in _CODE.findall(message.content)
-        }
+        visible = _visible_codes(request)
         return Answer(" ".join(visible.get(i, "?") for i in self.indices))
 
 
@@ -78,13 +88,19 @@ def _tokens(usage: dict[str, int]) -> int | None:
 
 
 class _Measured:
-    def __init__(self, provider: Provider) -> None:
+    def __init__(self, provider: Provider, recall: tuple[str, ...]) -> None:
         self.provider = provider
+        self.recall = recall
+        self.facts_visible: bool | None = None
         self.requested_calls = 0
         self.sizes: list[int] = []
         self.tokens: list[int | None] = []
 
     def complete(self, request: Request, *, timeout: float) -> Decision | ModelResponse:
+        # Check before any extra reads can hide a loss from the transcript.
+        if self.recall and not self.sizes:
+            visible = _visible_codes(request).values()
+            self.facts_visible = all(code in visible for code in self.recall)
         self.sizes.append(len(json.dumps(payload(request), ensure_ascii=False)))
         try:
             response = self.provider.complete(request, timeout=timeout)
@@ -140,7 +156,10 @@ def run_context(
             indices: tuple[int, ...],
             expected: tuple[str, ...],
         ) -> None:
-            measured = _Measured(provider if provider is not None else _Replay(paths, indices))
+            measured = _Measured(
+                provider if provider is not None else _Replay(paths, indices),
+                expected if not paths else (),
+            )
             reads: list[str] = []
 
             def observed(call: ToolCall, _ms: float, error: bool) -> None:
@@ -167,6 +186,7 @@ def run_context(
                     answer_ok,
                     sorted(reads) == sorted(paths)
                     and measured.requested_calls == result.tool_calls == len(paths),
+                    measured.facts_visible,
                     result.tool_calls,
                     measured.requested_calls,
                     measured.sizes,
@@ -261,6 +281,7 @@ def report_context(
         for r in records:
             print(
                 f"{r.name:14} {r.status:16} answer={r.answer_ok} tools={r.tools_ok} "
+                f"visible={r.facts_visible if r.facts_visible is not None else 'n/a'} "
                 f"calls={r.calls}/{r.requested_calls} ms={r.duration_ms} "
                 f"tokens={r.total_tokens if r.total_tokens is not None else 'n/a'} "
                 f"history={r.history_chars} requests={r.request_chars}"

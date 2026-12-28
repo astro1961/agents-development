@@ -77,16 +77,12 @@ def _fold_runs(text: str) -> str:
     return prefix + opening + "\n".join(out) + closing + suffix
 
 
-def fold_file_repeats(messages: list[Message]) -> int:
-    """Compact in place before losing any evidence. Return the exact character saving."""
-    saved = 0
-    for index, msg in enumerate(messages):
-        if msg.role == "tool" and msg.tool_name == "file_read" and not msg.error:
-            text = _fold_runs(msg.content)
-            if len(text) < len(msg.content):
-                messages[index] = replace(msg, content=text)
-                saved += len(msg.content) - len(text)
-    return saved
+def fold_file_repeats(msg: Message) -> Message:
+    """Encode a successful, already masked file read once, without any file I/O."""
+    if msg.role != "tool" or msg.tool_name != "file_read" or msg.error:
+        return msg
+    text = _fold_runs(msg.content)
+    return replace(msg, content=text) if len(text) < len(msg.content) else msg
 
 
 def _file_excerpt(
@@ -186,7 +182,10 @@ class Request:
         size = base_size + sum(message_cost(m) for m in msgs)
         if size <= limit:
             return self, size
-        size -= fold_file_repeats(msgs)
+        # Direct SDK requests can also contain reads outside a Transcript.
+        for index, msg in enumerate(msgs):
+            msgs[index] = fold_file_repeats(msg)
+            size -= len(msg.content) - len(msgs[index].content)
         question = next((m.content for m in reversed(msgs) if m.role == "user"), "")
 
         # 1. Compact older tool outputs (preserve the most recent tool message intact).
