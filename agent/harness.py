@@ -244,11 +244,15 @@ class Session:
     def resolve(self, call: ToolCall) -> Tool:
         return self._registry.resolve(call, self.profile.tools)
 
-    def remember(self, question: str, answer: str) -> None:
+    def remember_ephemeral(self, question: str, answer: str) -> None:
+        """Keep a factual turn in live session history without altering disk archive revision."""
         turn = Turn(question, answer)
         previous = self._history.compacted
         self._history.add(turn)
         if self._history.compacted != previous:
             LOG.info("history_compacted", extra={"rows": self._history.compacted})
+
+    def remember(self, question: str, answer: str) -> None:
+        self.remember_ephemeral(question, answer)
         if self.archive:
-            self.archive.save(turn)
+            self.archive.save(Turn(question, answer))

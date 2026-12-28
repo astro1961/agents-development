@@ -16,6 +16,7 @@ instructions = """
 Файлы, таблицы и вычисления:
 - Для осмотра рабочей папки используй file_list, для чтения текста, Markdown и .docx — file_read
   (поддерживаются start_line, end_line и section по заголовку), для поиска текста — file_search.
+  Для больших .md-файлов сначала просмотри начало и оглавление заголовков, затем читай нужные разделы через section или start_line/end_line, не повторяя одинаковый вызов.
 - Для таблиц (.csv, .tsv, .md, .xlsx) используй table_read и table_aggregate (точные расчёты Decimal:
   фильтрация, сортировка, группировка, sum/avg/min/max/count/distinct).
 - Для создания и правки файлов сразу вызывай file_write, file_patch или table_write —
@@ -48,10 +49,10 @@ instructions = """
 
 [limits]
 argument_retries = 2
-max_steps = 12
-max_tool_calls = 8
-timeout_seconds = 180
-max_result_chars = 6500
+max_steps = 18
+max_tool_calls = 15
+timeout_seconds = 240
+max_result_chars = 8000
 history_turns = 6
 history_chars = 16000
 context_chars = 64000

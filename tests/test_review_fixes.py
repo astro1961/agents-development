@@ -620,5 +620,95 @@ class Step3ChatSettingsAndCliTests(unittest.TestCase):
                 self.assertIn("режим навыков: off", (skill_out or "").casefold())
 
 
+class Step4NavigationLargeFilesAndWrapUpTests(unittest.TestCase):
+    def test_bfs_listing_surfaces_top_level_dirs_before_deep_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # First alphabetical dir has 100 deep files; Documents/ comes later alphabetically.
+            deep = work / "Apps" / "sub"
+            deep.mkdir(parents=True)
+            for i in range(100):
+                (deep / f"f{i:03d}.txt").write_text("x", encoding="utf-8")
+            docs = work / "Documents" / "agent-smith"
+            docs.mkdir(parents=True)
+            (docs / "docs.md").write_text("# Docs\n", encoding="utf-8")
+
+            ws = Workspace(work, 8000)
+            out = ws.file_list({"path": ".", "max_entries": 20}, 5.0)
+            self.assertIn("Documents/", out)
+            self.assertIn("Documents/agent-smith/", out)
+
+    def test_typo_and_missing_parent_return_action_error_with_suggestions(self) -> None:
+        from agent.tools import ActionError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "Documents" / "agent-smith").mkdir(parents=True)
+            (work / "Documents" / "agent-smith" / "docs.md").write_text("# Hi\n", encoding="utf-8")
+            ws = Workspace(work, 8000)
+
+            typo = ws.file_list({"path": "Socuments/agent-smith"}, 5.0)
+            self.assertIsInstance(typo, ActionError)
+            self.assertIn("Documents/", typo)
+
+            nested = ws.file_list({"path": "agent-smith"}, 5.0)
+            self.assertIsInstance(nested, ActionError)
+            self.assertIn("Documents/agent-smith/", nested)
+
+            missing_file = ws.file_read({"path": "Documents/agent-smith/dosc.md"}, 5.0)
+            self.assertIsInstance(missing_file, ActionError)
+            self.assertIn("docs.md", missing_file)
+
+    def test_large_markdown_200kb_and_code_expressions_read_cleanly(self) -> None:
+        from agent.storage import has_secret
+
+        for code_line in (
+            'if token == "--":',
+            "token = argv[idx]",
+            "token = active.set(execution)",
+            'SECRET = re.compile(r"abc")',
+            "num_token = m_ol.group(2)",
+            "token = None",
+        ):
+            self.assertFalse(has_secret(code_line), code_line)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            body = "# Big Doc\n## Section A\n" + ("if token == 'x':\n    token = argv[0]\n" * 6000)
+            (work / "large.md").write_text(body, encoding="utf-8")
+            self.assertGreater((work / "large.md").stat().st_size, 180_000)
+            ws = Workspace(work, 4000)
+            out = ws.file_read({"path": "large.md"}, 5.0)
+            self.assertIn("показаны строки 1–", out)
+            self.assertIn("Section A", out)
+
+    def test_last_step_forces_final_synthesis_and_interrupted_turn_is_remembered(self) -> None:
+        reader = Mock(return_value="found: alpha")
+        tool = Tool(ToolSpec("lookup", "Lookup", ("q",)), reader)
+
+        # 1. With max_steps=2 and observations present after step 1, step 2 becomes final_only.
+        profile = Profile("test", frozenset({"lookup"}), Limits(max_steps=2, max_tool_calls=5))
+        session = Session(profile, Registry(tool))
+        llm = _stub(
+            ToolCall("lookup", {"q": "a"}),
+            Answer("Итог по найденным данным: alpha."),
+        )
+        res = run_task("проверь a", session, llm)
+        self.assertEqual(res.status, "ok")
+        self.assertTrue(llm.complete.call_args_list[1].args[0].final_only)
+        self.assertIn("последний шаг", llm.complete.call_args_list[1].args[0].instructions)
+
+        # 2. On no_progress after tool calls, live session remembers interrupted turn context!
+        profile2 = Profile("test", frozenset({"lookup"}), Limits(max_steps=5, max_tool_calls=5))
+        session2 = Session(profile2, Registry(tool))
+        llm2 = _stub(ToolCall("lookup", {"q": "a"}), ToolCall("lookup", {"q": "a"}))
+        res2 = run_task("найди отчёт", session2, llm2)
+        self.assertEqual(res2.status, "no_progress")
+        self.assertEqual(session2.history_size, 1)
+        follow_req = session2.request("Так какой вывод?")
+        self.assertIn("найди отчёт", follow_req.history[0].question)
+        self.assertIn("no_progress", follow_req.history[0].answer)
+
+
 if __name__ == "__main__":
     unittest.main()

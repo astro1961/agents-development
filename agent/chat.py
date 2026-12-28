@@ -582,6 +582,22 @@ class _ChatView:
             name += " " + safe(str(call.arguments["name"]))
         elif name in {"web_search", "web_extract"} and self.session.web:
             detail = f" · источников: {len(self.session.web.sources)}"
+        elif name == "file_search":
+            q = safe(str(call.arguments.get("query", "")))[:40]
+            p = safe(str(call.arguments.get("path", ".")))[:30]
+            detail = f" «{q}» ({p})"
+        elif name == "file_read" and "path" in call.arguments:
+            detail = " " + safe(str(call.arguments["path"]))[:60]
+            if "section" in call.arguments:
+                detail += f" [{safe(str(call.arguments['section']))[:30]}]"
+            elif "start_line" in call.arguments or "end_line" in call.arguments:
+                s = call.arguments.get("start_line", 1)
+                e = call.arguments.get("end_line", "")
+                detail += f":{s}-{e}"
+        elif name == "file_list":
+            detail = " " + safe(str(call.arguments.get("path", ".")))[:60]
+            if "glob" in call.arguments:
+                detail += f" ({safe(str(call.arguments['glob']))[:24]})"
         elif name.startswith(("file_", "table_")) and "path" in call.arguments:
             detail = " " + safe(str(call.arguments["path"]))[:60]
         elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:

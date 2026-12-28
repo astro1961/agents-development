@@ -1,5 +1,6 @@
 """Sandboxed workspace file operations with O_NOFOLLOW traversal and secret guards."""
 
+import difflib
 import errno
 import fcntl
 import fnmatch
@@ -10,6 +11,7 @@ import secrets
 import stat
 import time
 import zipfile
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +30,7 @@ from .tools import (
     text_arg,
 )
 
-MAX_READ_BYTES = 128 * 1024
+MAX_READ_BYTES = 2 * 1024 * 1024
 MAX_DOCX_BYTES = 5 * 1024 * 1024
 MAX_DOCX_XML_BYTES = 10 * 1024 * 1024
 MAX_DOCX_ENTRIES = 200
@@ -431,8 +433,14 @@ class Workspace:
         finally:
             os.close(cur)
 
+    def _norm(self, raw_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
+        cleaned = raw_path.strip()
+        if (cleaned == "~" or cleaned.startswith("~/")) and self.root == Path.home().resolve():
+            cleaned = "." if cleaned == "~" else cleaned[2:]
+        return normalize_rel(cleaned, allow_root=allow_root)
+
     def open_read_bytes(self, raw_path: str, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bytes]:
-        parts = normalize_rel(raw_path)
+        parts = self._norm(raw_path)
         parent_parts, leaf = parts[:-1], parts[-1]
         try:
             with self._open_dir(parent_parts) as parent_fd:
@@ -471,6 +479,7 @@ class Workspace:
         max_bytes: int = MAX_READ_BYTES,
         *,
         fallback_encodings: tuple[str, ...] = (),
+        check_secret: bool = True,
     ) -> tuple[str, str]:
         rel, data = self.open_read_bytes(raw_path, max_bytes=max_bytes)
         if b"\x00" in data:
@@ -484,7 +493,7 @@ class Workspace:
                 continue
         if text is None:
             raise ValueError("binary_file")
-        if has_secret(text):
+        if check_secret and has_secret(text):
             raise RejectedArguments
         return rel, text
 
@@ -629,6 +638,85 @@ class Workspace:
             )
         return "/".join(parts), len(final_bytes)
 
+    def _list_immediate(self, parts: tuple[str, ...], limit: int = 60) -> list[tuple[str, bool]]:
+        out: list[tuple[str, bool]] = []
+        with self._open_dir(parts) as dir_fd:
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError:
+                return out
+            for name in names:
+                if _is_blocked_segment(name):
+                    continue
+                try:
+                    info = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                is_dir = stat.S_ISDIR(info.st_mode)
+                is_reg = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                if not is_dir and not is_reg:
+                    continue
+                out.append((name, is_dir))
+                if len(out) >= limit:
+                    break
+        return out
+
+    def _suggest_missing(self, parts: tuple[str, ...]) -> str:
+        if not parts:
+            return ""
+        prefix: tuple[str, ...] = ()
+        siblings: list[tuple[str, bool]] = []
+        for idx in range(len(parts) - 1, -1, -1):
+            cand = parts[:idx]
+            try:
+                siblings = self._list_immediate(cand)
+                prefix = cand
+                break
+            except OSError:
+                continue
+        if not siblings:
+            return ""
+        missing = parts[len(prefix)]
+        missing_cf = missing.casefold()
+        by_cf = {name.casefold(): (name, is_dir) for name, is_dir in siblings}
+        close_keys = difflib.get_close_matches(missing_cf, list(by_cf), n=3, cutoff=0.5)
+        suggestions: list[str] = []
+        base = "/".join(prefix)
+        for key in close_keys:
+            name, is_dir = by_cf[key]
+            rel = f"{base}/{name}" if base else name
+            suggestions.append(rel + ("/" if is_dir else ""))
+        # Also check 1 level deeper when a nested directory/file name was passed without parent.
+        if not suggestions and len(prefix) == 0:
+            checked = 0
+            for name, is_dir in siblings:
+                if not is_dir or checked >= 25:
+                    continue
+                checked += 1
+                try:
+                    children = self._list_immediate((name,), limit=40)
+                except OSError:
+                    continue
+                child_cf = {c.casefold(): (c, c_dir) for c, c_dir in children}
+                if missing_cf in child_cf:
+                    c, c_dir = child_cf[missing_cf]
+                    suggestions.append(f"{name}/{c}" + ("/" if c_dir else ""))
+                else:
+                    for key in difflib.get_close_matches(
+                        missing_cf, list(child_cf), n=2, cutoff=0.65
+                    ):
+                        c, c_dir = child_cf[key]
+                        suggestions.append(f"{name}/{c}" + ("/" if c_dir else ""))
+                if len(suggestions) >= 3:
+                    break
+        if suggestions:
+            return " Возможно, имелось в виду: " + ", ".join(suggestions[:3]) + "."
+        preview = [name + ("/" if is_dir else "") for name, is_dir in siblings[:12]]
+        where = "/".join(prefix) or "корне"
+        return f" Доступно в {where}: {', '.join(preview)}."
+
     def _walk_entries(
         self,
         start_parts: tuple[str, ...],
@@ -639,53 +727,55 @@ class Workspace:
     ) -> tuple[list[tuple[str, bool, int]], bool]:
         entries: list[tuple[str, bool, int]] = []
         truncated = False
-
-        def visit(dir_fd: int, prefix: tuple[str, ...], depth: int) -> None:
-            nonlocal truncated
+        queue: deque[tuple[tuple[str, ...], int]] = deque([(start_parts, 0)])
+        while queue:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError
+            cur_parts, depth = queue.popleft()
             try:
-                names = sorted(os.listdir(dir_fd))
+                dir_ctx = self._open_dir(cur_parts)
+            except FileNotFoundError:
+                if depth == 0:
+                    raise
+                continue
             except OSError:
-                return
-            for name in names:
-                if _is_blocked_segment(name):
-                    continue
+                if depth == 0:
+                    raise
+                continue
+            with dir_ctx as dir_fd:
                 try:
-                    info = os.lstat(name, dir_fd=dir_fd)
+                    names = sorted(os.listdir(dir_fd))
                 except OSError:
                     continue
-                if stat.S_ISLNK(info.st_mode):
-                    continue
-                rel_parts = (*prefix, name)
-                rel = "/".join(rel_parts)
-                is_dir = stat.S_ISDIR(info.st_mode)
-                is_reg = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                if not is_dir and not is_reg:
-                    continue
-                if (
-                    pattern == "*"
-                    or fnmatch.fnmatch(name, pattern)
-                    or fnmatch.fnmatch(rel, pattern)
-                ):
-                    if len(entries) >= max_entries:
-                        truncated = True
-                        return
-                    entries.append((rel, is_dir, info.st_size))
-                if is_dir and depth < MAX_LIST_DEPTH:
-                    try:
-                        child_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=dir_fd)
-                    except OSError:
+                subdirs: list[tuple[str, ...]] = []
+                for name in names:
+                    if _is_blocked_segment(name):
                         continue
                     try:
-                        visit(child_fd, rel_parts, depth + 1)
-                    finally:
-                        os.close(child_fd)
-                    if truncated:
-                        return
-
-        with self._open_dir(start_parts) as base_fd:
-            visit(base_fd, start_parts, 0)
+                        info = os.lstat(name, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(info.st_mode):
+                        continue
+                    rel_parts = (*cur_parts, name)
+                    rel = "/".join(rel_parts)
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    is_reg = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    if not is_dir and not is_reg:
+                        continue
+                    if (
+                        pattern == "*"
+                        or fnmatch.fnmatch(name, pattern)
+                        or fnmatch.fnmatch(rel, pattern)
+                    ):
+                        if len(entries) >= max_entries:
+                            truncated = True
+                            return entries, truncated
+                        entries.append((rel, is_dir, info.st_size))
+                    if is_dir and depth < MAX_LIST_DEPTH:
+                        subdirs.append(rel_parts)
+                for child_parts in subdirs:
+                    queue.append((child_parts, depth + 1))
         return entries, truncated
 
     def list_local(self, subpath: str = ".") -> str:
@@ -721,16 +811,20 @@ class Workspace:
         if len(pattern) > 100 or not pattern.isprintable():
             raise InvalidArguments
         limit = _int_arg(args, "max_entries", 80, minimum=1, maximum=MAX_LIST_ENTRIES) or 80
-        parts = normalize_rel(raw_path, allow_root=True)
+        parts = self._norm(raw_path, allow_root=True)
         deadline = time.monotonic() + timeout
         try:
             entries, truncated = self._walk_entries(
                 parts, pattern=pattern, max_entries=limit, deadline=deadline
             )
         except FileNotFoundError:
-            return "Каталог не найден. Проверьте путь через file_list."
+            hint = self._suggest_missing(parts)
+            return ActionError(
+                f"Каталог «{'/'.join(parts) or '.'}» не найден.{hint}"
+                + ("" if hint else " Проверьте путь через file_list.")
+            )
         except OSError:
-            return "Не удалось прочитать каталог."
+            return ActionError("Не удалось прочитать каталог.")
         LOG.info("file_listed", extra={"rows": len(entries)})
         if not entries:
             return self.wrap_data(f"Каталог: {'/'.join(parts) or '.'}", "Файлов не найдено.")
@@ -751,65 +845,81 @@ class Workspace:
         section = text_arg(args, "section", "").strip()
         if end_line is not None and end_line < start_line:
             raise InvalidArguments
-        is_docx = Path(raw_path.strip().casefold()).suffix == ".docx"
+        parts = self._norm(raw_path)
+        norm_rel = "/".join(parts)
+        suffix = Path(norm_rel.casefold()).suffix
+        is_docx = suffix == ".docx"
         try:
             if is_docx:
-                rel, raw_bytes = self.open_read_bytes(raw_path, max_bytes=MAX_DOCX_BYTES)
+                rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_DOCX_BYTES)
                 text = _parse_docx(raw_bytes)
             else:
-                rel, text = self.read_text(raw_path, max_bytes=MAX_READ_BYTES)
+                rel, text = self.read_text(norm_rel, max_bytes=MAX_READ_BYTES, check_secret=False)
         except InvalidArguments:
             raise
         except IsADirectoryError:
-            return "Указан каталог, а не файл. Используйте file_list."
+            return ActionError("Указан каталог, а не файл. Используйте file_list.")
         except FileNotFoundError:
-            return "Файл не найден. Проверьте список через file_list."
+            hint = self._suggest_missing(parts)
+            return ActionError(
+                f"Файл «{norm_rel}» не найден.{hint}"
+                + ("" if hint else " Проверьте список через file_list.")
+            )
         except ValueError as exc:
             if str(exc) == "file_too_large":
                 limit_label = (
                     f"{MAX_DOCX_BYTES // (1024 * 1024)} МБ"
                     if is_docx
-                    else f"{MAX_READ_BYTES // 1024} КБ"
+                    else f"{MAX_READ_BYTES // (1024 * 1024)} МБ"
                 )
-                return (
-                    f"Файл превышает лимит {limit_label}. "
-                    "Для таблиц используйте table_read или table_aggregate."
+                extra = (
+                    " Для таблиц используйте table_read или table_aggregate."
+                    if suffix in {".csv", ".tsv", ".xlsx"}
+                    else " Файл слишком велик для прямого чтения."
                 )
+                return ActionError(f"Файл превышает лимит {limit_label}.{extra}")
             if str(exc) == "invalid_docx":
-                return "Не удалось прочитать файл .docx (повреждён или неподдерживаемая структура)."
-            return "Файл бинарный или не в UTF-8. Для .xlsx используйте table_read."
+                return ActionError(
+                    "Не удалось прочитать файл .docx (повреждён или неподдерживаемая структура)."
+                )
+            return ActionError("Файл бинарный или не в UTF-8. Для .xlsx используйте table_read.")
         lines = text.splitlines()
         total = len(lines)
         if section:
             span = _extract_section(lines, section)
             if span is None:
                 headings = _extract_headings(lines)
-                toc = "\n".join(f"L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:25])
+                toc = "\n".join(f"L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:35])
+                if has_secret(toc):
+                    raise RejectedArguments
                 body = f"Раздел «{section}» не найден."
                 if toc:
                     body += f"\nДоступные заголовки:\n{toc}"
-                return self.wrap_data(f"Файл: {rel}", body)
+                return ActionError(self.wrap_data(f"Файл: {rel}", body))
             start_line, end_line = span
         if total == 0:
             LOG.info("file_read", extra={"rows": 0})
             return self.wrap_data(f"Файл: {rel} (пустой файл)", "")
         final_end = min(total, end_line) if end_line is not None else total
         if start_line > total:
-            return self.wrap_data(f"Файл: {rel}", f"В файле всего {total} строк.")
+            return ActionError(self.wrap_data(f"Файл: {rel}", f"В файле всего {total} строк."))
         selected = lines[start_line - 1 : final_end]
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line)]
         cleaned_numbered = [_FILE_DATA_TAG.sub("", safe(line)) for line in numbered]
         full_header = f"Файл: {rel} (строки {start_line}–{final_end} из {total})"
         budget = max(64, self.max_result_chars - 160)
         if len(full_header) + 1 + len("\n".join(cleaned_numbered)) <= budget:
+            full_text = "\n".join(numbered)
+            if has_secret(full_text):
+                raise RejectedArguments
             LOG.info("file_read", extra={"rows": len(selected)})
-            return self.wrap_data(full_header, "\n".join(numbered))
+            return self.wrap_data(full_header, full_text)
         toc = ""
         if rel.casefold().endswith((".md", ".docx")):
             headings = _extract_headings(lines)
             if headings:
-                toc_lines = [f"  L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:20]]
-                toc_cap = max(250, budget // 3)
+                toc_lines = [f"  L{ln}: {'#' * lv} {t}" for ln, lv, t in headings[:35]]
+                toc_cap = max(400, budget // 3)
                 kept_toc: list[str] = []
                 toc_len = len("\n\nЗаголовки:\n")
                 for item in toc_lines:
@@ -827,14 +937,14 @@ class Workspace:
         kept: list[str] = []
         used = 0
         for raw_line, clean_line in zip(numbered, cleaned_numbered, strict=True):
-            extra = len(clean_line) + (1 if kept else 0)
-            if kept and used + extra > line_budget:
+            step_chars = len(clean_line) + (1 if kept else 0)
+            if kept and used + step_chars > line_budget:
                 break
-            if not kept and extra > line_budget:
+            if not kept and step_chars > line_budget:
                 kept.append(raw_line[: max(32, line_budget - 1)].rstrip() + "…")
                 break
             kept.append(raw_line)
-            used += extra
+            used += step_chars
         shown_end = start_line + len(kept) - 1
         header = f"Файл: {rel} (показаны строки {start_line}–{shown_end} из {total}, обрезано)"
         footer = (
@@ -843,6 +953,8 @@ class Workspace:
             else "\n… [строка обрезана по лимиту]"
         )
         body = "\n".join(kept) + footer + toc
+        if has_secret(body):
+            raise RejectedArguments
         LOG.info("file_read", extra={"rows": len(kept)})
         return self.wrap_data(header, body)
 
@@ -856,12 +968,13 @@ class Workspace:
             ext = "." + ext
         if ext and not re.fullmatch(r"\.[a-z0-9_-]{1,12}", ext):
             raise InvalidArguments
-        parts = normalize_rel(raw_path, allow_root=True)
+        parts = self._norm(raw_path, allow_root=True)
         deadline = time.monotonic() + timeout
         try:
             entries, _ = self._walk_entries(parts, max_entries=MAX_SEARCH_FILES, deadline=deadline)
         except FileNotFoundError:
-            return "Каталог не найден."
+            hint = self._suggest_missing(parts)
+            return ActionError(f"Каталог «{'/'.join(parts) or '.'}» не найден.{hint}")
         words = [w.casefold() for w in re.findall(r"[^\W_]+", query) if len(w) >= 2]
         needle = query.casefold()
         hits: list[str] = []

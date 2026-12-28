@@ -129,6 +129,32 @@ def run_task(
                     f"Выполненные изменения: {', '.join(dict.fromkeys(succeeded))}.]"
                 )
                 session.remember(question, note)
+            elif (
+                status
+                in {
+                    "step_limit",
+                    "tool_limit",
+                    "no_progress",
+                    "timeout",
+                    "budget_limit",
+                    "output_limit",
+                }
+                and ctx.actions
+            ):
+                items: list[str] = []
+                for act in ctx.actions[-8:]:
+                    path_arg = act.call.arguments.get("path")
+                    label = act.call.name + (
+                        f" {safe(str(path_arg))[:40]}" if isinstance(path_arg, str) else ""
+                    )
+                    if act.status != "ok":
+                        label += f" ({act.status})"
+                    items.append(label)
+                note = (
+                    f"[Предыдущая задача прервана ({status}). "
+                    f"Выполненные шаги: {'; '.join(items)}.]"
+                )
+                session.remember_ephemeral(question, note)
         session.hooks.on_task_end(ctx, result)
         return result
 
@@ -291,7 +317,25 @@ def run_task(
                 initial = None
                 remaining()
             else:
+                last_step_wrap = (
+                    not ctx.final_only
+                    and bool(ctx.observations)
+                    and (
+                        ctx.total_steps == limits.max_steps - 1
+                        or (not step_reserved and budget.steps == 1)
+                    )
+                )
+                if last_step_wrap:
+                    ctx.final_only = True
                 request = session.request(ctx)
+                if last_step_wrap:
+                    request, _ = replace(
+                        request,
+                        instructions=request.instructions
+                        + "\nЭто последний шаг задачи. Новые вызовы инструментов недоступны — "
+                        "дай связный итоговый ответ по уже собранным данным и честно укажи, "
+                        "что не успел проверить.",
+                    ).fit_context(limits.context_chars)
                 phase = "provider"
                 timeout = remaining()
                 request, reserved = budget.model(
