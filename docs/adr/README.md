@@ -26,4 +26,5 @@
 | 0013 | [Однократные задачи через SDK и WSGI](0013-service.md) | Устарело ([ADR-0015](0015-unified-agent-and-policy-gate.md)) | 2026-12-27 |
 | 0014 | [Базовые инструменты без отраслевых зависимостей](0014-neutral-runtime.md) | Принято | 2026-12-27 |
 | 0015 | [Единая конфигурация, PolicyGate и настройки внутри чата](0015-unified-agent-and-policy-gate.md) | Уточнено ([ADR-0016](0016-transcript-react-core.md)) | 2026-12-28 |
-| 0016 | [Единый `Transcript`, простой ReAct-цикл и замена 10 хуков на `guard.py` (v2)](0016-transcript-react-core.md) | Принято | 2026-12-28 |
+| 0016 | [Единый `Transcript`, простой ReAct-цикл и замена 10 хуков на `guard.py` (v2)](0016-transcript-react-core.md) | Уточнено ([ADR-0017](0017-v2-boundaries.md)) | 2026-12-28 |
+| 0017 | [Границы исполнения и контекста v2](0017-v2-boundaries.md) | Принято | 2026-12-28 |

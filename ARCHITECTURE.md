@@ -13,7 +13,7 @@ smith                                      # чат из любой папки �
 smith '/tasks'                             # однократная локальная команда в профиле агента
 smith --model alibaba 'Сводка по файлам'   # одноразовое переопределение модели
 smith --demo                               # изолированный офлайн-показ без сети и LLM
-make check && make eval                    # тесты, ruff, mypy --strict и 18 сценариев
+make check && make eval                    # тесты, ruff, mypy --strict и 20 сценариев
 ```
 
 ## Схема компонентов
@@ -78,7 +78,7 @@ flowchart TD
 ## Проверка и сопровождение
 
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).
-- `make eval` — 18 сквозных сценариев поведения ядра и политик.
+- `make eval` — 20 сквозных сценариев поведения ядра и политик.
 - `make retrieval-benchmark` — сравнение качества поиска FTS5 в памяти.
 - `make live-eval [MODEL=alibaba|nvidia]` — ручной прогон 7 синтетических сценариев на реальной облачной модели (`evals/live_eval.py`).
 - Документы: [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), [docs/HOOKS.md](docs/HOOKS.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/TODO.md](docs/TODO.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/adr/README.md](docs/adr/README.md).
