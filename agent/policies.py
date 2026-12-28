@@ -342,7 +342,7 @@ class SkillHook(ToolPolicy):
         self.skills.reset()
 
     def permits(self, ctx: TaskContext, name: str) -> bool:
-        return name != "skill_load" or self.skills.can_load
+        return name != "skill_load" or self.skills.can_load or self.skills.can_load_ref
 
     def before_model(self, ctx: TaskContext, request: Request) -> Request:
         return replace(

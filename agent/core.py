@@ -332,7 +332,25 @@ def run_task(
                 )
                 if last_step_wrap:
                     ctx.final_only = True
-                request = session.request(ctx)
+                try:
+                    request = session.request(ctx)
+                except ProviderFailure as exc:
+                    if (
+                        exc.status == "context_limit"
+                        and not ctx.final_only
+                        and len(ctx.observations) > 1
+                    ):
+                        ctx.final_only = True
+                        LOG.warning("context_limit_final_only")
+                        request = session.request(ctx)
+                        request, _ = replace(
+                            request,
+                            instructions=request.instructions
+                            + "\nКонтекст близок к лимиту; дай итоговый ответ по уже "
+                            "собранным данным без новых вызовов.",
+                        ).fit_context(limits.context_chars)
+                    else:
+                        raise
                 if "output_retry" in ctx.flags:
                     request, _ = replace(
                         request,

@@ -815,5 +815,208 @@ class Step4NavigationLargeFilesAndWrapUpTests(unittest.TestCase):
                 self.assertEqual(r2.status, "forbidden_tool")
 
 
+class Step5HermesImprovementsTests(unittest.TestCase):
+    def test_skill_lazy_references_long_ref_no_disappear_and_skip_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            work = root / "work"
+            work.mkdir()
+            skills_root = home / "profiles" / "agent" / "skills"
+            skill_dir = skills_root / "api-guide"
+            refs_dir = skill_dir / "references"
+            refs_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: api-guide\ndescription: Справочник по API\n---\nКороткая инструкция.\n",
+                encoding="utf-8",
+            )
+            for idx in range(1, 4):
+                (refs_dir / f"part{idx}.md").write_text(
+                    f"Секция {idx} маркер_{idx}\n", encoding="utf-8"
+                )
+            (refs_dir / "long.md").write_text("L" * 5000, encoding="utf-8")
+
+            # Also create a broken skill to verify explicit skip diagnostics in /skills.
+            broken_dir = skills_root / "bad-skill"
+            broken_dir.mkdir(parents=True)
+            (broken_dir / "SKILL.md").write_text("not frontmatter", encoding="utf-8")
+
+            with isolated_home(home), open_session(_agent_profile(work)) as session:
+                listing = session.local("/skills") or ""
+                # Skill with 4 references (including 5000-char ref) MUST stay in catalog!
+                self.assertIn("api-guide", listing)
+                self.assertIn("long.md", listing)
+                self.assertIn("bad-skill:", listing)
+
+                # 1: skill_load(name) -> SKILL.md only; 2: load long.md (truncated); 3: dedup stub.
+                llm = _stub(
+                    ToolCall("skill_load", {"name": "api-guide"}),
+                    ToolCall("skill_load", {"name": "api-guide", "file": "long.md"}),
+                    ToolCall("skill_load", {"name": "api-guide", "file": "long.md"}),
+                    Answer("Готово по справке."),
+                )
+                res = run_task("Нужен справочник API", session, llm)
+                self.assertEqual(res.status, "ok")
+                req_after_select = llm.complete.call_args_list[1].args[0]
+                self.assertIn("Короткая инструкция.", req_after_select.instructions)
+                self.assertNotIn("маркер_1", req_after_select.instructions)
+                self.assertNotIn("LLLLLLLLLL", req_after_select.instructions)
+                self.assertIn("skill_load", {t.name for t in req_after_select.tools})
+                req_after_ref = llm.complete.call_args_list[2].args[0]
+                self.assertIn(
+                    "файл справки обрезан по лимиту 4000 симв.",
+                    req_after_ref.observations[-1].result,
+                )
+                req_after_dedup = llm.complete.call_args_list[3].args[0]
+                self.assertIn("уже загружен выше", req_after_dedup.observations[-1].result)
+
+    def test_fit_context_preserves_tail_conclusion_and_core_falls_back_to_final_only(self) -> None:
+        from agent.providers import Request
+
+        c1 = ToolCall("file_read", {"path": "a.txt"})
+        c2 = ToolCall("file_read", {"path": "b.txt"})
+        obs_old = Observation(c1, "Начало отчёта\n" + ("текст " * 200) + "\nВЫВОД: итог 4242")
+        obs_new = Observation(c2, "Свежий файл " * 25)
+        req = Request("inst", (), "q", (), (obs_old, obs_new))
+        fitted, size = req.fit_context(900)
+        self.assertLessEqual(size, 900)
+        self.assertIn("ВЫВОД: итог 4242", fitted.observations[0].result)
+        self.assertIn("повтори file_read", fitted.observations[0].result)
+        self.assertEqual(fitted.observations[1].result, obs_new.result)
+
+        # Core context_limit fallback drops tool schemas when >1 observations exist.
+        big_tools = tuple(
+            Tool(
+                ToolSpec(f"tool_{i}", "Описание " + ("x" * 180), ("arg",)),
+                Mock(return_value=f"res_{i}=" + ("d" * 180)),
+            )
+            for i in range(6)
+        )
+        base_profile = Profile(
+            "test",
+            frozenset(t.spec.name for t in big_tools),
+            Limits(max_steps=5, max_tool_calls=4, context_chars=20_000),
+        )
+        _, base_size = (
+            Session(base_profile, Registry(*big_tools)).request("собери итог").fit_context(20_000)
+        )
+        # Fits 1 obs + tools, overflows on 2 obs + tools, fits 2 obs without tools.
+        profile = replace(
+            base_profile, limits=replace(base_profile.limits, context_chars=base_size + 260)
+        )
+        session = Session(profile, Registry(*big_tools))
+        llm = _stub(
+            ToolCall("tool_0", {"arg": "1"}),
+            ToolCall("tool_1", {"arg": "2"}),
+            Answer("Итог без схем инструментов."),
+        )
+        res = run_task("собери итог", session, llm)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.answer, "Итог без схем инструментов.")
+        final_req = llm.complete.call_args_list[-1].args[0]
+        self.assertTrue(final_req.final_only)
+        self.assertEqual(final_req.tools, ())
+
+    def test_memory_propose_edit_and_forget_require_quote_and_accept_with_diff(self) -> None:
+        from agent.storage import MemoryErrorLocal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            work = root / "work"
+            work.mkdir()
+            with isolated_home(home), open_session(_agent_profile(work)) as session:
+                session.local("/remember Релиз в пятницу")
+                # Check that data_context exposes entry ID [M1] to the model.
+                self.assertIn("[M1] Релиз в пятницу", session.request("статус").instructions)
+
+                # 1. Edit without verbatim quote from current message is rejected!
+                llm_bad = _stub(
+                    ToolCall(
+                        "memory_propose",
+                        {
+                            "target": "fact",
+                            "action": "edit",
+                            "entry_id": "M1",
+                            "quote": "выдуманная цитата",
+                            "summary": "Релиз в понедельник",
+                        },
+                    ),
+                    Answer("Не сохранено."),
+                )
+                run_task("Какой статус?", session, llm_bad)
+                self.assertEqual(session.local("/accept"), "Нет предложения для подтверждения.")
+
+                # 2. Edit with verbatim quote shows diff and applies on /accept.
+                q_edit = "Мы перенесли релиз на понедельник"
+                llm_edit = _stub(
+                    ToolCall(
+                        "memory_propose",
+                        {
+                            "target": "fact",
+                            "action": "edit",
+                            "entry_id": "M1",
+                            "quote": q_edit,
+                            "summary": "Релиз в понедельник",
+                        },
+                    ),
+                    Answer("Учёл перенос."),
+                )
+                run_task(q_edit, session, llm_edit)
+                notice = session.capabilities["memory"].notice()
+                self.assertIn("было:", notice)
+                self.assertIn("Релиз в пятницу", notice)
+                self.assertIn("станет:", notice)
+                self.assertIn("Релиз в понедельник", notice)
+                session.local("/accept")
+                self.assertIn("M1  Релиз в понедельник", session.local("/memory") or "")
+
+                # 3. Forget with verbatim quote removes entry on /accept.
+                q_del = "Проект закрыт, удали напоминание про релиз"
+                llm_del = _stub(
+                    ToolCall(
+                        "memory_propose",
+                        {
+                            "target": "fact",
+                            "action": "forget",
+                            "entry_id": "M1",
+                            "quote": q_del,
+                        },
+                    ),
+                    Answer("Предложил удалить."),
+                )
+                run_task(q_del, session, llm_del)
+                notice_del = session.capabilities["memory"].notice()
+                self.assertIn("Удалить M1", notice_del)
+                session.local("/accept")
+                self.assertNotIn("Релиз в понедельник", session.local("/memory") or "")
+
+                # 4. Stale pending edit fails safely if user edited M1 manually before /accept.
+                session.local("/remember Исходный факт")
+                q_stale = "Обнови на новый факт"
+                run_task(
+                    q_stale,
+                    session,
+                    _stub(
+                        ToolCall(
+                            "memory_propose",
+                            {
+                                "target": "fact",
+                                "action": "edit",
+                                "entry_id": "M1",
+                                "quote": q_stale,
+                                "summary": "Новый факт",
+                            },
+                        ),
+                        Answer("Ок."),
+                    ),
+                )
+                # Mutate M1 directly via memory._change / edit simulation before /accept:
+                assert session.memory is not None
+                session.memory._change("M", "Ручная правка", 1)
+                with self.assertRaises(MemoryErrorLocal):
+                    session.local("/accept")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,8 @@ class Memory:
     def __init__(self, profile_id: str, seed: Path | None = None) -> None:
         self.path = profile_path(profile_id)
         self.notes = private_dir(self.path / "memory")
-        self.pending: tuple[str, str, str] | None = None
+        # Pending proposal: (area_key, new_text, quote, action, entry_id, old_text).
+        self.pending: tuple[str, str, str, str, str | None, str] | None = None
         self.question = ""
         with locked(self.path):
             if seed:
@@ -65,7 +66,27 @@ class Memory:
         return "\n".join([self.soul, *self.files.values()])
 
     def data_context(self) -> str:
-        return "\n".join(self.files.values()).strip()
+        blocks: list[str] = []
+        near_limit = False
+        for key, content in self.files.items():
+            if len(content) >= 3200:
+                near_limit = True
+            n = 0
+            out_lines: list[str] = []
+            for line in content.splitlines():
+                if line.strip() and not line.startswith("#"):
+                    n += 1
+                    body = line.removeprefix("- ")
+                    out_lines.append(f"- [{key}{n}] {body}")
+                else:
+                    out_lines.append(line)
+            blocks.append("\n".join(out_lines))
+        if near_limit:
+            blocks.append(
+                "(Память близка к лимиту 4000 симв.: для обновления/очистки используй "
+                "memory_propose с action='edit' или action='forget' и entry_id.)"
+            )
+        return "\n".join(blocks).strip()
 
     def has_user_data(self) -> bool:
         if self.soul.strip() not in ("", _SOUL_HEADER):
@@ -146,11 +167,21 @@ class Memory:
                 raise MemoryErrorLocal("Введите /accept или /reject без аргументов.")
             if not self.pending:
                 return "Нет предложения для подтверждения."
-            key, proposal, _ = self.pending
+            key, proposal, _, action, entry_id, old_text = self.pending
             if cmd == "/reject":
                 self.pending = None
                 return "Предложение отклонено."
-            result = self._change(key, proposal)
+            if action == "add":
+                result = self._change(key, proposal)
+            else:
+                assert entry_id is not None
+                current = self.entries().get(entry_id)
+                if not current or current[0] != key or current[2] != old_text:
+                    self.pending = None
+                    raise MemoryErrorLocal(
+                        f"Запись {entry_id} изменилась. Введите /memory и повторите."
+                    )
+                result = self._change(key, proposal if action == "edit" else "", current[1])
             self.pending = None
             return result
         return None
@@ -159,25 +190,66 @@ class Memory:
         if self.pending is not None:
             return "Уже есть ожидающее предложение. Дождись подтверждения пользователя."
         key = {"user": "U", "fact": "M"}.get(text_arg(args, "target"))
+        action = text_arg(args, "action", "add").strip().casefold() or "add"
+        if action not in {"add", "edit", "forget"}:
+            return "Недопустимое действие. Используйте add, edit или forget."
         quote = text_arg(args, "quote").strip()
         question = self.question.strip()
         if not key or quote not in self.question or (len(quote) < 4 and quote != question):
             return "Пропущено. Нужна точная цитата текущего сообщения пользователя."
         try:
             quote = _check(quote)
-            proposal = _check(text_arg(args, "summary", quote))
         except MemoryErrorLocal:
             return "Нельзя предлагать эту запись."
-        if any(t == proposal for _, _, t in self.entries().values()):
-            return "Запись уже есть."
-        self.pending = (key, proposal, quote)
+        if action == "add":
+            try:
+                proposal = _check(text_arg(args, "summary", quote))
+            except MemoryErrorLocal:
+                return "Нельзя предлагать эту запись."
+            if any(t == proposal for _, _, t in self.entries().values()):
+                return "Запись уже есть."
+            if len(self.files[key]) + len(proposal) + 4 > 4000:
+                return (
+                    "Память почти заполнена; предложи замену устаревшей записи "
+                    "(action='edit', entry_id='M1') или удаление (action='forget')."
+                )
+            self.pending = (key, proposal, quote, "add", None, "")
+            return "Отложено до подтверждения пользователем. Продолжай отвечать на вопрос."
+        entry_id = text_arg(args, "entry_id", "").strip().upper()
+        entry = self.entries().get(entry_id)
+        if not entry or entry[0] != key:
+            return f"Запись {entry_id or '?'} не найдена в разделе {_FILES[key]}."
+        old_text = entry[2]
+        if action == "edit":
+            try:
+                proposal = _check(text_arg(args, "summary", quote))
+            except MemoryErrorLocal:
+                return "Нельзя предлагать эту запись."
+            if proposal == old_text:
+                return "Запись уже совпадает."
+            self.pending = (key, proposal, quote, "edit", entry_id, old_text)
+        else:
+            self.pending = (key, "", quote, "forget", entry_id, old_text)
         return "Отложено до подтверждения пользователем. Продолжай отвечать на вопрос."
 
     def suggestion(self) -> str:
         if not self.pending:
             return ""
-        key, text, quote = self.pending
+        key, text, quote, action, entry_id, old_text = self.pending
         origin = f"Цитата «{quote}»\n" if quote != text else ""
+        if action == "edit":
+            return (
+                origin
+                + f"Заменить {entry_id} в {_FILES[key]}:\n"
+                + f"  было:  «{old_text}»\n"
+                + f"  станет: «{text}»\n"
+                + "Подтвердить: /accept или /reject"
+            )
+        if action == "forget":
+            return (
+                f"Цитата «{quote}»\n"
+                + f"Удалить {entry_id} из {_FILES[key]} («{old_text}»)?   /accept или /reject"
+            )
         return origin + f"Запомнить в {_FILES[key]} «{text}»?   /accept или /reject"
 
     def search(self, args: Arguments, timeout: float) -> str:
@@ -201,13 +273,24 @@ class Memory:
             Tool(
                 ToolSpec(
                     "memory_propose",
-                    "Предложи сохранить факт. Приведи точную цитату из текущего "
-                    "вопроса. target: user (предпочтение) или fact (факт).",
+                    "Предложи сохранить, обновить (action='edit') или удалить (action='forget') "
+                    "запись памяти. Приведи точную цитату из текущего вопроса. "
+                    "target: user (предпочтение) или fact (факт).",
                     {
                         "target": Parameter("enum", "Раздел памяти", choices=("user", "fact")),
                         "quote": Parameter(description="Дословная цитата из запроса"),
                         "summary": Parameter(
                             description="Краткая запись по цитате без домыслов", required=False
+                        ),
+                        "action": Parameter(
+                            "enum",
+                            "Операция: add, edit или forget",
+                            choices=("add", "edit", "forget"),
+                            required=False,
+                        ),
+                        "entry_id": Parameter(
+                            description="Номер существующей записи для edit/forget, например M1",
+                            required=False,
                         ),
                     },
                     mutating=True,

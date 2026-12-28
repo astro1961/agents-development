@@ -79,19 +79,38 @@ class Request:
                 + len(json.dumps(dict(call.arguments), ensure_ascii=False))
             )
 
+        def _compact_obs(item: Observation, *, head_len: int, tail_len: int) -> str:
+            text = item.result
+            marker = f"\n… [сокращено по лимиту контекста; повтори {item.call.name}] …\n"
+            min_gain = head_len + tail_len + len(marker) + 20
+            if len(text) <= min_gain:
+                return text
+            head = text[:head_len].rstrip()
+            tail = text[-tail_len:].lstrip()
+            non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if non_empty and non_empty[-1] not in tail:
+                last_line = non_empty[-1][:tail_len]
+                tail = (
+                    tail[: max(0, tail_len - len(last_line) - 1)].rstrip() + "\n" + last_line
+                ).strip()
+            compacted = head + marker + tail
+            return compacted if len(compacted) < len(text) else text
+
         observations = list(self.observations)
         size = base_size + sum(_obs_cost(item) for item in observations)
         if size > limit and len(observations) > 1:
-            # Keep the most recent observation intact; compact older observations first.
-            marker = "\n… [сокращено по лимиту контекста]"
-            for idx in range(len(observations) - 1):
+            # Keep the most recent observation intact; preserve head + tail of older ones.
+            for head_len, tail_len in ((120, 120), (60, 80)):
+                for idx in range(len(observations) - 1):
+                    if size <= limit:
+                        break
+                    obs = observations[idx]
+                    compacted = _compact_obs(obs, head_len=head_len, tail_len=tail_len)
+                    if len(compacted) < len(obs.result):
+                        size -= len(obs.result) - len(compacted)
+                        observations[idx] = replace(obs, result=compacted)
                 if size <= limit:
                     break
-                obs = observations[idx]
-                if len(obs.result) > 200:
-                    compacted = obs.result[:160].rstrip() + marker
-                    size -= len(obs.result) - len(compacted)
-                    observations[idx] = replace(obs, result=compacted)
         if size > limit:
             raise ProviderFailure("context_limit")
         trimmed = (
