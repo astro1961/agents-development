@@ -132,6 +132,20 @@ def canonical_call(call: ToolCall) -> tuple[str, tuple[tuple[str, Value], ...]]:
     return (call.name, tuple(items))
 
 
+def clean_optional_args(spec: ToolSpec, args: Mapping[str, object]) -> dict[str, Value]:
+    """Drop null or blank strings passed by LLMs for optional non-empty parameters."""
+    cleaned: dict[str, object] = {}
+    for key, value in args.items():
+        param = spec.parameters.get(key)
+        if param is not None and not param.required:
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip() and not param.allow_empty:
+                continue
+        cleaned[key] = value
+    return cleaned  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class Tool:
     spec: ToolSpec
@@ -174,15 +188,30 @@ class Registry:
     def resolve(self, call: ToolCall, allowed: frozenset[str]) -> Tool:
         tool = self.authorize(call.name, allowed)
         args = call.arguments
-        if (
-            not isinstance(args, Mapping)
-            or args.keys() - tool.spec.parameters.keys()
-            or any(
-                not field.accepts(args[key]) if key in args else field.required
-                for key, field in tool.spec.parameters.items()
+        if not isinstance(args, Mapping):
+            raise InvalidArguments("аргументы должны быть объектом JSON")
+        unknown = sorted(args.keys() - tool.spec.parameters.keys())
+        if unknown:
+            allowed_keys = ", ".join(tool.spec.parameters)
+            raise InvalidArguments(
+                f"неизвестные параметры: {', '.join(unknown)}; допустимы: {allowed_keys}"
             )
-        ):
-            raise InvalidArguments
+        missing = [
+            key for key, param in tool.spec.parameters.items() if param.required and key not in args
+        ]
+        if missing:
+            raise InvalidArguments(f"отсутствуют обязательные параметры: {', '.join(missing)}")
+        for key, param in tool.spec.parameters.items():
+            if key in args and not param.accepts(args[key]):
+                if param.choices:
+                    expect = f"одно из ({', '.join(param.choices)})"
+                elif param.kind == "int":
+                    expect = "целое число"
+                elif param.kind == "bool":
+                    expect = "true или false"
+                else:
+                    expect = "непустая строка"
+                raise InvalidArguments(f"некорректный параметр {key} (ожидается: {expect})")
         return tool
 
 

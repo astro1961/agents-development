@@ -27,6 +27,7 @@ from .tools import (
     ToolCall,
     ToolFailure,
     canonical_call,
+    clean_optional_args,
 )
 
 
@@ -86,12 +87,15 @@ def run_task(
     if parent:
         deadline = min(deadline, parent.ctx.deadline)
     ctx = TaskContext(question.strip(), started, deadline, observations=initial_observations)
+    if initial_observations:
+        ctx.flags.add("continued")
     execution = Execution(session, ctx, provider, budget)
     repairs = 0
     phase = "hook"
     step_reserved = False
     reserved_calls = 0
     task_charged = 0
+    last_failure_detail = ""
     unresolved_failures: dict[tuple[str, str], tuple[str, str]] = {}
 
     def remaining() -> float:
@@ -132,9 +136,13 @@ def run_task(
                 "budget_limit",
                 "cancelled",
             }
-            if status in interrupted_statuses and ctx.observations:
+            if status != "empty_task":
                 session.interrupted = InterruptedTask(
-                    question, status, ctx.observations, tuple(ctx.actions)
+                    question,
+                    status,
+                    ctx.observations,
+                    tuple(ctx.actions),
+                    detail=last_failure_detail,
                 )
             succeeded = [
                 _mutation_target(a.call)[1] for a in ctx.actions if a.mutating and a.status == "ok"
@@ -174,21 +182,27 @@ def run_task(
             ctx.deadline += time.monotonic() - start
 
     def invoke(call: ToolCall, group: int | None, batch_declined: dict[str, str]) -> bool:
-        nonlocal phase, reserved_calls
+        nonlocal phase, reserved_calls, last_failure_detail
         ctx.start_attempt(call)
         phase = "tool"
         try:
             session.authorize(call.name)
         except LookupError:
+            last_failure_detail = f"неизвестный инструмент {safe(call.name)[:60]}"
             raise ToolFailure("unknown_tool") from None
         except PermissionError:
+            last_failure_detail = f"инструмент {safe(call.name)[:60]} запрещён"
             raise ToolFailure("forbidden_tool") from None
         if not isinstance(call.arguments, Mapping):
+            last_failure_detail = f"вызов {safe(call.name)[:60]}: аргументы не являются объектом"
             raise InvalidArguments
 
         phase = "hook"
-        call = replace(call, arguments=MappingProxyType(dict(call.arguments)))
         spec = next((t for t in session.tools if t.name == call.name), None)
+        cleaned_args = (
+            clean_optional_args(spec, call.arguments) if spec is not None else dict(call.arguments)
+        )
+        call = replace(call, arguments=MappingProxyType(cleaned_args))
         if call.name in batch_declined:
             ctx.end_attempt("declined")
             ctx.actions.append(
@@ -481,13 +495,28 @@ def run_task(
                     batch_mutating = True
             if len(batch) > 1 and batch_mutating:
                 bad_call: ToolCall | None = None
+                bad_reason = ""
                 for pending in batch:
+                    p_spec = next((t for t in session.tools if t.name == pending.name), None)
+                    norm_pending = (
+                        replace(pending, arguments=clean_optional_args(p_spec, pending.arguments))
+                        if p_spec is not None and isinstance(pending.arguments, Mapping)
+                        else pending
+                    )
                     try:
-                        session.resolve(pending)
+                        session.resolve(norm_pending)
                     except RejectedArguments:
+                        last_failure_detail = (
+                            f"вызов {safe(pending.name)[:60]}: отклонённые аргументы"
+                        )
                         return finish("invalid_arguments")
-                    except InvalidArguments:
-                        bad_call = pending
+                    except InvalidArguments as exc:
+                        bad_call = norm_pending
+                        bad_reason = safe(str(exc))[:160]
+                        last_failure_detail = (
+                            f"вызов {safe(pending.name)[:60]}: "
+                            f"{bad_reason or 'недопустимые аргументы'}"
+                        )
                         break
                 if bad_call is not None:
                     if (
@@ -499,7 +528,12 @@ def run_task(
                         return finish("invalid_arguments")
                     repairs += 1
                     LOG.warning("tool_arguments_retry")
-                    hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                    hint = (
+                        f"invalid_arguments ({bad_reason}). "
+                        "Исправь аргументы по описанию инструмента."
+                        if bad_reason
+                        else "invalid_arguments. Исправь аргументы по описанию инструмента."
+                    )
                     bad_spec = next((t for t in session.tools if t.name == bad_call.name), None)
                     if bad_spec and bad_spec.mutating:
                         t_key, t_label = _mutation_target(bad_call)
@@ -523,6 +557,13 @@ def run_task(
                             ctx.final_only = True
                             break
                     except InvalidArguments as exc:
+                        reason = safe(str(exc))[:160]
+                        detail_msg = (
+                            "отклонённые аргументы"
+                            if isinstance(exc, RejectedArguments)
+                            else (reason or "недопустимые аргументы")
+                        )
+                        last_failure_detail = f"вызов {safe(call.name)[:60]}: {detail_msg}"
                         if (
                             phase != "tool"
                             or ctx.step == 0
@@ -535,7 +576,12 @@ def run_task(
                         ctx.end_attempt("invalid_arguments")
                         repairs += 1
                         LOG.warning("tool_arguments_retry")
-                        hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                        hint = (
+                            f"invalid_arguments ({reason}). "
+                            "Исправь аргументы по описанию инструмента."
+                            if reason
+                            else "invalid_arguments. Исправь аргументы по описанию инструмента."
+                        )
                         call_spec = next((t for t in session.tools if t.name == call.name), None)
                         if call_spec and call_spec.mutating:
                             t_key, t_label = _mutation_target(call)

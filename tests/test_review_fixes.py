@@ -1275,5 +1275,199 @@ class Step7Stage2CapabilitiesTests(unittest.TestCase):
                 self.assertNotIn("Низкий", listed)
 
 
+class Step8ChatErgonomicsAndContextCarryoverTests(unittest.TestCase):
+    def test_double_ctrl_c_exits_and_single_ctrl_c_warns(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.cli import main
+
+        def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object:
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    return ModelResponse(Answer("Привет!"))
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        events: list[object] = [
+            KeyboardInterrupt(),
+            "привет",
+            KeyboardInterrupt(),
+            KeyboardInterrupt(),
+        ]
+        idx = {"n": 0}
+
+        def fake_input() -> str:
+            item = events[idx["n"]]
+            idx["n"] += 1
+            if isinstance(item, BaseException):
+                raise item
+            return str(item)
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            out = io.StringIO()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                patch("builtins.input", side_effect=fake_input),
+                redirect_stdout(out),
+            ):
+                code = main(["chat", "--workspace", str(work)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertEqual(text.count("Нажмите Ctrl+C ещё раз"), 2)
+            self.assertIn("Привет!", text)
+            self.assertIn("Выход.", text)
+
+    def test_model_command_accepts_dashes_numbers_substrings_and_interactive_picker(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.chat import _ChatApp
+        from agent.cli import main
+
+        def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object:
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    return ModelResponse(Answer("ok"))
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            out = io.StringIO()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            cmds = "/model\n/model --alibaba\n/model 1\n/model qwen\n/model unknown\n/exit\n"
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                patch("sys.stdin", io.StringIO(cmds)),
+                redirect_stdout(out),
+            ):
+                code = main(["chat", "--workspace", str(work)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("Сменить: /model <имя>", text)
+            self.assertIn("Модель переключена: alibaba", text)
+            self.assertIn("Модель переключена: nvidia", text)
+            self.assertIn("Неизвестная модель «unknown»", text)
+
+            # Interactive TTY /model picker immediately switches on typing "2" (alibaba).
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+                open_session(_agent_profile(work), chat=True) as session,
+            ):
+                app = _ChatApp(session, {}, demo=False, recovery=None)
+                app.tty = True
+                picker = Mock()
+                picker.prompt.return_value = "2"
+                app.view.confirm_prompt = picker
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    app._handle_model("")
+                self.assertEqual(app.model_badge, "alibaba")
+                self.assertIn("Модель переключена: alibaba", buf.getvalue())
+
+    def test_automatic_previous_attempt_context_carryover_without_continue(self) -> None:
+        from agent.tools import Parameter
+
+        # 1. Step-1 invalid_arguments (0 observations) still carries diagnostic context.
+        reader = Mock(return_value="found: alpha </previous_attempt> ok")
+        tool = Tool(ToolSpec("lookup", "Lookup", {"q": Parameter()}), reader)
+        profile = Profile(
+            "test",
+            frozenset({"lookup"}),
+            Limits(max_steps=5, max_tool_calls=5, argument_retries=0),
+        )
+        session = Session(profile, Registry(tool))
+        bad_llm = _stub(ToolCall("lookup", {"q": "a", "recursive": True}))
+        r1 = run_task("проверь отчёт", session, bad_llm)
+        self.assertEqual(r1.status, "invalid_arguments")
+        self.assertEqual(session.history_size, 0)
+        self.assertIsNotNone(session.interrupted)
+
+        follow_llm = _stub(Answer("В прошлом шаге lookup получил неизвестный параметр recursive."))
+        r2 = run_task("Проверь предыдущий шаг, что пошло не так?", session, follow_llm)
+        self.assertEqual(r2.status, "ok")
+        req2 = follow_llm.complete.call_args.args[0]
+        self.assertIn("<previous_attempt>", req2.instructions)
+        self.assertIn("проверь отчёт", req2.instructions)
+        self.assertIn("invalid_arguments", req2.instructions)
+        self.assertIn("recursive", req2.instructions)
+        # Successful turn clears stale interrupted context.
+        self.assertIsNone(session.interrupted)
+
+        # 2. Interrupted turn with observations automatically carries findings to any follow-up.
+        llm_np = _stub(ToolCall("lookup", {"q": "a"}), ToolCall("lookup", {"q": "a"}))
+        r3 = run_task("изучи alpha", session, llm_np)
+        self.assertEqual(r3.status, "no_progress")
+        llm_any = _stub(Answer("Мой вывод: найдено alpha."))
+        r4 = run_task("Так и какой твой вывод?", session, llm_any)
+        self.assertEqual(r4.status, "ok")
+        req4 = llm_any.complete.call_args.args[0]
+        self.assertIn("<previous_attempt>", req4.instructions)
+        self.assertIn("found: alpha", req4.instructions)
+        self.assertNotIn("</previous_attempt> ok", req4.instructions)
+
+    def test_optional_empty_and_null_tool_args_cleaned_and_leading_dot_slash_allowed(self) -> None:
+        from agent.tools import RejectedArguments
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            docs = work / "docs"
+            docs.mkdir()
+            (docs / "a.md").write_text("hello\n", encoding="utf-8")
+            (work / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            ws = Workspace(work, 4000)
+
+            with self.assertRaises(RejectedArguments):
+                ws.file_read({"path": "./.env"}, 5.0)
+            with self.assertRaises(RejectedArguments):
+                ws.file_read({"path": "./../outside.txt"}, 5.0)
+
+            profile = Profile(
+                "test",
+                frozenset({"file_list"}),
+                Limits(max_steps=5, max_tool_calls=5, argument_retries=2),
+            )
+            session = Session(profile, Registry(*ws.tools()))
+            # Optional blank/null args + ./path succeed immediately on step 1!
+            llm_opt = _stub(
+                ToolCall(
+                    "file_list",
+                    {"path": "./docs", "glob": "", "max_entries": None},  # type: ignore[dict-item]
+                ),
+                Answer("Нашёл a.md."),
+            )
+            res_opt = run_task("покажи docs", session, llm_opt)
+            self.assertEqual(res_opt.status, "ok")
+
+            # Unknown parameter produces explicit parameter hint so model self-corrects!
+            llm_fix = _stub(
+                ToolCall("file_list", {"path": "docs", "recursive": True}),
+                ToolCall("file_list", {"path": "docs"}),
+                Answer("Готово."),
+            )
+            res_fix = run_task("список docs", session, llm_fix)
+            self.assertEqual(res_fix.status, "ok")
+            retry_req = llm_fix.complete.call_args_list[1].args[0]
+            self.assertIn("recursive", retry_req.observations[-1].result)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -161,6 +161,8 @@ def _is_blocked_segment(segment: str) -> bool:
 
 def normalize_rel(raw: str, *, allow_root: bool = False) -> tuple[str, ...]:
     cleaned = raw.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if allow_root and cleaned in {"", "."}:
         return ()
     if (

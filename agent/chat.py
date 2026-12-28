@@ -892,8 +892,8 @@ class _ChatApp:
             print("  " + " · ".join(parts))
         if self.cloud:
             print(
-                "  Alt+Enter — перенос строки · /model — смена модели · "
-                "/settings — настройки · /exit — выход"
+                "  Alt+Enter — перенос · /model — смена модели · "
+                "/settings — настройки · Ctrl+C×2 или /exit — выход"
             )
 
     def _persist_setting(self, key: str, value: object) -> bool:
@@ -906,22 +906,64 @@ class _ChatApp:
             LOG.warning("settings_save_failed")
             return False
 
+    def _resolve_model_target(self, raw: str) -> str | None:
+        cleaned = raw.strip().lstrip("-").strip().casefold()
+        if not cleaned:
+            return None
+        if cleaned.isdigit():
+            idx = int(cleaned)
+            if 1 <= idx <= len(self.presets):
+                return self.presets[idx - 1]
+            return None
+        if cleaned in self.presets:
+            return cleaned
+        presets = load_models()
+        matches = [
+            name
+            for name in self.presets
+            if cleaned in name.casefold() or cleaned in presets[name].model.name.casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
     def _handle_model(self, arg: str) -> None:
         if not arg:
             print(f"{self.model_badge} · {self.model_name}")
             if self.cloud:
                 presets = load_models()
-                for name in self.presets:
+                for idx, name in enumerate(self.presets, start=1):
                     mark = "*" if name == self.model_badge else " "
                     ready = "✓" if _preset_ready(name) else "✗"
-                    print(f"  {mark} {name:<10} {ready}  {presets[name].model.name}")
-            return
+                    print(f"  {idx}. {mark} {name:<10} {ready}  {presets[name].model.name}")
+                if self.tty:
+                    try:
+                        picker = self.view.confirm_prompt
+                        choice = (
+                            picker.prompt("  Выберите модель [номер или имя, Enter — отмена]: ")
+                            if picker is not None
+                            else input("  Выберите модель [номер или имя, Enter — отмена]: ")
+                        ).strip()
+                    except (EOFError, KeyboardInterrupt):
+                        return
+                    if not choice:
+                        return
+                    arg = choice
+                else:
+                    example = self.presets[0] if self.presets else "nvidia"
+                    print(
+                        f"  Сменить: /model <имя> или /model <номер> (например: /model {example})"
+                    )
+                    return
+            else:
+                return
         if not self.cloud:
             print("Переключение модели доступно только в облачных профилях.")
             return
-        target = arg.casefold()
-        if target not in self.presets:
-            print("Доступные модели: " + ", ".join(self.presets))
+        target = self._resolve_model_target(arg)
+        if target is None:
+            opts = ", ".join(f"/model {name}" for name in self.presets)
+            print(f"Неизвестная модель «{safe(arg)}». Используйте: {opts}")
             return
         updated = apply_model(self.session.profile, target)
         candidate = _build_provider(updated, self.stream, self.view.emit_reasoning)
@@ -1103,7 +1145,7 @@ class _ChatApp:
                 for name, desc in self.commands.items():
                     print(f"  {name:<{pad}}  {desc}")
                 print(
-                    "  Alt+Enter — новая строка  ·  Ctrl+C — отмена"
+                    "  Alt+Enter — новая строка  ·  Ctrl+C — отмена (×2 — выход)"
                     "  ·  Ctrl+D — выход  ·  Tab — дополнение"
                 )
             else:
@@ -1187,11 +1229,16 @@ class _ChatApp:
                 )
             if self.session.interrupted is not None:
                 count = len(self.session.interrupted.observations)
-                print(
-                    f"  Сохранены результаты шагов ({count}). "
-                    "Введите /continue [уточнение] или «продолжай», чтобы продолжить без "
-                    "повторного чтения."
-                )
+                if count:
+                    print(
+                        f"  Сохранены результаты шагов ({count}) — "
+                        "просто напишите следующий вопрос или уточнение."
+                    )
+                else:
+                    print(
+                        "  Контекст шага сохранён — можно уточнить задачу "
+                        "или спросить, что пошло не так."
+                    )
         elif not self.view.writing:
             self.view.render_answer(result.answer)
         elif "\n\nНевыполненные изменения:\n" in result.answer:
@@ -1277,6 +1324,7 @@ class _ChatApp:
         self._print_banner()
         if fallback_note:
             print(fallback_note)
+        last_ctrl_c = 0.0
         try:
             while True:
                 try:
@@ -1287,7 +1335,14 @@ class _ChatApp:
                 except EOFError:
                     break
                 except KeyboardInterrupt:
+                    now = time.monotonic()
+                    if now - last_ctrl_c <= 3.0:
+                        print("Выход.")
+                        break
+                    last_ctrl_c = now
+                    print("Нажмите Ctrl+C ещё раз для выхода (или /exit).")
                     continue
+                last_ctrl_c = 0.0
                 if not line and self.step < len(self.steps):
                     question, line = self.steps[self.step]
                     self.step += 1
