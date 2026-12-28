@@ -557,7 +557,7 @@ class AuditRegressionTests(unittest.TestCase):
             patch.dict(os.environ, {"XDG_STATE_HOME": str(self.base / "xdg")}, clear=False),
             contextlib.redirect_stdout(out),
         ):
-            self.assertEqual(smith_main(["--json", "1000 - 15%"]), 0)
+            self.assertEqual(smith_main(["--demo", "--json", "1000 - 15%"]), 0)
             self.assertEqual(json.loads(out.getvalue())["answer"], "850")
             self.assertTrue((self.base / "xdg/agents-development/logs/agent.jsonl").exists())
 

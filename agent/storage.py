@@ -2,12 +2,13 @@
 
 import errno
 import fcntl
+import json
 import os
 import re
 import stat
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -160,6 +161,71 @@ def profile_path(profile_id: str) -> Path:
     private_dir(root)
     private_dir(root / "profiles")
     return private_dir(root / "profiles" / profile_id)
+
+
+_SETTINGS_MODEL_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_MAX_SETTINGS_BYTES = 4096
+
+
+def load_settings(profile_id: str) -> dict[str, object]:
+    """Read validated per-profile UI/runtime preferences (model, show_thinking)."""
+    try:
+        path = profile_path(profile_id) / "settings.json"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, OSError, MemoryErrorLocal):
+        return {}
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return {}
+            raw = handle.read(_MAX_SETTINGS_BYTES + 1)
+    except (OSError, UnicodeError):
+        return {}
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    clean: dict[str, object] = {}
+    model = parsed.get("model")
+    if (
+        isinstance(model, str)
+        and model.casefold() != "demo"
+        and _SETTINGS_MODEL_RE.fullmatch(model)
+    ):
+        clean["model"] = model
+    show_thinking = parsed.get("show_thinking")
+    if type(show_thinking) is bool:
+        clean["show_thinking"] = show_thinking
+    return clean
+
+
+def save_settings(profile_id: str, updates: Mapping[str, object]) -> dict[str, object]:
+    """Atomically merge and persist validated per-profile settings (mode 0600)."""
+    folder = profile_path(profile_id)
+    path = folder / "settings.json"
+    with locked(folder):
+        if path.is_symlink():
+            raise MemoryErrorLocal("Файл настроек не должен быть ссылкой.")
+        current = load_settings(profile_id)
+        if "model" in updates:
+            model = updates["model"]
+            if (
+                isinstance(model, str)
+                and model.casefold() != "demo"
+                and _SETTINGS_MODEL_RE.fullmatch(model)
+            ):
+                current["model"] = model
+            elif model is None:
+                current.pop("model", None)
+        if "show_thinking" in updates and type(updates["show_thinking"]) is bool:
+            current["show_thinking"] = updates["show_thinking"]
+        write_md(path, json.dumps(current, ensure_ascii=False, indent=2) + "\n")
+    return current
 
 
 @contextmanager

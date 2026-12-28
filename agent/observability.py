@@ -135,7 +135,7 @@ def logging_session(json_mode: bool, *, chat: bool = False) -> Iterator[None]:
     handlers: list[logging.Handler] = [file]
     if not json_mode:
         stderr = logging.StreamHandler()
-        if chat:
+        if chat or level != "DEBUG":
             stderr.setLevel(logging.ERROR)
         handlers.append(stderr)
     previous_level = LOG.level

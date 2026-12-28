@@ -152,9 +152,11 @@ class SkillCapability(Capability):
         return (SkillHook(self.skills),)
 
     def local(self, session: "Session", line: str) -> str | None:
-        cmd, _, arg = line.partition(" ")
+        parts = line.strip().split(None, 1)
+        cmd = parts[0] if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd.casefold() in self.commands:
-            return self.skills.command(cmd.casefold(), arg.strip())
+            return self.skills.command(cmd.casefold(), arg)
         return None
 
     def context(self) -> str:
@@ -182,9 +184,11 @@ class FilesCapability(Capability):
         return (FilesHook(self.workspace),)
 
     def local(self, session: "Session", line: str) -> str | None:
-        cmd, _, arg = line.partition(" ")
+        parts = line.strip().split(None, 1)
+        cmd = parts[0] if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd.casefold() == "/files":
-            return self.workspace.list_local(arg.strip() or ".")
+            return self.workspace.list_local(arg or ".")
         return None
 
     def context(self) -> str:

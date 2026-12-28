@@ -46,7 +46,7 @@ from .observability import safe as safe
 from .providers import Observation, Provider, Request
 from .recovery import Recovery
 from .runtime import open_session
-from .storage import has_secret, profile_path
+from .storage import has_secret, load_settings, profile_path, save_settings
 from .tools import ToolCall
 from .web import _tavily_binary
 
@@ -63,6 +63,7 @@ COMMANDS = {
     "/context": "история, объём памяти и инструменты",
     "/model": "показать или переключить модель (/model имя)",
     "/think": "показать/скрыть рассуждения модели (/think on|off)",
+    "/settings": "текущие сохранённые настройки чата",
     "/help": "справка",
     "/exit": "выход",
 }
@@ -739,16 +740,19 @@ class _ChatApp:
         *,
         demo: bool,
         recovery: Recovery | None,
+        show_thinking: bool = False,
+        explicit_model: bool = False,
     ) -> None:
         self.session = session
         self.errors = errors
         self.demo = demo
         self.recovery = recovery
+        self.explicit_model = explicit_model
         self.tty = sys.stdin.isatty() and sys.stdout.isatty()
         self.cloud = session.profile.provider != "demo"
         self.presets = _cloud_presets() if self.cloud else ()
         self.stats = Stats()
-        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud, show_thinking=False)
+        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud, show_thinking=show_thinking)
         self.commands = self._collect_commands()
         self.transforms = any(
             type(h).after_model is not Hook.after_model for h in session.hooks.entries
@@ -816,7 +820,20 @@ class _ChatApp:
         if parts:
             print("  " + " · ".join(parts))
         if self.cloud:
-            print("  Alt+Enter — перенос строки · /think — рассуждения · /exit — выход")
+            print(
+                "  Alt+Enter — перенос строки · /model — смена модели · "
+                "/settings — настройки · /exit — выход"
+            )
+
+    def _persist_setting(self, key: str, value: object) -> bool:
+        if self.demo or not self.cloud:
+            return False
+        try:
+            save_settings(self.session.profile.profile_id, {key: value})
+            return True
+        except (OSError, MemoryErrorLocal):
+            LOG.warning("settings_save_failed")
+            return False
 
     def _handle_model(self, arg: str) -> None:
         if not arg:
@@ -846,11 +863,13 @@ class _ChatApp:
         self.session.set_model(updated.provider, updated.model, updated.model_key)
         if self.recovery:
             self.recovery.profile = self.session.profile
+        saved = self._persist_setting("model", target)
         LOG.info(
             "model_switched",
             extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
         )
-        print(f"Модель переключена: {self.model_badge} · {self.model_name}")
+        suffix = " (сохранена по умолчанию)" if saved else ""
+        print(f"Модель переключена: {self.model_badge} · {self.model_name}{suffix}")
         if self.session.history_size:
             print(
                 "  Внимание: история текущего диалога будет передана новой модели (сбросить: /new)."
@@ -866,15 +885,43 @@ class _ChatApp:
             )
         elif mode in {"on", "вкл", "1", "true"}:
             self.view.show_thinking = True
+            self._persist_setting("show_thinking", True)
             print("Показ рассуждений в терминале: включён.")
         elif mode in {"off", "выкл", "0", "false"}:
             self.view.show_thinking = False
+            self._persist_setting("show_thinking", False)
             print(
                 "Показ рассуждений в терминале: скрыт "
                 "(расход токенов на рассуждения задаётся настройкой модели)."
             )
         else:
             print("Используйте /think on или /think off.")
+
+    def _handle_settings(self) -> None:
+        profile = self.session.profile
+        saved = {} if self.demo else load_settings(profile.profile_id)
+        saved_model = saved.get("model")
+        model_note = f"{self.model_badge} ({self.model_name})" + (
+            f" · по умолчанию: {saved_model}" if isinstance(saved_model, str) else ""
+        )
+        think_state = "включён (on)" if self.view.show_thinking else "скрыт (off)"
+        files_cap = self.session.capabilities.get("files")
+        ws = getattr(files_cap, "workspace", None)
+        print("Настройки чата")
+        print(f"  Модель:        {model_note}  (сменить: /model имя)")
+        print(f"  Рассуждения:   {think_state}  (переключить: /think on|off)")
+        if ws is not None:
+            print(f"  Рабочая папка: {ws.root}")
+        archive_state = (
+            "включена" if (self.session.archive and self.session.archive.enabled) else "отключена"
+        )
+        print(f"  История:       {archive_state}")
+        print(f"  Журнал:        {active_log_path()}")
+        if not self.demo:
+            try:
+                print(f"  Файл настроек: {profile_path(profile.profile_id) / 'settings.json'}")
+            except (OSError, MemoryErrorLocal):
+                pass
 
     def _handle_stats(self) -> None:
         profile = self.session.profile
@@ -920,6 +967,9 @@ class _ChatApp:
             return "handled"
         if command.casefold() == "/think":
             self._handle_think(arg)
+            return "handled"
+        if cmd == "/settings":
+            self._handle_settings()
             return "handled"
         if cmd == "/tools":
             for spec in self.session.tools:
@@ -1018,8 +1068,30 @@ class _ChatApp:
         return None
 
     def run(self) -> int:
+        fallback_note = ""
         if self.cloud:
             remote = _build_provider(self.session.profile, self.stream, self.view.emit_reasoning)
+            if remote is None and not self.explicit_model:
+                original = self.model_badge
+                for alt in self.presets:
+                    if alt == original:
+                        continue
+                    cand_profile = apply_model(self.session.profile, alt)
+                    cand_provider = _build_provider(
+                        cand_profile, self.stream, self.view.emit_reasoning
+                    )
+                    if cand_provider is not None:
+                        remote = cand_provider
+                        self.session.set_model(
+                            cand_profile.provider, cand_profile.model, cand_profile.model_key
+                        )
+                        if self.recovery:
+                            self.recovery.profile = self.session.profile
+                        fallback_note = (
+                            f"  Модель {original} недоступна (нет ключа); "
+                            f"выбрана доступная: {alt}. Сменить: /model"
+                        )
+                        break
             if remote is None:
                 LOG.warning("missing_key")
                 print(self.errors["missing_key"], file=sys.stderr)
@@ -1048,6 +1120,8 @@ class _ChatApp:
             extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
         )
         self._print_banner()
+        if fallback_note:
+            print(fallback_note)
         try:
             while True:
                 try:
@@ -1108,7 +1182,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     from .cli import Parser
 
     presets = _cloud_presets()
-    parser = Parser(prog="python3 -m agent chat", allow_abbrev=False)
+    parser = Parser(prog="smith chat", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     mode.add_argument("--demo", action="store_true", help="локальный показ без сети и LLM")
@@ -1116,7 +1190,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
         "--model",
         choices=presets,
         default=None,
-        help="модель из models.toml (" + ", ".join(presets) + ")",
+        help="модель на один запуск (" + ", ".join(presets) + "); по умолчанию берётся из /model",
     )
     parser.add_argument(
         "--workspace",
@@ -1138,10 +1212,17 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             loaded = demo_profile() if args.demo else load_profile(args.profile)
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
+            saved: dict[str, object] = (
+                {} if (args.demo or loaded.provider == "demo") else load_settings(loaded.profile_id)
+            )
             if args.model:
                 if loaded.provider == "demo":
                     raise ValueError("demo_model")
                 loaded = apply_model(loaded, args.model)
+            elif loaded.provider != "demo":
+                saved_model = saved.get("model")
+                if isinstance(saved_model, str) and saved_model in presets:
+                    loaded = apply_model(loaded, saved_model)
             session = stack.enter_context(open_session(loaded, chat=True))
             if args.recover and not session.archive:
                 print("Для --recover нужен профиль с sessions = true.", file=sys.stderr)
@@ -1159,7 +1240,14 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             LOG.error("profile_failed")
             print(errors["config_error"], file=sys.stderr)
             return 1
-        return chat_loop(session, errors, demo=args.demo, recovery=recovery)
+        return chat_loop(
+            session,
+            errors,
+            demo=args.demo,
+            recovery=recovery,
+            show_thinking=bool(saved.get("show_thinking", False)),
+            explicit_model=bool(args.model),
+        )
 
 
 def chat_loop(
@@ -1168,5 +1256,14 @@ def chat_loop(
     *,
     demo: bool = False,
     recovery: Recovery | None = None,
+    show_thinking: bool = False,
+    explicit_model: bool = False,
 ) -> int:
-    return _ChatApp(session, errors, demo=demo, recovery=recovery).run()
+    return _ChatApp(
+        session,
+        errors,
+        demo=demo,
+        recovery=recovery,
+        show_thinking=show_thinking,
+        explicit_model=explicit_model,
+    ).run()

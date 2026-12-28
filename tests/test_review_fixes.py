@@ -428,5 +428,197 @@ class Step2ParsingSecretsWebAndRetryTests(unittest.TestCase):
             sleeper.assert_not_called()
 
 
+class Step3ChatSettingsAndCliTests(unittest.TestCase):
+    def test_chat_persists_model_and_thinking_settings_across_runs(self) -> None:
+        import io
+        import os
+        import stat
+        from contextlib import chdir, redirect_stdout
+
+        from agent.cli import main
+        from agent.storage import load_settings, profile_path
+
+        def fake_build(profile: Profile, emit: object, emit_reasoning: object) -> object | None:
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    return ModelResponse(Answer(f"ok:{profile.model_key}"))
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            work = Path(folder) / "work"
+            work.mkdir()
+            env = {**os.environ, "AGENT_HOME": str(home), "AGENT_LOG_LEVEL": "info"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("agent.chat._build_provider", side_effect=fake_build),
+            ):
+                # Session 1: switch model & think inside chat -> saved to settings.json (0600).
+                out1 = io.StringIO()
+                with (
+                    patch("sys.stdin", io.StringIO("/model nvidia\n/think on\n/settings\n/exit\n")),
+                    redirect_stdout(out1),
+                ):
+                    self.assertEqual(main(["chat", "--workspace", str(work)]), 0)
+                self.assertIn("сохранена по умолчанию", out1.getvalue())
+                self.assertIn("Настройки чата", out1.getvalue())
+                self.assertIn("по умолчанию: nvidia", out1.getvalue())
+                settings_file = profile_path("agent") / "settings.json"
+                self.assertEqual(stat.S_IMODE(settings_file.stat().st_mode), 0o600)
+                self.assertEqual(load_settings("agent"), {"model": "nvidia", "show_thinking": True})
+
+                # Session 2: launch chat with NO --model flag -> restores nvidia + show_thinking!
+                out2 = io.StringIO()
+                with (
+                    patch("sys.stdin", io.StringIO("/settings\n/exit\n")),
+                    redirect_stdout(out2),
+                ):
+                    self.assertEqual(main(["chat", "--workspace", str(work)]), 0)
+                self.assertIn("◆ Agent · nvidia", out2.getvalue())
+                self.assertIn("включён (on)", out2.getvalue())
+
+                # Session 3: one-run CLI --model cloudflare does NOT clobber saved default nvidia.
+                out3 = io.StringIO()
+                with (
+                    patch("sys.stdin", io.StringIO("/exit\n")),
+                    redirect_stdout(out3),
+                ):
+                    self.assertEqual(
+                        main(["chat", "--model", "cloudflare", "--workspace", str(work)]), 0
+                    )
+                self.assertIn("◆ Agent · cloudflare", out3.getvalue())
+                self.assertEqual(load_settings("agent").get("model"), "nvidia")
+
+    def test_chat_auto_falls_back_to_ready_preset_when_default_key_missing(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stdout
+
+        from agent.cli import main
+
+        def only_alibaba(profile: Profile, emit: object, emit_reasoning: object) -> object | None:
+            if profile.model_key != "alibaba":
+                return None
+
+            class Fake:
+                def complete(self, request: object, *, timeout: float) -> ModelResponse:
+                    return ModelResponse(Answer("ok"))
+
+                def close(self) -> None:
+                    pass
+
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            out = io.StringIO()
+            with (
+                patch.dict(os.environ, {"AGENT_HOME": folder}, clear=False),
+                patch("agent.chat._build_provider", side_effect=only_alibaba),
+                patch("sys.stdin", io.StringIO("/exit\n")),
+                redirect_stdout(out),
+            ):
+                self.assertEqual(main(["chat", "--workspace", folder]), 0)
+            self.assertIn("выбрана доступная: alibaba", out.getvalue())
+            self.assertIn("◆ Agent · alibaba", out.getvalue())
+
+    def test_smith_oneshot_uses_agent_profile_multiline_pipe_and_quiet_stderr(self) -> None:
+        import io
+        import os
+        from contextlib import chdir, redirect_stderr, redirect_stdout
+
+        from agent.cli import main, smith_main
+        from agent.storage import save_settings
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            home = Path(folder) / "home"
+            log_file = Path(folder) / "logs" / "smith.jsonl"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "AGENT_HOME": str(home),
+                "AGENT_LOG_PATH": str(log_file),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                # 1. smith '/tasks' uses real agent.toml (NOT demo), and stderr stays quiet!
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                    patch("sys.stdin", io.StringIO("")),
+                ):
+                    code = smith_main(["/tasks"])
+                self.assertEqual(code, 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertIn("Задач нет", out.getvalue())
+                self.assertTrue(log_file.exists())
+
+                # 2. smith --demo '12*7' runs offline demo cleanly.
+                out2, err2 = io.StringIO(), io.StringIO()
+                with (
+                    redirect_stdout(out2),
+                    redirect_stderr(err2),
+                    patch("sys.stdin", io.StringIO("")),
+                ):
+                    code2 = smith_main(["--demo", "12*7"])
+                self.assertEqual((code2, out2.getvalue(), err2.getvalue()), (0, "84\n", ""))
+
+                # 3. smith one-shot picks up saved model from settings.json.
+                save_settings("agent", {"model": "nvidia"})
+                seen_models: list[str] = []
+
+                def fake_provider(profile: Profile) -> object:
+                    seen_models.append(profile.model_key)
+                    return _stub(Answer("ответ"))
+
+                out3, err3 = io.StringIO(), io.StringIO()
+                with (
+                    redirect_stdout(out3),
+                    redirect_stderr(err3),
+                    patch("sys.stdin", io.StringIO("строка один\nстрока два\n")),
+                    patch("agent.cli.provider_for", side_effect=fake_provider),
+                ):
+                    code3 = smith_main([])
+                self.assertEqual(code3, 0)
+                self.assertEqual(seen_models, ["nvidia"])
+                self.assertEqual(out3.getvalue().strip(), "ответ")
+
+                # 4. Multi-line piped stdin reaches run_task intact (not truncated at line 1).
+                seen_questions: list[str] = []
+
+                def capture_run(task: str, *a: object, **kw: object) -> object:
+                    from agent.core import Result
+
+                    seen_questions.append(task)
+                    return Result("ok", "ok", 1, 0, 0)
+
+                out4 = io.StringIO()
+                with (
+                    redirect_stdout(out4),
+                    patch("sys.stdin", io.StringIO("первая строка\nвторая строка\n")),
+                    patch("agent.cli.run_task", side_effect=capture_run),
+                ):
+                    self.assertEqual(main([]), 0)
+                self.assertEqual(seen_questions, ["первая строка\nвторая строка"])
+
+    def test_files_and_skill_commands_handle_tab_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            work = root / "work"
+            sub = work / "docs"
+            sub.mkdir(parents=True)
+            (sub / "readme.md").write_text("# hi\n", encoding="utf-8")
+            with isolated_home(home), open_session(_agent_profile(work)) as session:
+                files_out = session.local("/files\tdocs")
+                self.assertIsNotNone(files_out)
+                self.assertIn("readme.md", files_out or "")
+                skill_out = session.local("/skill\toff")
+                self.assertIsNotNone(skill_out)
+                self.assertIn("режим навыков: off", (skill_out or "").casefold())
+
+
 if __name__ == "__main__":
     unittest.main()

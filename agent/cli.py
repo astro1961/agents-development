@@ -13,10 +13,13 @@ from typing import NoReturn
 from .config import DEFAULT_PROFILE, apply_model, demo_profile, load_models, load_profile
 from .core import Result, run_task
 from .harness import Session
+from .hooks import Deny
 from .memory import MemoryErrorLocal
 from .observability import LOG, logging_session, safe
 from .providers import ProviderFailure
 from .runtime import open_session, provider_for
+from .storage import load_settings
+from .tools import ToolCall
 
 _ERRORS = {
     "error": "Ошибка расширения агента.",
@@ -57,21 +60,45 @@ class Parser(argparse.ArgumentParser):
         raise ValueError("usage")
 
 
-def execute(argv: Sequence[str]) -> Result:
+def _tty_approve(call: ToolCall) -> bool | Deny:
+    from .chat import format_approval_preview
+
+    full = False
+    while True:
+        preview = format_approval_preview(call, full=full)
+        print("".join(item[1] for item in preview), file=sys.stderr, flush=True)
+        try:
+            print("  Разрешить этот вызов? [да/Нет] ", end="", file=sys.stderr, flush=True)
+            answer = sys.stdin.readline()
+        except EOFError:
+            return False
+        except UnicodeError:
+            return Deny("Некорректный ввод при подтверждении. Повторите запрос.", terminal=False)
+        if not answer:
+            return False
+        normalized = answer.strip().casefold()
+        if not full and normalized in {"полный", "п", "full", "show"}:
+            full = True
+            continue
+        if normalized in {"да", "д", "yes", "y"}:
+            return True
+        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+
+
+def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:
     parser = Parser(
         prog="smith",
         description="Персональный агент. Без аргументов в терминале запускает чат (smith chat).",
         allow_abbrev=False,
     )
     parser.add_argument("task", nargs="?", help="задача в кавычках или ввод через stdin")
-    parser.add_argument(
-        "--profile", type=Path, default=None, help="файл конфигурации TOML (по умолчанию деморежим)"
-    )
+    parser.add_argument("--profile", type=Path, default=None, help="файл конфигурации TOML")
+    parser.add_argument("--demo", action="store_true", help="локальный демо-режим без сети и LLM")
     parser.add_argument(
         "--model",
         type=str,
         default=None,
-        help="модель из models.toml (" + ", ".join(load_models()) + ")",
+        help="модель на один запуск (" + ", ".join(load_models()) + ")",
     )
     parser.add_argument(
         "--workspace", type=Path, default=None, help="рабочая папка для files/tables"
@@ -81,16 +108,31 @@ def execute(argv: Sequence[str]) -> Result:
         args = parser.parse_args(argv)
     except ValueError:
         return Result("usage_error", None, 0, 0, 0)
+    if args.demo and (args.profile is not None or args.model is not None):
+        return Result("usage_error", None, 0, 0, 0)
     with ExitStack() as stack:
         try:
             if args.profile is not None:
                 loaded = load_profile(args.profile)
                 if args.model is not None:
                     loaded = apply_model(loaded, args.model)
-            elif args.model is None or args.model == "demo":
+            elif args.demo or args.model == "demo":
                 loaded = demo_profile()
-            else:
+            elif args.model is not None:
                 loaded = apply_model(load_profile(DEFAULT_PROFILE), args.model)
+            elif default_cloud:
+                loaded = load_profile(DEFAULT_PROFILE)
+                saved = load_settings(loaded.profile_id)
+                saved_model = saved.get("model")
+                models = load_models()
+                if (
+                    isinstance(saved_model, str)
+                    and saved_model in models
+                    and models[saved_model].provider != "demo"
+                ):
+                    loaded = apply_model(loaded, saved_model)
+            else:
+                loaded = demo_profile()
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
             session = stack.enter_context(open_session(loaded))
@@ -114,10 +156,16 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
             )
         if args.task is not None:
             task = args.task
-        else:
+        elif sys.stdin.isatty():
             limit = session.profile.limits.context_chars
             raw_line = sys.stdin.readline(limit + 2)
             task = raw_line.rstrip("\r\n")
+            if len(task) > limit:
+                return Result("context_limit", None, 0, 0, 0)
+        else:
+            limit = session.profile.limits.context_chars
+            raw_text = sys.stdin.read(limit + 2)
+            task = raw_text.rstrip("\r\n")
             if len(task) > limit:
                 return Result("context_limit", None, 0, 0, 0)
     except (OSError, UnicodeError):
@@ -138,7 +186,8 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
     except ProviderFailure as exc:
         LOG.warning("missing_key")
         return Result(exc.status, None, 0, 0, 0)
-    return run_task(task, session, provider)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not args.json
+    return run_task(task, session, provider, approve=_tty_approve if interactive else None)
 
 
 def _has_json_flag(argv: Sequence[str]) -> bool:
@@ -184,7 +233,7 @@ def _is_chat_invocation(argv: Sequence[str]) -> tuple[bool, Sequence[str]]:
     return True, argv
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, default_cloud: bool = False) -> int:
     argv = sys.argv[1:] if argv is None else argv
     is_chat, chat_argv = _is_chat_invocation(argv)
     json_mode = False if is_chat else _has_json_flag(argv)
@@ -194,7 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from .chat import chat_main
 
                 return chat_main(chat_argv, _ERRORS)
-            result = execute(argv)
+            result = execute(argv, default_cloud=default_cloud)
     except OSError:
         result = Result("log_error", None, 0, 0, 0)
     except ValueError:
@@ -224,4 +273,4 @@ def smith_main(argv: Sequence[str] | None = None) -> int:
         os.environ["AGENT_LOG_PATH"] = str(
             state_root / "agents-development" / "logs" / "agent.jsonl"
         )
-    return main(argv)
+    return main(argv, default_cloud=True)
