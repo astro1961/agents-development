@@ -55,7 +55,8 @@ SECRET = re.compile(
     r"|(?<!\w)(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8}"
     r"|(?-i:(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}))"
     r"|(?-i:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)"
-    r"|[a-z][a-z0-9+.-]*://[^/\s:@?#]+:[^/\s@?#]+@"
+    r"|(?:https?|ftps?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|"
+    r"amqps?|smtps?|ssh|ldaps?|sftp)://[^/\s:@?#]+:[^/\s@?#]+@"
     r"|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY"
 )
 

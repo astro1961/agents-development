@@ -274,7 +274,7 @@ def _parse_docx(raw: bytes) -> str:
                 out.append("\n".join(table_lines))
     joined = "\n\n".join(out)
     if has_secret(joined):
-        raise RejectedArguments
+        raise RejectedArguments("secret_detected")
     return joined
 
 
@@ -380,7 +380,7 @@ def _parse_pdf(raw: bytes, timeout: float) -> str:
     raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n")
     joined = "\n".join(line.rstrip() for line in raw_text.splitlines()).strip()
     if has_secret(joined):
-        raise RejectedArguments
+        raise RejectedArguments("secret_detected")
     return joined
 
 
@@ -795,6 +795,13 @@ class Workspace:
             return ""
         missing = parts[len(prefix)]
         missing_cf = missing.casefold()
+        if len(prefix) == 0 and missing_cf == self.root.name.casefold():
+            rest = "/".join(parts[1:])
+            target_hint = f"«{rest}»" if rest else "«.»"
+            return (
+                f" Вы уже внутри рабочей папки «{safe(self.root.name)}» — "
+                f"передайте путь {target_hint} без ведущего имени рабочей папки."
+            )
         by_cf = {name.casefold(): (name, is_dir) for name, is_dir in siblings}
         close_keys = difflib.get_close_matches(missing_cf, list(by_cf), n=3, cutoff=0.5)
         suggestions: list[str] = []
@@ -1080,7 +1087,7 @@ class Workspace:
         if len(full_header) + 1 + len("\n".join(cleaned_numbered)) <= budget:
             full_text = "\n".join(numbered)
             if has_secret(full_text):
-                raise RejectedArguments
+                raise RejectedArguments("secret_detected")
             LOG.info("file_read", extra={"rows": len(selected)})
             return self.wrap_data(full_header, full_text)
         toc = ""
@@ -1123,7 +1130,7 @@ class Workspace:
         )
         body = "\n".join(kept) + footer + toc
         if has_secret(body):
-            raise RejectedArguments
+            raise RejectedArguments("secret_detected")
         LOG.info("file_read", extra={"rows": len(kept)})
         return self.wrap_data(header, body)
 

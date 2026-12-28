@@ -565,6 +565,26 @@ def run_task(
                             ctx.final_only = True
                             break
                     except InvalidArguments as exc:
+                        if (
+                            isinstance(exc, RejectedArguments)
+                            and str(exc) == "secret_detected"
+                            and call.name == "file_read"
+                        ):
+                            reserved_calls -= 1
+                            ctx.tool_calls += 1
+                            note = (
+                                "Файл пропущен фильтром секретов: в содержимом найден фрагмент, "
+                                "похожий на ключ, токен или пароль. Продолжай без этого файла."
+                            )
+                            ctx.actions.append(
+                                ActionRecord(call, "failed", "secret_detected", mutating=False)
+                            )
+                            obs = session.hooks.after_tool(
+                                ctx, Observation(call, note, group, error=True)
+                            )
+                            ctx.end_attempt("tool_failed")
+                            ctx.observations += (obs,)
+                            continue
                         reason = safe(str(exc))[:160]
                         detail_msg = (
                             "отклонённые аргументы"

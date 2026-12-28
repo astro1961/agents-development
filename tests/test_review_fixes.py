@@ -1587,6 +1587,65 @@ class Step8ChatErgonomicsAndContextCarryoverTests(unittest.TestCase):
         narrow_plain = "".join(i[1] for i in render_markdown(src_md, width=32))
         self.assertTrue(all(len(ln) <= 32 for ln in narrow_plain.splitlines()))
 
+    def test_workspace_home_hint_root_name_suggestion_and_graceful_secret_skip(self) -> None:
+        from agent.storage import has_secret
+
+        # 1. Doc placeholder scheme://user:pass@ does NOT false-positive, real URL creds DO.
+        self.assertFalse(has_secret("учётные данные в URL (scheme://user:pass@)"))
+        self.assertTrue(has_secret("https://alice:secret123@example.org/api"))
+        self.assertTrue(has_secret("postgres://admin:superpass@db.internal:5432/app"))
+
+        # 2. DESIGN.md in this repo is readable without secret false positive.
+        repo_root = Path(__file__).resolve().parents[1]
+        repo_ws = Workspace(repo_root, 8000)
+        design_out = repo_ws.file_read({"path": "DESIGN.md"}, 5.0)
+        self.assertIn("Проектные решения", design_out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, work = root / "home", root / "myproj"
+            home.mkdir()
+            work.mkdir()
+            (work / "ok.md").write_text("# Good\nПолезный текст.\n", encoding="utf-8")
+            (work / "leak.txt").write_text("api_key=sk-1234567890abcdefghij\n", encoding="utf-8")
+            ws = Workspace(work, 4000)
+
+            # 3. Repeating workspace root name gives explicit hint to omit it.
+            bad_root = ws.file_list({"path": "myproj"}, 5.0)
+            self.assertIn("Вы уже внутри рабочей папки «myproj»", bad_root)
+            self.assertIn("«.»", bad_root)
+
+            # 4. In run_task, secret-bearing file_read skips gracefully without leaking or aborting!
+            with isolated_home(home), open_session(_agent_profile(work)) as session:
+                llm = _stub(
+                    ToolCall("file_read", {"path": "leak.txt"}),
+                    ToolCall("file_read", {"path": "ok.md"}),
+                    Answer("leak.txt пропущен фильтром, ok.md прочитан."),
+                )
+                res = run_task("проверь файлы", session, llm)
+                self.assertEqual(res.status, "ok")
+                self.assertEqual(res.tool_calls, 2)
+                req2 = llm.complete.call_args_list[1].args[0]
+                self.assertIn("Файл пропущен фильтром секретов", req2.observations[0].result)
+                self.assertNotIn("sk-1234567890", req2.observations[0].result)
+
+                # Path traversal / .env still fail-closed immediately!
+                res_env = run_task(
+                    "читай .env",
+                    session,
+                    _stub(ToolCall("file_read", {"path": ".env"})),
+                )
+                self.assertEqual(res_env.status, "invalid_arguments")
+
+            # 5. FilesHook explains home directory (~) when workspace IS home.
+            with (
+                isolated_home(home),
+                patch("agent.policies.Path.home", return_value=work),
+                open_session(_agent_profile(work)) as home_session,
+            ):
+                instr = home_session.request("привет").instructions
+                self.assertIn("домашний каталог пользователя (~)", instr)
+
 
 if __name__ == "__main__":
     unittest.main()
