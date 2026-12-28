@@ -15,6 +15,12 @@
 - **`alibaba`**: `qwen-flash` через международную точку Model Studio в Сингапуре (`https://dashscope-intl.aliyuncs.com/compatible-mode/v1`). Для автоматической остановки после бесплатной квоты включите [Free Quota Only](https://www.alibabacloud.com/help/en/model-studio/new-free-quota).
 - **`cloudflare`**: `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (Workers AI). Требует токен `CLOUDFLARE_API_TOKEN` и идентификатор аккаунта `CLOUDFLARE_ACCOUNT_ID`. Дневной расход сверяйте с [условиями Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/).
 
+## Google Gemini (`gemini`)
+
+Пресет использует `gemini-3.1-flash-lite` через [совместимый с OpenAI интерфейс Google](https://ai.google.dev/gemini-api/docs/openai). Запуск на один раз — `smith --model gemini 'Вычисли 27*8 через calculate'`. Для сохранения выбора в чате введи `/model gemini`. Модель в общем профиле остаётся NVIDIA.
+
+Ключ берётся из `GOOGLE_API_KEY` окружения либо из первого по имени подходящего файла `geminiapikey-*` в каталоге ключей. В файле нужна строка `GOOGLE_API_KEY=...`. Пустые значения, симлинки и файлы с несколькими жёсткими ссылками пропускаются. Автоматического переключения аккаунта при ответе API с ошибкой нет. Проверка доступности в меню подтверждает только наличие ключа. До облачного запуска проверь квоту проекта Google.
+
 ## Локальный профиль (`local`)
 
 Запись `[models.local]` в [agent/models.toml](../agent/models.toml) указывает на `http://127.0.0.1:11434/v1` и модель `qwen3:8b` (Ollama). Сервер модели ставится отдельно; локальный протокол проверен на HTTP-фикстурах, включая потоковый ответ, вызовы инструментов и повтор транзиентных `429`/`5xx`.
@@ -32,6 +38,7 @@
 | Модель | Файл относительно `AGENT_ENV_DIR` | Что читается |
 | --- | --- | --- |
 | `nvidia` | `llm/providers.env` | `NVIDIA_API_KEY` |
+| `gemini` | `geminiapikey-*` | `GOOGLE_API_KEY` |
 | `alibaba` | `alibaba` | `ALIBABA_API_KEY` |
 | `cloudflare` | `cloudflare-workers` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
 

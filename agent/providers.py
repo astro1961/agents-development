@@ -36,6 +36,7 @@ def message_cost(msg: Message) -> int:
         cost += (
             len(call.name)
             + len(call.call_id or "")
+            + len(call.google_thought_signature or "")
             + len(json.dumps(args, ensure_ascii=False, default=str))
         )
     return cost

@@ -18,7 +18,7 @@ from http.client import (
 from typing import Any
 
 from .config import DEFAULT_MODEL, Model, endpoint
-from .credentials import CLOUDFLARE, NVIDIA, credential
+from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
 from .observability import LOG
 from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
@@ -74,7 +74,7 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                         {"role": "tool", "tool_call_id": cid, "content": by_id.get(cid, "")}
                     )
             else:
-                actions = [
+                actions: list[dict[str, Any]] = [
                     {
                         "id": call.call_id or f"call_{i}_{idx}",
                         "type": "function",
@@ -85,6 +85,12 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                     }
                     for idx, call in enumerate(msg.tool_calls)
                 ]
+                if request.model.base_url == GEMINI:
+                    for action, call in zip(actions, msg.tool_calls, strict=True):
+                        if call.google_thought_signature:
+                            action["extra_content"] = {
+                                "google": {"thought_signature": call.google_thought_signature}
+                            }
                 messages.append(
                     {"role": "assistant", "content": msg.content, "tool_calls": actions}
                 )
@@ -156,7 +162,8 @@ def _call(call: dict[str, Any]) -> ToolCall:
         or (identifier is not None and (not isinstance(identifier, str) or not identifier.strip()))
     ):
         raise ProviderFailure("invalid_response")
-    return ToolCall(name, args, identifier)
+    signature = ((call.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+    return ToolCall(name, args, identifier, signature if isinstance(signature, str) else None)
 
 
 def _reasoning_text(message: dict[str, Any]) -> str:
@@ -423,6 +430,8 @@ def read_stream(
                     index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
                 entry["id"] += call.get("id") or ""
+                if call.get("extra_content"):
+                    entry["extra_content"] = call["extra_content"]
                 function = call.get("function") or {}
                 for key in ("name", "arguments"):
                     entry["function"][key] += function.get(key) or ""

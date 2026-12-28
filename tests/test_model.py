@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -179,6 +180,34 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(meta.finish_reason, "length")
         self.assertEqual(meta.usage["reasoning_tokens"], 6)
         self.assertNotIn("hidden", repr(meta) + repr(log.output))
+
+    def test_gemini_tool_signature_round_trip_json_and_stream_only_for_google(self) -> None:
+        model = load_profile(model="gemini").model
+        signed = function(0, "27*8")
+        signed["extra_content"] = {"google": {"thought_signature": "opaque-test"}}
+        raw = response("stop", tool_calls=[signed])
+        event = {"choices": [{"delta": {"tool_calls": [signed]}, "finish_reason": "stop"}]}
+        stream = Mock()
+        stream.readline = io.BytesIO(
+            ("data: " + json.dumps(event) + "\ndata: [DONE]\n").encode()
+        ).readline
+        for response_obj in (decode(raw), read_stream(stream, None, float("inf"))):
+            call = response_obj.decision
+            assert isinstance(call, ToolCall)
+            messages = (
+                Message("user", "test"),
+                Message("assistant", tool_calls=(call,)),
+                Message("tool", "216", tool_call_id="id0"),
+            )
+            req = Request("test", messages, model=model, final_only=True)
+            body = payload(req)
+            self.assertNotIn("reasoning_effort", body)
+            self.assertEqual(
+                body["messages"][2]["tool_calls"][0]["extra_content"], signed["extra_content"]
+            )
+            self.assertNotIn("opaque-test", repr(call))
+            other = replace(req, model=load_profile(model="alibaba").model)
+            self.assertNotIn("opaque-test", json.dumps(payload(other)))
 
     def test_malformed_batch(self) -> None:
         call = function(0, "1+2")

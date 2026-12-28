@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from agent.chat import api_key
 from agent.config import load_models, load_profile
-from agent.credentials import ALIBABA, CLOUDFLARE, NVIDIA, credential
+from agent.credentials import ALIBABA, CLOUDFLARE, GEMINI, NVIDIA, credential
 from agent.llm import compatible_provider
 from agent.providers import ProviderFailure
 from agent.runtime import provider_for
@@ -59,6 +59,28 @@ class CredentialTests(unittest.TestCase):
         (self.root / ".hermes").mkdir()
         (self.root / ".hermes/.env").write_text("NVIDIA_API_KEY=other-account")
         self.assertEqual(api_key(), "")
+
+    def test_gemini_key_selection_and_official_endpoint_only(self) -> None:
+        profile = load_profile(model="gemini")
+        self.assertEqual(profile.model.base_url, GEMINI)
+        self.assertEqual(profile.model.api_key_env, "GOOGLE_API_KEY")
+        self.assertEqual(profile.model.name, "gemini-3.1-flash-lite")
+        self.assertIsNone(compatible_provider(profile.model))
+        os.environ["AGENT_ENV_DIR"] = str(self.directory)
+        (self.directory / "unrelated").write_text("GOOGLE_API_KEY=unrelated")
+        (self.directory / "geminiapikey-0").symlink_to(self.directory / "unrelated")
+        (self.directory / "geminiapikey-1").write_text("GOOGLE_API_KEY='unterminated")
+        self.assertIsNone(compatible_provider(profile.model))
+        (self.directory / "geminiapikey-b").write_text("GOOGLE_API_KEY=second")
+        (self.directory / "geminiapikey-a").write_text("export GOOGLE_API_KEY='first' # comment")
+        self.assertEqual(credential(GEMINI, "GOOGLE_API_KEY"), "first")
+        self.assertIsNotNone(compatible_provider(profile.model))
+        self.assertNotIn("GOOGLE_API_KEY", os.environ)
+        self.assertEqual(credential(ALIBABA, "GOOGLE_API_KEY"), "")
+        os.environ["GOOGLE_API_KEY"] = "override"
+        self.assertEqual(credential(GEMINI, "GOOGLE_API_KEY"), "override")
+        self.assertEqual(credential(GEMINI + "/other", "GOOGLE_API_KEY"), "")
+        self.assertEqual(credential("https://example.org/v1", "GOOGLE_API_KEY"), "")
 
     def test_account_id_only_in_transport(self) -> None:
         os.environ["AGENT_ENV_DIR"] = str(self.directory)

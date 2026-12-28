@@ -11,7 +11,9 @@ from .observability import LOG
 NVIDIA = "https://integrate.api.nvidia.com/v1"
 ALIBABA = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
 _FILES = {
+    (GEMINI, "GOOGLE_API_KEY"): "geminiapikey-*",
     (NVIDIA, "NVIDIA_API_KEY"): "llm/providers.env",
     (ALIBABA, "ALIBABA_API_KEY"): "alibaba",
     (CLOUDFLARE, "CLOUDFLARE_API_TOKEN"): "cloudflare-workers",
@@ -94,9 +96,25 @@ def credential(base_url: str, name: str) -> str:
     root = Path(directory)
     if not root.is_absolute():
         return ""
-    try:
-        fd = _open_under(root, Path(relative).parts)
-        return _parse_value(fd, name)
-    except (OSError, ValueError):
-        LOG.warning("key_file_unavailable")
+    if relative.endswith("*"):
+        try:
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                candidates = sorted(
+                    n for n in os.listdir(directory_fd) if n.startswith(relative[:-1])
+                )
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            LOG.warning("key_file_unavailable")
+            return ""
+    else:
+        candidates = [relative]
+    for candidate in candidates:
+        try:
+            fd = _open_under(root, Path(candidate).parts)
+            if value := _parse_value(fd, name).strip():
+                return value
+        except (OSError, ValueError):
+            LOG.warning("key_file_unavailable")
     return ""
