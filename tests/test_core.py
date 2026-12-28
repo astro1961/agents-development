@@ -118,9 +118,9 @@ class EngineTests(unittest.TestCase):
     def test_step_limit_and_tool_limit_wrap_up(self) -> None:
         res_step = run_task("x", self.new_session(max_steps=1), Script(CALL))
         self.assertEqual(
-            (res_step.status, res_step.steps, res_step.tool_calls), ("step_limit", 1, 1)
+            (res_step.status, res_step.steps, res_step.tool_calls), ("step_limit", 1, 0)
         )
-        self.execute.reset_mock()
+        self.execute.assert_not_called()
         res_tool = run_task(
             "x", self.new_session(max_tool_calls=0), Script(CALL, Answer("без инструментов"))
         )
@@ -135,7 +135,9 @@ class EngineTests(unittest.TestCase):
         other = ToolCall("lookup", {"query": "other"})
         low_calls = Budget(steps=4, calls=1)
         res_batch = run_task("x", self.session, Script(ToolBatch((CALL, other))), budget=low_calls)
-        self.assertEqual((res_batch.status, res_batch.tool_calls), ("budget_limit", 1))
+        self.assertEqual((res_batch.status, res_batch.tool_calls), ("budget_limit", 0))
+        self.execute.assert_not_called()
+        self.assertEqual((low_calls.steps, low_calls.calls), (3, 1))
 
     def test_mutating_tool_blocks_duplicate_call_before_second_execute(self) -> None:
         writer = Mock(return_value="created")
@@ -201,7 +203,7 @@ class EngineTests(unittest.TestCase):
 
     def test_timeout_handling_and_shared_deadline(self) -> None:
         model = Script(CALL, Answer("late"))
-        with patch("agent.core.time.monotonic", side_effect=[0, 0, 0, 1, 3, 3]):
+        with patch("agent.core.time.monotonic", side_effect=[0, 0, 0, 0, 1, 3, 3]):
             result = run_task("x", self.new_session(timeout_seconds=2), model)
         self.assertEqual((result.status, result.tool_calls), ("timeout", 1))
         self.assertEqual(len(model.requests), 1)
@@ -209,6 +211,24 @@ class EngineTests(unittest.TestCase):
         with patch("agent.core.time.monotonic", side_effect=[0, 0, 3, 3]):
             result = run_task("x", self.new_session(timeout_seconds=2), Script(CALL))
         self.assertEqual((result.status, result.steps), ("timeout", 1))
+
+    def test_late_answer_is_not_accepted(self) -> None:
+        with patch("agent.core.time.monotonic", side_effect=[0, 0, 3, 3]):
+            result = run_task("x", self.new_session(timeout_seconds=2), Script(Answer("late")))
+        self.assertEqual((result.status, result.answer), ("timeout", None))
+
+    def test_failed_mutation_exception_reported_and_reservation_refunded_on_cancel(self) -> None:
+        writer = Mock(side_effect=RuntimeError("private"))
+        tool = Tool(ToolSpec("write", "write", ("id",), mutating=True), writer)
+        session = Session(Profile("test", frozenset({"write"}), Limits()), Registry(tool))
+        call = ToolCall("write", {"id": "a"})
+        res = run_task("x", session, Script(call, Answer("ok")))
+        self.assertIn("Невыполненные изменения", res.answer or "")
+        self.assertNotIn("private", res.answer or "")
+        writer.side_effect = KeyboardInterrupt
+        budget = Budget(4, 2)
+        res = run_task("x", session, Script(ToolBatch((call, call))), budget=budget)
+        self.assertEqual((res.status, budget.steps, budget.calls), ("cancelled", 3, 1))
 
     def test_provider_error_and_cancellation(self) -> None:
         model = Mock()

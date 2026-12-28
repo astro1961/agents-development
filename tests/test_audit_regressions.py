@@ -21,6 +21,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from agent.budget import Budget
 from agent.chat import (
     _MAX_HISTORY_BYTES,
     _PrivateFileHistory,
@@ -404,6 +405,60 @@ class AuditRegressionTests(unittest.TestCase):
         text = Path("conc.txt").read_text(encoding="utf-8")
         self.assertIn("alpha", text)
         self.assertIn("beta", text)
+
+    def test_mutations_require_valid_siblings_and_capacity_before_approval(self) -> None:
+        write = ToolCall("file_write", {"path": "a.txt", "content": "a"})
+        second = ToolCall("file_write", {"path": "b.txt", "content": "b"})
+        bad = ToolCall("file_write", {"path": "b.txt"})
+        approve = Mock(return_value=True)
+        for sibling, limit, budget, status in (
+            (bad, 2, Budget(4, 2), "ok"),
+            (second, 2, Budget(4, 1), "budget_limit"),
+            (second, 1, Budget(4, 2), "ok"),
+            (second, 2, Budget(1, 2), "budget_limit"),
+        ):
+            profile = replace(
+                self.profile, limits=replace(self.profile.limits, max_tool_calls=limit)
+            )
+            with self.subTest(sibling=sibling, limit=limit), open_session(profile) as session:
+                result = run_task(
+                    "запиши",
+                    session,
+                    _stub(ToolBatch((write, sibling)), Answer("Готово")),
+                    approve=approve,
+                    budget=budget,
+                )
+                self.assertEqual((result.status, result.tool_calls), (status, 0))
+                if status == "ok":
+                    self.assertIn("Невыполненные изменения", result.answer or "")
+                approve.assert_not_called()
+                self.assertFalse(Path("a.txt").exists())
+                self.assertFalse(Path("b.txt").exists())
+        with open_session(self.profile) as session:
+            res = run_task("запиши", session, _stub(bad, Answer("Готово")), approve=approve)
+            self.assertIn("file_write b.txt", res.answer or "")
+            res = run_task(
+                "исправь", session, _stub(bad, second, Answer("Готово")), approve=approve
+            )
+            self.assertEqual(res.answer, "Готово")
+            self.assertEqual(Path("b.txt").read_text(), "b")
+
+    def test_no_mutation_in_final_only_even_after_output_limit(self) -> None:
+        write = ToolCall("file_write", {"path": "late.txt", "content": "bad"})
+        approve = Mock(return_value=True)
+        for initial in (
+            ToolCall("calculate", {"expression": "1+1"}),
+            ModelResponse(None, finish_reason="length"),
+        ):
+            profile = replace(self.profile, limits=replace(self.profile.limits, max_steps=2))
+            with open_session(profile) as session:
+                bot = Mock()
+                bot.complete.side_effect = [initial, write]
+                result = run_task("запиши", session, bot, approve=approve)
+                self.assertTrue(bot.complete.call_args.args[0].final_only)
+                self.assertEqual(result.status, "forbidden_tool")
+                self.assertFalse(Path("late.txt").exists())
+                approve.assert_not_called()
 
     def test_p1_7_action_error_batch_prevalidation_and_mutation_notice_on_failure(self) -> None:
         Path("exists.txt").write_text("keep", encoding="utf-8")

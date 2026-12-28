@@ -25,6 +25,7 @@ from .tools import (
     ActionError,
     InvalidArguments,
     RejectedArguments,
+    Tool,
     ToolCall,
     ToolFailure,
     canonical_call,
@@ -111,6 +112,12 @@ def run_task(
     output_retried = False
     consecutive_errors = 0
     pending_tool_ids: list[tuple[str, str]] = []
+    step_reserved = False
+    reserved_calls = 0
+    known = {spec.name: spec for spec in session.tools}
+    used_ids = {
+        c.call_id for msg in session.transcript.messages for c in msg.tool_calls if c.call_id
+    }
     call_seq = 0
 
     def remaining() -> float:
@@ -119,11 +126,42 @@ def run_task(
             raise TimeoutError
         return left
 
-    def next_call_id(call: ToolCall) -> ToolCall:
+    def assign_ids(batch: tuple[ToolCall, ...]) -> tuple[ToolCall, ...]:
         nonlocal call_seq
-        call_seq += 1
-        cid = call.call_id or f"call_{call_seq}"
-        return replace(call, call_id=cid)
+        supplied = {c.call_id for c in batch if c.call_id}
+        assigned = []
+        for call in batch:
+            cid = call.call_id
+            while not cid or cid in used_ids:
+                call_seq += 1
+                cid = f"call_{call_seq}"
+                if cid in supplied:
+                    cid = None
+            used_ids.add(cid)
+            assigned.append(replace(call, call_id=cid))
+        return tuple(assigned)
+
+    def failure(call: ToolCall, message: str) -> tuple[str, bool]:
+        spec = known.get(call.name)
+        if spec and spec.mutating:
+            target, label = _mutation_target(call)
+            reason = safe(message).strip().partition("\n")[0][:200] or "ошибка записи"
+            unresolved_failures[target] = (label, reason)
+        return message, True
+
+    def prepare(call: ToolCall) -> tuple[ToolCall, Tool] | str:
+        spec = known.get(call.name)
+        if spec is None:
+            return f"Ошибка: инструмент «{safe(call.name)[:60]}» не зарегистрирован."
+        if not isinstance(call.arguments, Mapping):
+            return "Ошибка: аргументы инструмента должны быть объектом JSON."
+        cleaned = clean_optional_args(spec, call.arguments)
+        call = replace(call, arguments=MappingProxyType(cleaned))
+        try:
+            return call, session.resolve(call)
+        except InvalidArguments as exc:
+            reason = safe(str(exc))[:180] or "недопустимые аргументы"
+            return f"Ошибка аргументов ({reason}). Исправь параметры по описанию."
 
     def close_dangling_tools() -> None:
         while pending_tool_ids:
@@ -200,25 +238,13 @@ def run_task(
         finally:
             deadline += time.monotonic() - wait_start
 
-    def execute_call(call: ToolCall, *, direct: bool = False) -> tuple[str, bool]:
-        nonlocal tool_calls, final_only
-        assert call.call_id is not None
-        spec = next((t for t in session.tools if t.name == call.name), None)
-        if spec is None:
-            return f"Ошибка: инструмент «{safe(call.name)[:60]}» не зарегистрирован.", True
+    def execute_call(call: ToolCall, tool: Tool, *, direct: bool = False) -> tuple[str, bool]:
+        nonlocal tool_calls, final_only, reserved_calls
+        spec = tool.spec
+        if final_only:
+            return failure(call, "Инструменты отключены до завершения задачи.")
         if call.name in declined_tools:
             return "Ошибка: вызов отклонён в этом ходе. Продолжи без этого инструмента.", True
-        if not isinstance(call.arguments, Mapping):
-            return "Ошибка: аргументы инструмента должны быть объектом JSON.", True
-
-        cleaned = clean_optional_args(spec, call.arguments)
-        call = replace(call, arguments=MappingProxyType(cleaned))
-
-        try:
-            tool = session.resolve(call)
-        except InvalidArguments as exc:
-            reason = safe(str(exc))[:180] or "недопустимые аргументы"
-            return f"Ошибка аргументов ({reason}). Исправь параметры по описанию.", True
 
         call_key = canonical_call(call)
         if spec.mutating and call_key in mutated_ok_keys:
@@ -262,7 +288,10 @@ def run_task(
             )
 
         timeout = remaining()
-        budget.reserve_tool()
+        if direct:
+            budget.reserve_tool()
+        else:
+            reserved_calls -= 1
         tool_calls += 1
         t0 = time.monotonic()
         token = active.set(Execution(session, provider, budget, deadline))
@@ -270,36 +299,29 @@ def run_task(
             LOG.debug("tool_call", extra={"tool_calls": tool_calls})
             raw_out = tool.execute(call.arguments, timeout)
         except RejectedArguments:
-            return "Ошибка безопасности: путь или аргумент запрещён политикой.", True
+            return failure(call, "Ошибка безопасности: путь или аргумент запрещён политикой.")
         except InvalidArguments as exc:
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
-            return f"Ошибка аргументов ({reason}). Исправь параметры и повтори.", True
+            return failure(call, f"Ошибка аргументов ({reason}). Исправь параметры и повтори.")
         except ToolFailure as exc:
-            return f"Ошибка инструмента ({public_status(exc.status)}).", True
+            return failure(call, f"Ошибка инструмента ({public_status(exc.status)}).")
         except (TimeoutError, KeyboardInterrupt):
             raise
         except Exception as exc:
             LOG.error("call_failed", extra={"status": "tool_error", "exc_type": type(exc).__name__})
-            return "Ошибка выполнения инструмента.", True
+            return failure(call, "Ошибка выполнения инструмента.")
         finally:
             active.reset(token)
 
         remaining()
         elapsed_ms = (time.monotonic() - t0) * 1000
         if not isinstance(raw_out, str):
-            return "Ошибка инструмента: некорректный формат результата.", True
+            return failure(call, "Ошибка инструмента: некорректный формат результата.")
         is_err = isinstance(raw_out, ActionError)
         output = mask_secrets(raw_out) if spec.domain == "files" else str(raw_out)
         content = _truncate_result(output, limits.max_result_chars)
-        if spec.mutating:
-            t_key, t_label = _mutation_target(call)
-            if is_err:
-                unresolved_failures[t_key] = (
-                    t_label,
-                    safe(output).splitlines()[0][:200],
-                )
-            else:
-                unresolved_failures.pop(t_key, None)
+        if spec.mutating and not is_err:
+            unresolved_failures.pop(_mutation_target(call)[0], None)
         session.guard.record(spec, ok=not is_err)
         if not is_err:
             if spec.mutating:
@@ -310,7 +332,7 @@ def run_task(
                 session.skills.can_load = False
         if events and events.on_tool_done:
             events.on_tool_done(call, elapsed_ms, is_err)
-        return content, is_err
+        return failure(call, content) if is_err else (content, False)
 
     LOG.info("task_started")
     session.begin_task(text_q)
@@ -326,11 +348,14 @@ def run_task(
             and len(q_parts) > 1
             and q_parts[1].strip()
         ):
-            search_call = next_call_id(ToolCall("web_search", {"query": q_parts[1].strip()}))
+            (search_call,) = assign_ids((ToolCall("web_search", {"query": q_parts[1].strip()}),))
             assert search_call.call_id is not None
             session.transcript.append(Message("assistant", "", tool_calls=(search_call,)))
             pending_tool_ids.append((search_call.call_id, search_call.name))
-            out_text, is_err = execute_call(search_call, direct=True)
+            search = prepare(search_call)
+            out_text, is_err = (
+                (search, True) if isinstance(search, str) else execute_call(*search, direct=True)
+            )
             pending_tool_ids.pop(0)
             session.transcript.append(
                 Message(
@@ -346,7 +371,11 @@ def run_task(
             if (
                 not final_only
                 and tool_calls > 0
-                and (steps == limits.max_steps - 1 or budget.steps == 1)
+                and (
+                    steps == limits.max_steps - 1
+                    or budget.steps + int(step_reserved) == 1
+                    or tool_calls >= limits.max_tool_calls
+                )
             ):
                 final_only = True
 
@@ -364,8 +393,12 @@ def run_task(
 
             timeout = remaining()
             fitted, reserved = budget.model(
-                fitted, limits.max_total_tokens, task_charged=task_charged
+                fitted,
+                limits.max_total_tokens,
+                task_charged=task_charged,
+                step_reserved=step_reserved,
             )
+            step_reserved = False
             task_charged += reserved
             steps += 1
             LOG.debug("provider_call", extra={"steps": steps})
@@ -402,6 +435,7 @@ def run_task(
             if events and events.on_model_end:
                 events.on_model_end(response.usage, response.reasoning_chars)
 
+            remaining()
             if response.finish_reason == "length":
                 if not output_retried and steps < limits.max_steps and budget.has_step():
                     output_retried = True
@@ -419,13 +453,18 @@ def run_task(
             if not isinstance(decision, (ToolCall, ToolBatch)):
                 return finish("invalid_response")
 
+            if fitted.final_only:
+                return finish("forbidden_tool")
+            if steps == limits.max_steps:
+                return finish("step_limit")
+
             raw_calls = decision.calls if isinstance(decision, ToolBatch) else (decision,)
             if not raw_calls or any(
                 not isinstance(c, ToolCall) or not isinstance(c.name, str) for c in raw_calls
             ):
                 return finish("invalid_response")
 
-            calls = tuple(next_call_id(c) for c in raw_calls)
+            calls = assign_ids(raw_calls)
             stored_calls = tuple(
                 c
                 if isinstance(c.arguments, Mapping)
@@ -437,34 +476,34 @@ def run_task(
                 assert c.call_id is not None
                 pending_tool_ids.append((c.call_id, c.name))
 
-            # Pre-validate multi-call batches containing mutations before executing any write.
-            known = {t.name: t for t in session.tools}
-            batch_mutating = len(calls) > 1 and any(
-                (sp := known.get(c.name)) is not None and sp.mutating for c in calls
-            )
-            batch_bad = next(
-                (c.name for c in calls if c.name not in known),
-                None,
-            )
-            if batch_mutating and batch_bad is not None:
-                for c in calls:
-                    assert c.call_id is not None
-                    pending_tool_ids.pop(0)
-                    msg = (
-                        f"Ошибка пакета: инструмент «{safe(batch_bad)[:60]}» "
-                        "не зарегистрирован; записи отменены."
-                    )
-                    session.transcript.append(
-                        Message("tool", msg, tool_call_id=c.call_id, tool_name=c.name, error=True)
-                    )
-                    consecutive_errors += 1
-                if consecutive_errors >= 3:
+            # Validate all schemas before the first write. Policy is still checked at
+            # dispatch time because earlier reads can change the permission gate.
+            prepared = [prepare(c) for c in calls]
+            writes = any(c.name in known and known[c.name].mutating for c in calls)
+            available = limits.max_tool_calls - tool_calls
+            batch_error = ""
+            if writes:
+                invalid = next((item for item in prepared if isinstance(item, str)), None)
+                if invalid:
+                    batch_error = f"Записи отменены. {invalid}"
+                elif len(calls) > available:
                     final_only = True
-                continue
+                    batch_error = "Записи отменены: превышен лимит вызовов инструментов."
 
-            for c in calls:
+            if not batch_error:
+                count = min(available, sum(not isinstance(item, str) for item in prepared))
+                budget.reserve_batch(count)
+                step_reserved = True
+                reserved_calls = count
+
+            for c, item, stored in zip(calls, prepared, stored_calls, strict=True):
                 assert c.call_id is not None
-                out_text, is_err = execute_call(c)
+                if batch_error:
+                    out_text, is_err = failure(stored, batch_error)
+                elif isinstance(item, str):
+                    out_text, is_err = failure(stored, item)
+                else:
+                    out_text, is_err = execute_call(*item)
                 pending_tool_ids.pop(0)
                 session.transcript.append(
                     Message(
@@ -480,6 +519,8 @@ def run_task(
                 else:
                     consecutive_errors = 0
 
+            budget.refund_tools(reserved_calls)
+            reserved_calls = 0
             if consecutive_errors >= 3:
                 final_only = True
 
@@ -493,3 +534,7 @@ def run_task(
     except Exception as exc:
         LOG.error("call_failed", extra={"status": "engine_error", "exc_type": type(exc).__name__})
         return finish("error")
+    finally:
+        budget.refund_tools(reserved_calls)
+        if step_reserved:
+            budget.refund_step()

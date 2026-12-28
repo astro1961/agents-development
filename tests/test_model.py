@@ -92,6 +92,24 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 3)
         self.assertEqual(ids, [m["tool_call_id"] for m in messages[1::2]])
 
+    def test_supplied_and_missing_call_ids_are_unique_and_match_results(self) -> None:
+        for supplied, other in (("call_2", None), (None, "call_1")):
+            calls = [function(0, "1+2"), function(1, "3+4")]
+            calls[0]["id"] = supplied
+            calls[1]["id"] = other
+            model = Mock()
+            model.complete.side_effect = [
+                decode(response("tool_calls", tool_calls=calls)),
+                Answer("ok"),
+            ]
+            with open_session(self.profile) as session:
+                run_task("q", session, model)
+            msgs = payload(model.complete.call_args.args[0])["messages"]
+            ids = [c["id"] for c in msgs[-3]["tool_calls"]]
+            self.assertIn(supplied or other, ids)
+            self.assertEqual(len(set(ids)), 2)
+            self.assertEqual(ids, [msg["tool_call_id"] for msg in msgs[-2:]])
+
     def test_batch_roundtrip_and_budgets(self) -> None:
         batch = decode(response("tool_calls", tool_calls=[function(0, "1+2"), function(1, "3+4")]))
         model = Mock()
