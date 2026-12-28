@@ -180,9 +180,15 @@ class Transcript:
     def forget(self, text: str) -> bool:
         needle = text.casefold()
         groups = group_turns(self.messages)
-        kept = [
-            g for g in groups if not any(needle in m.content.casefold() for m in g if m.content)
-        ]
+
+        def contains(msg: Message) -> bool:
+            return needle in msg.content.casefold() or any(
+                needle in str(value).casefold()
+                for call in msg.tool_calls
+                for value in call.arguments.values()
+            )
+
+        kept = [g for g in groups if not any(contains(m) for m in g)]
         kept_notes = [n for n in self.notes if needle not in n.casefold()]
         changed = len(kept) != len(groups) or len(kept_notes) != len(self.notes)
         if changed:

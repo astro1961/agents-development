@@ -22,7 +22,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from .observability import LOG, safe
-from .storage import has_secret
+from .storage import has_secret, mask_secrets
 from .tools import (
     ActionError,
     Arguments,
@@ -424,6 +424,7 @@ class Workspace:
         cleaned_header = _FILE_DATA_TAG.sub("", safe(header)).strip()
         cleaned_body = _FILE_DATA_TAG.sub("", safe(body))
         combined = f"{cleaned_header}\n{cleaned_body}" if cleaned_header else cleaned_body
+        combined = mask_secrets(combined)
         budget = self.max_result_chars - len(prefix) - len(suffix)
         if budget <= 32:
             return (prefix + suffix)[: self.max_result_chars]
@@ -1027,7 +1028,7 @@ class Workspace:
                     "Не удалось прочитать файл .docx (повреждён или неподдерживаемая структура)."
                 )
             return ActionError("Файл бинарный или не в UTF-8. Для .xlsx используйте table_read.")
-        lines = text.splitlines()
+        lines = mask_secrets(text).splitlines()
         total = len(lines)
         if section:
             span = _extract_section(lines, section)
@@ -1155,6 +1156,7 @@ class Workspace:
                 _, content = self.read_text(rel, max_bytes=MAX_READ_BYTES)
             except (FileNotFoundError, OSError, ValueError, RejectedArguments):
                 continue
+            content = mask_secrets(content)
             scanned += 1
             file_hits = 0
             for idx, line in enumerate(content.splitlines(), start=1):

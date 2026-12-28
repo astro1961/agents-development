@@ -68,6 +68,24 @@ def has_secret(text: str) -> bool:
     return SECRET.search(text) is not None
 
 
+_PEM_START = re.compile(r"-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY", re.I)
+_PEM_END = re.compile(r"-----END [A-Z0-9 -]{0,40}PRIVATE KEY-----", re.I)
+
+
+def mask_secrets(text: str) -> str:
+    """Keep line numbers stable. SECRET matches prefixes, so hide the whole line."""
+    if not has_secret(text):
+        return text
+    lines = text.splitlines(keepends=True)
+    in_key = False
+    for index, line in enumerate(lines):
+        if not in_key and not has_secret(line):
+            continue
+        in_key = (in_key or bool(_PEM_START.search(line))) and not _PEM_END.search(line)
+        lines[index] = "[скрыто]" + line[len(line.rstrip("\r\n")) :]
+    return "".join(lines)
+
+
 class MemoryErrorLocal(ValueError):
     """A safe, user-facing error without file contents."""
 

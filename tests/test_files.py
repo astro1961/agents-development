@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from agent.config import load_profile
 from agent.core import run_task
 from agent.files import MAX_READ_BYTES, Workspace
+from agent.llm import payload
 from agent.observability import LOG_PATH
 from agent.providers import Answer
 from agent.runtime import open_session
@@ -287,6 +288,45 @@ class FilesAndTablesTests(unittest.TestCase):
         self.assertEqual(str(parse_decimal("1 250,50")), "1250.50")
         self.assertIsNone(parse_decimal("abc"))
 
+    def test_sensitive_rows_hidden_before_search_slicing_and_provider_replay(self) -> None:
+        token = "sk-1234567890abcdef"
+        sample = f"открыто\nметка {token}\nпродолжение"
+        (self.root / "notes.md").write_text(sample)
+        (self.root / "report.pdf").write_bytes(b"dummy")
+        (self.root / "data.csv").write_text(f"heading\n{token}\nоткрыто")
+        (self.root / "data.xlsx").write_bytes(
+            _build_xlsx({"S": [["heading"], [token], ["открыто"]]})
+        )
+        with patch("agent.files._parse_pdf", return_value=sample):
+            for path in ("notes.md", "report.pdf"):
+                out = self.ws.file_read({"path": path}, 5)
+                self.assertNotIn(token, out)
+                self.assertIn("продолжение", out)
+        for path in ("data.csv", "data.xlsx"):
+            out = self.tables.table_read({"path": path}, 5)
+            self.assertNotIn(token, out)
+            self.assertIn("открыто", out)
+        self.assertNotIn(token, self.ws.file_search({"query": "метка"}, 5))
+        (self.root / "example.txt").write_text(
+            "-----BEGIN PRIVATE KEY-----\nPRIVATE_BODY\n-----END PRIVATE KEY-----\npublic"
+        )
+        self.assertNotIn(
+            "PRIVATE_BODY", self.ws.file_read({"path": "example.txt", "start_line": 2}, 5)
+        )
+        client = Mock()
+        client.complete.side_effect = [
+            ToolCall("file_read", {"path": "notes.md"}),
+            Answer("ok"),
+            Answer("next"),
+        ]
+        with open_session(replace(load_profile(), workspace=self.root)) as session:
+            run_task("прочти", session, client)
+            run_task("ещё", session, client)
+            for request in client.complete.call_args_list[1:]:
+                serialized = json.dumps(payload(request.args[0]), ensure_ascii=False)
+                self.assertIn("открыто", serialized)
+                self.assertNotIn(token, serialized)
+
     def test_xlsx_security_xxe_zipbomb_traversal_and_secrets(self) -> None:
         xxe = _build_xlsx(
             {"S": [["a"]]},
@@ -492,6 +532,14 @@ class FilesAndTablesTests(unittest.TestCase):
         sec = self.ws.file_read({"path": "spec.docx", "section": "Таблица"}, 5)
         self.assertIn("| QA | 1200 |", sec)
         self.assertNotIn("Основной абзац", sec)
+
+        marker = "sk-1234567890abcdef"
+        (self.root / "mixed.docx").write_bytes(
+            make_docx(valid_xml.replace(b"1200", marker.encode()))
+        )
+        mixed = self.ws.file_read({"path": "mixed.docx"}, 5)
+        self.assertNotIn(marker, mixed)
+        self.assertIn("Обзор", mixed)
 
         # XXE and zip-bomb must be rejected.
         xxe_xml = b'<!DOCTYPE doc [<!ENTITY x "y">]><w:document/>'

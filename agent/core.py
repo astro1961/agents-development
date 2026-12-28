@@ -20,6 +20,7 @@ from .providers import (
     ProviderFailure,
     ToolBatch,
 )
+from .storage import mask_secrets
 from .tools import (
     ActionError,
     InvalidArguments,
@@ -288,13 +289,14 @@ def run_task(
         if not isinstance(raw_out, str):
             return "Ошибка инструмента: некорректный формат результата.", True
         is_err = isinstance(raw_out, ActionError)
-        content = _truncate_result(str(raw_out), limits.max_result_chars)
+        output = mask_secrets(raw_out) if spec.domain == "files" else str(raw_out)
+        content = _truncate_result(output, limits.max_result_chars)
         if spec.mutating:
             t_key, t_label = _mutation_target(call)
             if is_err:
                 unresolved_failures[t_key] = (
                     t_label,
-                    safe(str(raw_out)).splitlines()[0][:200],
+                    safe(output).splitlines()[0][:200],
                 )
             else:
                 unresolved_failures.pop(t_key, None)

@@ -361,6 +361,20 @@ class ResearchTests(unittest.TestCase):
             profiles.append(load_profile(path))
         self.assertNotEqual(profiles[0].profile_id, profiles[1].profile_id)
 
+    def test_edit_and_forget_remove_entire_turn_with_fact_only_in_tool_arguments(self) -> None:
+        for command in ("/forget M1", "/edit M1 замена"):
+            marker = "old_marker_4256"
+            with self.subTest(command=command), open_session(self.profile) as chat:
+                chat.local("/remember fact " + marker)
+                chat.remember("сохранить", "этот ход")
+                call = ToolCall("file_search", {"query": marker})
+                run_task("найди", chat, model(call, Answer("Нет")))
+                self.assertIn(marker, json.dumps(payload(chat.request("ещё"))))
+                chat.local(command)
+                self.assertNotIn(marker, json.dumps(payload(chat.request("ещё"))))
+                self.assertEqual(chat.history_size, 1)
+                self.assertIn("этот ход", [m.content for m in chat.request().messages])
+
     def test_forget_rewrites_archive_and_memory_guards(self) -> None:
         with open_session(self.profile, chat=True) as chat:
             chat.local("/remember проект Орион")
