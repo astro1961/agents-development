@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
 
 from prompt_toolkit import PromptSession, print_formatted_text
@@ -37,7 +38,7 @@ from .config import (
 from .core import run_task
 from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
-from .guard import Deny, TaskEvents
+from .guard import Deny, StepStatus, TaskEvents
 from .harness import Session
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
@@ -624,13 +625,46 @@ class _ChatView:
         print(cleaned, end="", flush=True)
         self.writing = True
 
-    def show_tool(self, call: ToolCall, millis: float, *, error: bool = False) -> None:
+    def _begin_notice(self) -> None:
         self.clear_wait()
         self.end_thinking()
         if self.writing:
             print()
             self.writing = False
         self.had_intermediate = True
+
+    def show_plan(self, names: tuple[str, ...]) -> None:
+        self._begin_notice()
+        groups: list[str] = []
+        shown = 0
+        for name, steps in groupby(names):
+            if len(groups) == 6:
+                groups.append(f"ещё {len(names) - shown}")
+                break
+            count = sum(1 for _ in steps)
+            label = " ".join(safe(name).split())[:40]
+            if label == "?":
+                label = "неизвестный инструмент"
+            groups.append(f"{label} ×{count}" if count > 1 else label)
+            shown += count
+        print(f"  План · {' → '.join(groups)}", flush=True)
+
+    def show_plan_done(self, outcomes: tuple[StepStatus, ...]) -> None:
+        self._begin_notice()
+        parts = [f"выполнено {outcomes.count('done')}/{len(outcomes)}"]
+        for status, label in (
+            ("failed", "ошибка"),
+            ("skipped", "пропущено"),
+            ("unconfirmed", "нет подтверждения результата"),
+        ):
+            steps = [str(i) for i, result in enumerate(outcomes, 1) if result == status]
+            if steps:
+                extra = f" и ещё {len(steps) - 8}" if len(steps) > 8 else ""
+                parts.append(f"{label} №{', '.join(steps[:8])}{extra}")
+        print("  Итог · " + " · ".join(parts), flush=True)
+
+    def show_tool(self, call: ToolCall, millis: float, *, error: bool = False) -> None:
+        self._begin_notice()
         name = call.name
         detail = ""
         if name == "skill_load":
@@ -768,6 +802,8 @@ class _ChatView:
             on_model_start=on_model_start,
             on_model_end=on_model_end,
             on_tool_done=on_tool_done,
+            on_plan=self.show_plan if self.tty else None,
+            on_plan_done=self.show_plan_done if self.tty else None,
         )
 
 

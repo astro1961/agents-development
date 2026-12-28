@@ -26,6 +26,36 @@ def stream(*events: object) -> Mock:
 
 
 class ChatTests(unittest.TestCase):
+    def test_batch_plan_in_terminal_only_and_before_results(self) -> None:
+        from agent.chat import _ChatView
+        from agent.config import demo_profile
+        from agent.core import run_task
+        from agent.providers import ToolBatch
+        from agent.runtime import open_session
+
+        call = ToolCall("calculate", {"expression": "123456+1"})
+        for tty in (True, False):
+            with (
+                self.subTest(tty=tty),
+                open_session(demo_profile()) as session,
+                patch("agent.chat.PromptSession"),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                view = _ChatView(session, tty=tty, cloud=False)
+                model = Mock()
+                model.complete.side_effect = [ToolBatch((call, call)), Answer("ok")]
+                result = run_task("посчитай", session, model, events=view.task_events(Stats))
+                self.assertEqual((result.status, result.tool_calls), ("ok", 1))
+                printed = output.getvalue()
+                self.assertNotIn("123456", printed)
+                if tty:
+                    self.assertLess(printed.index("План · calculate ×2"), printed.index("✓"))
+                    self.assertLess(printed.index("✓"), printed.index("Итог · выполнено 1/2"))
+                    self.assertIn("пропущено №2", printed)
+                else:
+                    self.assertNotIn("План", printed)
+                    self.assertNotIn("Итог", printed)
+
     def test_reply_and_usage(self) -> None:
         stats = Stats()
         parts: list[str] = []

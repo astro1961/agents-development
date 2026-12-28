@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .budget import Budget
-from .guard import Approval, Deny, TaskEvents
+from .guard import Approval, Deny, StepStatus, TaskEvents
 from .harness import Session
 from .observability import LOG, public_status, safe
 from .providers import (
@@ -113,6 +113,7 @@ def run_task(
     citation_retry = False
     consecutive_errors = 0
     pending_tool_ids: list[tuple[str, str]] = []
+    plan: list[StepStatus] = []
     step_reserved = False
     reserved_calls = 0
     known = {spec.name: spec for spec in session.tools}
@@ -171,8 +172,16 @@ def run_task(
                 Message("tool", "Прервано.", tool_call_id=cid, tool_name=name, error=True)
             )
 
+    def close_plan() -> None:
+        if plan:
+            outcomes = tuple(plan)
+            plan.clear()
+            if events and events.on_plan_done:
+                events.on_plan_done(outcomes)
+
     def finish(status: str, answer: str | None = None) -> Result:
         close_dangling_tools()
+        close_plan()
         elapsed = int((time.monotonic() - started) * 1000)
         usage: dict[str, int] = {}
         for item in responses:
@@ -232,7 +241,9 @@ def run_task(
         finally:
             deadline += time.monotonic() - wait_start
 
-    def execute_call(call: ToolCall, tool: Tool, *, direct: bool = False) -> tuple[str, bool]:
+    def execute_call(
+        call: ToolCall, tool: Tool, *, direct: bool = False, plan_index: int | None = None
+    ) -> tuple[str, bool]:
         nonlocal tool_calls, final_only, reserved_calls
         spec = tool.spec
         if final_only:
@@ -287,6 +298,8 @@ def run_task(
         else:
             reserved_calls -= 1
         tool_calls += 1
+        if plan and plan_index is not None:
+            plan[plan_index] = "unconfirmed"
         t0 = time.monotonic()
         token = active.set(Execution(session, provider, budget, deadline))
         try:
@@ -504,14 +517,23 @@ def run_task(
                 step_reserved = True
                 reserved_calls = count
 
-            for c, item, stored in zip(calls, prepared, stored_calls, strict=True):
+            if len(calls) > 1 and events and (events.on_plan or events.on_plan_done):
+                plan.extend(["skipped"] * len(calls))
+                if events.on_plan:
+                    # Only registered names, never arguments or arbitrary model text.
+                    events.on_plan(tuple(c.name if c.name in known else "?" for c in calls))
+
+            dispatch = zip(calls, prepared, stored_calls, strict=True)
+            for index, (c, item, stored) in enumerate(dispatch):
                 assert c.call_id is not None
                 if batch_error:
                     out_text, is_err = failure(stored, batch_error)
                 elif isinstance(item, str):
                     out_text, is_err = failure(stored, item)
                 else:
-                    out_text, is_err = execute_call(*item)
+                    out_text, is_err = execute_call(*item, plan_index=index)
+                    if plan and plan[index] == "unconfirmed":
+                        plan[index] = "failed" if is_err else "done"
                 pending_tool_ids.pop(0)
                 session.transcript.append(
                     Message(
@@ -527,6 +549,7 @@ def run_task(
                 else:
                     consecutive_errors = 0
 
+            close_plan()
             budget.refund_tools(reserved_calls)
             reserved_calls = 0
             if consecutive_errors >= 3:

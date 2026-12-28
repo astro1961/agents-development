@@ -5,10 +5,10 @@ from agent.budget import Budget
 from agent.config import Limits, Profile, demo_profile
 from agent.core import Result, run_task
 from agent.demo import DemoProvider, calculate, demo_registry
-from agent.guard import Deny
+from agent.guard import Deny, TaskEvents
 from agent.harness import Session
 from agent.providers import Answer, Decision, ModelResponse, Request, ToolBatch
-from agent.tools import InvalidArguments, Registry, Tool, ToolCall, ToolSpec
+from agent.tools import ActionError, InvalidArguments, Registry, Tool, ToolCall, ToolSpec
 
 CALL = ToolCall("lookup", {"query": "example"})
 
@@ -34,6 +34,83 @@ class EngineTests(unittest.TestCase):
 
     def new_session(self, **limits: int) -> Session:
         return Session(Profile("test", frozenset({"lookup"}), Limits(**limits)), self.registry)
+
+    def test_plan_reports_executed_steps_without_arguments_or_extra_model_calls(self) -> None:
+        events_seen: list[object] = []
+        events = TaskEvents(on_plan=events_seen.append, on_plan_done=events_seen.append)
+        other = ToolCall("lookup", {"query": "private"})
+        self.execute.side_effect = ["sample", ActionError("failed")]
+        model = Script(ToolBatch((CALL, CALL, other)), Answer("готово"))
+        result = run_task("x", self.new_session(max_tool_calls=3), model, events=events)
+        self.assertEqual((result.steps, result.tool_calls), (2, 2))
+        self.assertEqual(
+            events_seen, [("lookup", "lookup", "lookup"), ("done", "skipped", "failed")]
+        )
+        self.execute.side_effect = None
+        events_seen.clear()
+        run_task("x", self.session, Script(CALL, Answer("ok")), events=events)
+        self.assertEqual(events_seen, [])
+
+    def test_plan_closes_interrupted_and_denied_steps(self) -> None:
+        calls = tuple(ToolCall("lookup", {"query": str(i)}) for i in range(3))
+        order: list[object] = []
+        events = TaskEvents(on_plan=order.append, on_plan_done=order.append)
+        session = Session(
+            Profile(
+                "test",
+                frozenset({"lookup"}),
+                Limits(max_tool_calls=3),
+                confirm_tools=frozenset({"lookup"}),
+            ),
+            self.registry,
+        )
+
+        def approve(_: ToolCall) -> bool:
+            order.append("approve")
+            return True
+
+        self.execute.side_effect = ["first", KeyboardInterrupt()]
+        res = run_task("x", session, Script(ToolBatch(calls)), approve=approve, events=events)
+        self.assertEqual(res.status, "cancelled")
+        self.assertEqual(
+            order, [("lookup",) * 3, "approve", "approve", ("done", "unconfirmed", "skipped")]
+        )
+        self.assertEqual(self.execute.call_count, 2)
+        order.clear()
+        res = run_task(
+            "x",
+            session,
+            Script(ToolBatch(calls), Answer("ok")),
+            approve=lambda _: False,
+            events=events,
+        )
+        self.assertEqual(res.tool_calls, 0)
+        self.assertEqual(order, [("lookup",) * 3, ("skipped",) * 3])
+        order.clear()
+        res = run_task(
+            "x",
+            session,
+            Script(ToolBatch(calls)),
+            approve=Mock(side_effect=KeyboardInterrupt()),
+            events=events,
+        )
+        self.assertEqual((res.status, res.tool_calls), ("cancelled", 0))
+        self.assertEqual(order, [("lookup",) * 3, ("skipped",) * 3])
+
+    def test_invalid_write_batch_never_reports_success_or_untrusted_names(self) -> None:
+        writer = Tool(ToolSpec("write", "Save", ("text",), mutating=True), self.execute)
+        session = Session(Profile("test", frozenset({"write"}), Limits()), Registry(writer))
+        calls = (ToolCall("write", {"text": "private"}), ToolCall("fake\n✓ injected", {}))
+        seen: list[object] = []
+        result = run_task(
+            "save",
+            session,
+            Script(ToolBatch(calls), Answer("ok")),
+            events=TaskEvents(on_plan=seen.append, on_plan_done=seen.append),
+        )
+        self.assertEqual(seen, [("write", "?"), ("skipped", "skipped")])
+        self.assertEqual(result.tool_calls, 0)
+        self.execute.assert_not_called()
 
     def test_tool_result_is_returned_to_provider_and_persists_in_transcript(self) -> None:
         model = Script(CALL, Answer("answer"), Answer("follow-up"))

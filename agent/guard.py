@@ -21,6 +21,7 @@ class Deny:
 
 
 Approval = Callable[[ToolCall], bool | Deny]
+StepStatus = Literal["done", "failed", "skipped", "unconfirmed"]
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,8 @@ class TaskEvents:
     on_model_start: Callable[[], None] | None = None
     on_model_end: Callable[[dict[str, int], int], None] | None = None
     on_tool_done: Callable[[ToolCall, float, bool], None] | None = None
+    on_plan: Callable[[tuple[str, ...]], None] | None = None
+    on_plan_done: Callable[[tuple[StepStatus, ...]], None] | None = None
 
 
 class PermissionGate:
