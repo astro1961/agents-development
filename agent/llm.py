@@ -371,6 +371,8 @@ def read_stream(
 ) -> ModelResponse:
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
+    by_id: dict[str, int] = {}
+    next_index = 0
     reasoning_chars = 0
     finish = None
     counts: dict[str, int] = {}
@@ -416,8 +418,17 @@ def read_stream(
                     emit(text)
             delta_calls = delta.get("tool_calls") or ()
             for pos, call in enumerate(delta_calls):
-                default_idx = pos if len(delta_calls) > 1 else 0
-                index = call.get("index", default_idx)
+                # Gemini can send parallel calls as separate events, each without index.
+                # An explicit index still identifies argument fragments in OpenAI streams.
+                cid = call.get("id") or ""
+                index = call.get("index", pos)
+                if "index" not in call and cid:
+                    if cid in by_id:
+                        index = by_id[cid]
+                    elif index in fragments:
+                        index = next_index
+                elif "index" not in call and len(delta_calls) == 1 and len(fragments) > 1:
+                    raise ProviderFailure("invalid_response")
                 if (
                     type(index) is not int
                     or index < 0
@@ -426,10 +437,14 @@ def read_stream(
                     raise ProviderFailure(
                         "invalid_response", usage=counts, reasoning_chars=reasoning_chars
                     )
+                next_index = max(next_index, index + 1)
                 entry = fragments.setdefault(
                     index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
-                entry["id"] += call.get("id") or ""
+                if cid:
+                    by_id[cid] = index
+                    if entry["id"] != cid:
+                        entry["id"] += cid
                 if call.get("extra_content"):
                     entry["extra_content"] = call["extra_content"]
                 function = call.get("function") or {}

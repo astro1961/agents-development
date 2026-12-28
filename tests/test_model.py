@@ -181,6 +181,36 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(meta.usage["reasoning_tokens"], 6)
         self.assertNotIn("hidden", repr(meta) + repr(log.output))
 
+    def test_gemini_separate_unindexed_calls_and_followup(self) -> None:
+        from agent.providers import ToolBatch
+
+        events: list[dict[str, object]] = []
+        for cid, path in (("a", "code"), ("b", "docs")):
+            call: dict[str, object] = {
+                "id": cid,
+                "type": "function",
+                "function": {"name": "file_list", "arguments": json.dumps({"path": path})},
+            }
+            if cid == "a":
+                call["extra_content"] = {"google": {"thought_signature": "signature"}}
+            events.append({"delta": {"tool_calls": [call]}})
+        events.append({"delta": {}, "finish_reason": "stop"})
+        raw = (
+            "".join("data: " + json.dumps({"choices": [event]}) + "\n\n" for event in events)
+            + "data: [DONE]\n"
+        )
+        stream = Mock()
+        stream.readline = io.BytesIO(raw.encode()).readline
+        batch = read_stream(stream, None, float("inf")).decision
+        assert isinstance(batch, ToolBatch)
+        self.assertEqual(
+            [
+                (c.name, c.arguments["path"], c.call_id, c.google_thought_signature)
+                for c in batch.calls
+            ],
+            [("file_list", "code", "a", "signature"), ("file_list", "docs", "b", None)],
+        )
+
     def test_gemini_tool_signature_round_trip_json_and_stream_only_for_google(self) -> None:
         model = load_profile(model="gemini").model
         signed = function(0, "27*8")
