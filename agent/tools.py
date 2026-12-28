@@ -22,11 +22,14 @@ class Parameter:
     description: str = ""
     required: bool = True
     choices: tuple[str, ...] = ()
+    allow_empty: bool = False
 
     def __post_init__(self) -> None:
         if (
             self.kind not in ("str", "int", "bool", "enum")
             or type(self.required) is not bool
+            or type(self.allow_empty) is not bool
+            or (self.allow_empty and self.kind != "str")
             or not isinstance(self.description, str)
             or (self.kind == "enum") != bool(self.choices)
             or not isinstance(self.choices, tuple)
@@ -40,11 +43,11 @@ class Parameter:
             return type(value) is int
         if self.kind == "bool":
             return type(value) is bool
-        return (
-            isinstance(value, str)
-            and bool(value.strip())
-            and (not self.choices or value in self.choices)
-        )
+        if not isinstance(value, str):
+            return False
+        if self.allow_empty:
+            return True
+        return bool(value.strip()) and (not self.choices or value in self.choices)
 
     def schema(self) -> dict[str, object]:
         kinds = {"str": "string", "enum": "string", "int": "integer", "bool": "boolean"}
@@ -62,6 +65,10 @@ class ToolSpec:
     description: str
     parameters: Mapping[str, Parameter]
     mutating: bool
+    reads_private: bool
+    sends_external: bool
+    untrusted_output: bool
+    domain: str
 
     def __init__(
         self,
@@ -70,6 +77,10 @@ class ToolSpec:
         parameters: Mapping[str, Parameter] | tuple[str, ...],
         *,
         mutating: bool = False,
+        reads_private: bool = False,
+        sends_external: bool = False,
+        untrusted_output: bool = False,
+        domain: str = "",
     ) -> None:
         # A tuple of names remains shorthand for required strings.
         fields = (
@@ -79,7 +90,11 @@ class ToolSpec:
         )
         if (
             len(fields) != len(parameters)
-            or type(mutating) is not bool
+            or any(
+                type(flag) is not bool
+                for flag in (mutating, reads_private, sends_external, untrusted_output)
+            )
+            or not isinstance(domain, str)
             or any(
                 not isinstance(k, str) or not k.strip() or not isinstance(p, Parameter)
                 for k, p in fields.items()
@@ -90,6 +105,10 @@ class ToolSpec:
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "parameters", MappingProxyType(fields))
         object.__setattr__(self, "mutating", mutating)
+        object.__setattr__(self, "reads_private", reads_private)
+        object.__setattr__(self, "sends_external", sends_external)
+        object.__setattr__(self, "untrusted_output", untrusted_output)
+        object.__setattr__(self, "domain", domain)
 
     def schema(self) -> dict[str, object]:
         return {

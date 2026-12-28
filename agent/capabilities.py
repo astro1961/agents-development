@@ -8,7 +8,7 @@ from .config import Profile
 from .files import Workspace, resolve_workspace
 from .hooks import Hook
 from .memory import Memory, MemoryErrorLocal
-from .policies import FilesHook, Isolation, MemoryHook, SkillHook, TasksHook, WebPolicy
+from .policies import FilesHook, MemoryHook, SkillHook, TasksHook, WebPolicy
 from .providers import Answer
 from .skills import Skills
 from .tables import Tables
@@ -69,7 +69,7 @@ class WebCapability(Capability):
         return self.web.tools()
 
     def hooks(self) -> tuple[Hook, ...]:
-        return (Isolation(), WebPolicy(self.web, self.limits))
+        return (WebPolicy(self.web, self.limits),)
 
     def local(self, session: "Session", line: str) -> str | None:
         if line.casefold() == "/sources":

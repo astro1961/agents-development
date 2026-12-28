@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 from .budget import Budget
 from .harness import Session
-from .hooks import Approval, Cached, Deny, FinishTools, TaskContext
+from .hooks import ActionRecord, Approval, Cached, Deny, FinishTools, TaskContext
 from .observability import LOG, public_status, safe
 from .providers import (
     Answer,
@@ -119,6 +119,16 @@ def run_task(
         )
         if session.archive and not session.archive.enabled:
             ctx.flags.add("private")
+        if status != "ok":
+            succeeded = [
+                _mutation_target(a.call)[1] for a in ctx.actions if a.mutating and a.status == "ok"
+            ]
+            if succeeded:
+                note = (
+                    f"[Задача прервана ({status}). "
+                    f"Выполненные изменения: {', '.join(dict.fromkeys(succeeded))}.]"
+                )
+                session.remember(question, note)
         session.hooks.on_task_end(ctx, result)
         return result
 
@@ -147,8 +157,17 @@ def run_task(
 
         phase = "hook"
         call = replace(call, arguments=MappingProxyType(dict(call.arguments)))
+        spec = next((t for t in session.tools if t.name == call.name), None)
         if call.name in batch_declined:
             ctx.end_attempt("declined")
+            ctx.actions.append(
+                ActionRecord(
+                    call,
+                    "declined",
+                    batch_declined[call.name],
+                    mutating=bool(spec and spec.mutating),
+                )
+            )
             ctx.observations += (
                 Observation(
                     call, batch_declined[call.name][: limits.max_result_chars], group, error=True
@@ -157,7 +176,6 @@ def run_task(
             return False
         if call.name in ctx.declined:
             raise ToolFailure("forbidden_tool")
-        spec = next((t for t in session.tools if t.name == call.name), None)
         call_key = canonical_call(call)
         dup_mutating = bool(
             spec
@@ -179,6 +197,11 @@ def run_task(
             ctx.end_attempt("declined")
             ctx.declined.add(call.name)
             batch_declined[call.name] = verdict.reason
+            ctx.actions.append(
+                ActionRecord(
+                    call, "declined", verdict.reason, mutating=bool(spec and spec.mutating)
+                )
+            )
             ctx.observations += (
                 Observation(call, verdict.reason[: limits.max_result_chars], group, error=True),
             )
@@ -232,6 +255,14 @@ def run_task(
                 unresolved_failures[target_key] = (label, reason)
             else:
                 unresolved_failures.pop(target_key, None)
+        ctx.actions.append(
+            ActionRecord(
+                call,
+                "failed" if action_failed else "ok",
+                safe(str(text)).splitlines()[0][:200] if action_failed else "",
+                mutating=tool.spec.mutating,
+            )
+        )
         observation = session.hooks.after_tool(
             ctx, Observation(call, str(text), group, error=action_failed)
         )
@@ -334,6 +365,14 @@ def run_task(
             if ctx.total_steps == limits.max_steps:
                 return finish("step_limit")
             if len(batch) > limits.max_tool_calls - ctx.tool_calls:
+                if ctx.observations and ctx.total_steps < limits.max_steps and budget.has_step():
+                    ctx.final_only = True
+                    note = (
+                        "Достигнут лимит вызовов инструментов; дай итоговый ответ по уже "
+                        "собранным данным без новых вызовов."
+                    )
+                    ctx.observations += (Observation(batch[0], note, None, error=True),)
+                    continue
                 return finish("tool_limit")
             # Pre-validate the entire batch before any mutating tool can execute.
             phase = "tool"
@@ -373,6 +412,13 @@ def run_task(
                     repairs += 1
                     LOG.warning("tool_arguments_retry")
                     hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                    bad_spec = next((t for t in session.tools if t.name == bad_call.name), None)
+                    if bad_spec and bad_spec.mutating:
+                        t_key, t_label = _mutation_target(bad_call)
+                        unresolved_failures[t_key] = (t_label, "некорректные аргументы")
+                        ctx.actions.append(
+                            ActionRecord(bad_call, "failed", "invalid_arguments", mutating=True)
+                        )
                     ctx.observations += (
                         Observation(bad_call, hint[: limits.max_result_chars], None, error=True),
                     )
@@ -402,6 +448,13 @@ def run_task(
                         repairs += 1
                         LOG.warning("tool_arguments_retry")
                         hint = "invalid_arguments. Исправь аргументы по описанию инструмента."
+                        call_spec = next((t for t in session.tools if t.name == call.name), None)
+                        if call_spec and call_spec.mutating:
+                            t_key, t_label = _mutation_target(call)
+                            unresolved_failures[t_key] = (t_label, "некорректные аргументы")
+                            ctx.actions.append(
+                                ActionRecord(call, "failed", "invalid_arguments", mutating=True)
+                            )
                         ctx.observations += (
                             Observation(call, hint[: limits.max_result_chars], group, error=True),
                         )
@@ -416,9 +469,12 @@ def run_task(
         return finish("timeout")
     except KeyboardInterrupt:
         return finish("cancelled")
-    except Exception:
+    except Exception as exc:
         # Third-party exceptions can contain credentials or request bodies.
-        LOG.error("call_failed", extra={"status": phase + "_error"})
+        LOG.error(
+            "call_failed",
+            extra={"status": phase + "_error", "exc_type": type(exc).__name__},
+        )
         return finish(phase + "_error")
     finally:
         budget.refund_tools(reserved_calls)

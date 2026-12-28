@@ -211,12 +211,19 @@ class Memory:
                         ),
                     },
                     mutating=True,
+                    reads_private=True,
+                    domain="memory",
                 ),
                 self.propose,
             ),
             Tool(
                 ToolSpec(
-                    "memory_search", "Поиск в заметках по началам слов в любом порядке.", ("query",)
+                    "memory_search",
+                    "Поиск в заметках по началам слов в любом порядке.",
+                    ("query",),
+                    reads_private=True,
+                    untrusted_output=True,
+                    domain="memory",
                 ),
                 self.search,
             ),

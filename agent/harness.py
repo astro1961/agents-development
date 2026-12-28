@@ -8,7 +8,7 @@ from .config import Model, Profile
 from .conversation import Archive, History
 from .hooks import Hook, Hooks, TaskContext
 from .observability import LOG
-from .policies import ApprovalHook, DateHook, LanguageHook, Telemetry
+from .policies import ApprovalHook, DateHook, LanguageHook, PolicyGate, Telemetry
 from .providers import Observation, Request, Turn
 from .storage import MemoryErrorLocal
 from .tools import Registry, Tool, ToolCall, ToolSpec
@@ -40,6 +40,8 @@ class Session:
         features: list[Hook] = []
         if profile.provider != "demo":
             features.extend((DateHook(), LanguageHook()))
+        if any(t.reads_private or t.sends_external or t.untrusted_output for t in self._tools):
+            features.append(PolicyGate(self._tools))
         for capability in self.capabilities.values():
             features.extend(capability.hooks())
         if profile.confirm_tools:

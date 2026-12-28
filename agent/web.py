@@ -285,6 +285,9 @@ class Web:
                     "web_search",
                     "Поиск. Для первоисточника используй query вида site:example.org запрос.",
                     ("query",),
+                    sends_external=True,
+                    untrusted_output=True,
+                    domain="web",
                 ),
                 self.search,
             ),
@@ -293,6 +296,9 @@ class Web:
                     "web_extract",
                     "source — номер результата или публичный URL из вопроса.",
                     ("source",),
+                    sends_external=True,
+                    untrusted_output=True,
+                    domain="web",
                 ),
                 self.extract,
             ),
@@ -363,6 +369,19 @@ class Web:
     def links(self, ids: list[str] | None = None) -> str:
         keys = list(self.sources) if ids is None else ids
         return "\n".join(f"[{k}] {self.sources[k].title}\n    {self.sources[k].url}" for k in keys)
+
+    def has_fabricated_refs(self, text: str) -> bool:
+        """True if prose contains unknown citation IDs, multi-citations, or raw URLs."""
+        prose = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
+        ids = list(dict.fromkeys(re.findall(r"(?<!\w)\[([0-9]+)\]", prose)))
+        if any(i not in self.sources for i in ids):
+            return True
+        if re.search(r"(?i)https?://|www\.|\]\(", text):
+            return True
+        return bool(
+            re.search(r"(?<!\w)\[\d+\s*[,;–—\-\s]\s*\d+", prose)
+            or re.search(r"(?<!\w)\[\d+\s*[,;–—-]", prose)
+        )
 
     def answer(self, text: str) -> str | None:
         """Validate references in prose and render web links only from current evidence."""

@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .observability import LOG
 from .providers import Decision, ModelResponse, Observation, Request
@@ -11,6 +11,14 @@ from .tools import ToolCall
 
 if TYPE_CHECKING:
     from .core import Result
+
+
+@dataclass(frozen=True)
+class ActionRecord:
+    call: ToolCall
+    status: Literal["ok", "failed", "declined"]
+    detail: str = ""
+    mutating: bool = False
 
 
 @dataclass
@@ -31,6 +39,7 @@ class TaskContext:
     step: int = 0
     tool_calls: int = 0
     observations: tuple[Observation, ...] = ()
+    actions: list[ActionRecord] = field(default_factory=list)
     tool_ms: float = 0.0
     cached: bool = False
     final_only: bool = False
