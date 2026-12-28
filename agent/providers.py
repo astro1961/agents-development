@@ -55,9 +55,15 @@ class Request:
             turn = self.history[i]
             return len(query & words(turn.question + " " + turn.answer)), i
 
-        selected = []
+        selected: list[int] = []
         used = 0
+        last_idx = len(costs) - 1
+        if last_idx >= 0 and costs[last_idx] <= capacity:
+            selected.append(last_idx)
+            used += costs[last_idx]
         for i in sorted(range(len(costs)), key=score, reverse=True):
+            if i == last_idx and last_idx in selected:
+                continue
             if used + costs[i] <= capacity:
                 selected.append(i)
                 used += costs[i]

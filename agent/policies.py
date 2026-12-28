@@ -280,19 +280,7 @@ class PolicyGate(ToolPolicy):
             and spec.reads_private
             for o in ctx.observations
         )
-        if has_private and (
-            result.status == "ok"
-            or result.status
-            in {
-                "output_limit",
-                "step_limit",
-                "tool_limit",
-                "no_progress",
-                "timeout",
-                "budget_limit",
-                "cancelled",
-            }
-        ):
+        if has_private:
             self.session_private = True
 
 

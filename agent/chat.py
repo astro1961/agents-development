@@ -891,9 +891,10 @@ class _ChatApp:
         if parts:
             print("  " + " · ".join(parts))
         if self.cloud:
+            resume_part = " · /resume — прошлый чат" if self.session.archive else ""
             print(
-                "  Alt+Enter — перенос · /model — смена модели · "
-                "/settings — настройки · Ctrl+C×2 или /exit — выход"
+                f"  Alt+Enter — перенос · /model — смена модели{resume_part} · "
+                "Ctrl+C×2 или /exit — выход"
             )
 
     def _persist_setting(self, key: str, value: object) -> bool:

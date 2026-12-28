@@ -68,10 +68,11 @@ class ConversationTests(unittest.TestCase):
 
     def test_compaction_and_reset(self) -> None:
         session = self.chat()
-        for i in range(9):
+        limit = session.profile.limits.history_turns
+        for i in range(limit + 3):
             session.remember(f"маркер {i}", "вводная. " * 60 + "Решили выбрать пятницу.")
         request = session.request("далее", ())
-        self.assertEqual(session.history_size, 6)
+        self.assertEqual(session.history_size, limit)
         self.assertIn("маркер 0", request.history[0].answer)
         self.assertIn("Решили выбрать пятницу.", request.history[0].answer)
         self.assertNotIn("маркер", request.instructions)

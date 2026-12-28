@@ -126,6 +126,14 @@ def run_task(
             ctx.flags.add("private")
         if status == "ok":
             session.interrupted = None
+            carried = tuple(
+                obs
+                for obs in ctx.observations
+                if obs.call.name
+                not in {"skill_load", "memory_propose", "web_search", "web_extract"}
+            )
+            if carried:
+                session.prior_evidence = carried[-4:]
         else:
             interrupted_statuses = {
                 "output_limit",
