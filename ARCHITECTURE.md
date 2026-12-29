@@ -53,7 +53,7 @@ flowchart TD
     Chat --> Engine["core.run_task"]
     CLI --> Engine
     Engine -.->|TaskEvents · план и итоги пакета| Chat
-    Engine --> Checkpoint["checkpoint.Checkpoint + Receipt"]
+    Engine --> Checkpoint["checkpoint.TurnCheckpoint + Checkpoint + Receipt"]
     Checkpoint -->|проверка файла или таблицы| Files
     Checkpoint -->|версия списка| Tasks
     Engine -->|состояние прерванного хода| Archive
@@ -119,6 +119,7 @@ flowchart TD
 - `Transcript.compact_source` передаёт модели только полный материал. Пустой результат выбирает уже существующее локальное сжатие в чате.
 - `TaskItem.render_md` отделяет похожий на метаданные текст дополнительным пробелом. Существующий разборщик `tasks.md` читает обе формы.
 - `CheckpointConflict` наследует `MemoryErrorLocal`. `core` обрабатывает его отдельно от сбоев профиля и не пишет текст исключения в журнал.
+- `checkpoint.TurnCheckpoint` координирует подготовку, проверку ранее выполненных операций и запись в архив. `core` отвечает за порядок вызовов, разрешения и план.
 
 ## Проверка и сопровождение
 

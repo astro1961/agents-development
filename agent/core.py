@@ -12,12 +12,10 @@ from .budget import Budget
 from .checkpoint import (
     FILE_TOOLS,
     TASK_TOOLS,
-    Checkpoint,
     CheckpointConflict,
     Receipt,
-    operation_key,
+    TurnCheckpoint,
     session_tasks,
-    workspace_id,
 )
 from .guard import Approval, Deny, StepStatus, TaskEvents
 from .harness import Session
@@ -30,7 +28,6 @@ from .providers import (
     Provider,
     ProviderFailure,
     ToolBatch,
-    Turn,
 )
 from .storage import MemoryErrorLocal, mask_secrets
 from .tools import (
@@ -144,12 +141,9 @@ def run_task(
     step_reserved = False
     reserved_calls = 0
     known = {spec.name: spec for spec in session.tools}
-    recovered = session.checkpoint
+    checkpoint = TurnCheckpoint(session, text_q)
     verified_id: str | None = None
-    staged = False
-    retry_seen = False
     labels: tuple[str, ...] = ()
-    recorded_todo: tuple[str, ...] = ()
     used_ids = {
         c.call_id for msg in session.transcript.messages for c in msg.tool_calls if c.call_id
     }
@@ -223,26 +217,9 @@ def run_task(
             if events and events.on_plan_done:
                 events.on_plan_done(outcomes)
 
-    def record(state: Checkpoint, todo: tuple[str, ...]) -> None:
-        nonlocal staged, recorded_todo
-        session.checkpoint = state
-        recorded_todo = todo
-        if session.archive and session.archive.enabled:
-            session.archive.save(
-                Turn(text_q, state.summary(todo)), pending=state, replace_last=staged
-            )
-            if not session.archive.enabled:
-                raise CheckpointConflict("Не удалось сохранить состояние операции.")
-            staged = True
-        LOG.info("checkpoint_recorded", extra={"rows": len(state.done)})
-
     def update_progress(remaining_labels: tuple[str, ...]) -> None:
-        state = session.checkpoint
-        if staged and state and not state.uncertain:
-            failed = (label for label, _ in unresolved_failures.values())
-            todo = (*failed, *declined_labels, *remaining_labels)
-            if todo != recorded_todo:
-                record(state, todo)
+        failed = (label for label, _ in unresolved_failures.values())
+        checkpoint.update_progress((*failed, *declined_labels, *remaining_labels))
 
     def finish(status: str, answer: str | None = None) -> Result:
         remaining_labels = close_dangling_tools()
@@ -262,11 +239,7 @@ def run_task(
                 answer = f"{answer.rstrip()}{_UNRESOLVED_HEADER}{details}"
             session.transcript.append(Message("assistant", answer))
             session.transcript.trim_to_limits()
-            # An informational follow-up (e.g. "what happened?") is not a retry.
-            keep = recovered if not retry_seen and session.checkpoint is recovered else None
-            if session.archive:
-                session.archive.save(Turn(text_q, answer), pending=keep, replace_last=staged)
-            session.checkpoint = keep
+            checkpoint.finish(answer)
         else:
             if status != "recovery_conflict":
                 try:
@@ -315,7 +288,7 @@ def run_task(
     def execute_call(
         call: ToolCall, tool: Tool, *, direct: bool = False, plan_index: int | None = None
     ) -> tuple[str, bool]:
-        nonlocal tool_calls, final_only, reserved_calls, retry_seen, verified_id
+        nonlocal tool_calls, final_only, reserved_calls, verified_id
         spec = tool.spec
         if final_only:
             return failure(call, "Инструменты отключены до завершения задачи.")
@@ -327,17 +300,12 @@ def run_task(
             (call.name in FILE_TOOLS and "files" in session.capabilities)
             or (call.name in TASK_TOOLS and "tasks" in session.capabilities)
         )
-        if tracked and recovered:
+        if tracked:
             try:
-                key = operation_key(call)
+                if checkpoint.already_done(call):
+                    return "Изменение уже выполнено до сбоя и проверено. Повтор пропущен.", False
             except InvalidArguments:
                 return failure(call, "Путь запрещён политикой.")
-            if any(r.key == key for r in recovered.done):
-                assert session.checkpoint
-                session.checkpoint.verify(session)
-                retry_seen = True
-                LOG.info("checkpoint_duplicate_skipped")
-                return "Изменение уже выполнено до сбоя и проверено. Повтор пропущен.", False
         if spec.mutating and call_key in mutated_ok_keys:
             return "Операция с этими аргументами уже выполнена. Не повторяй вызов.", True
         if not spec.mutating and call_key in completed_ok_calls:
@@ -392,12 +360,8 @@ def run_task(
                 True,
             )
 
-        state = None
         todo = labels[plan_index:] if tracked and plan_index is not None else ()
-        if tracked:
-            state = session.checkpoint or Checkpoint(workspace_id(session))
-            state.prepare(session, call)
-            record(replace(state, uncertain=True), todo)
+        state = checkpoint.prepare(call, todo) if tracked else None
         timeout = remaining()
         if direct:
             budget.reserve_tool()
@@ -413,11 +377,11 @@ def run_task(
             raw_out = tool.execute(call.arguments, timeout)
         except RejectedArguments:
             if state:
-                record(state, todo)
+                checkpoint.record(state, todo)
             return failure(call, "Ошибка безопасности: путь или аргумент запрещён политикой.")
         except InvalidArguments as exc:
             if state:
-                record(state, todo)
+                checkpoint.record(state, todo)
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
             return failure(call, f"Ошибка аргументов ({reason}). Исправь параметры и повтори.")
         except ToolFailure as exc:
@@ -438,13 +402,13 @@ def run_task(
             if not isinstance(raw_out, str):
                 raise CheckpointConflict("Результат записи не подтверждён.")
             if isinstance(raw_out, ActionError):
-                record(state, todo)
+                checkpoint.record(state, todo)
             else:
                 receipt = Receipt.capture(session, call)
                 verified_id = call.call_id
                 if plan and plan_index is not None:
                     plan[plan_index] = "done"
-                record(replace(state, done=(*state.done, receipt)), todo[1:])
+                checkpoint.record(replace(state, done=(*state.done, receipt)), todo[1:])
         remaining()
         elapsed_ms = (time.monotonic() - t0) * 1000
         if not isinstance(raw_out, str):
@@ -472,14 +436,11 @@ def run_task(
             events.on_tool_done(call, elapsed_ms, is_err)
         return failure(call, content) if is_err else (content, False)
 
-    if recovered:
-        try:
-            recovered.verify(session)
-            if session.archive and session.archive.enabled:
-                _ = session.archive.revision
-        except (OSError, ValueError):
-            LOG.warning("checkpoint_conflict")
-            return Result("recovery_conflict", None, 0, 0, 0)
+    try:
+        checkpoint.verify_recovery()
+    except (OSError, ValueError):
+        LOG.warning("checkpoint_conflict")
+        return Result("recovery_conflict", None, 0, 0, 0)
     LOG.info("task_started")
     try:
         session.begin_task(text_q)

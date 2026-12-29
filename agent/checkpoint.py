@@ -2,13 +2,14 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .files import Workspace, normalize_rel, resolve_workspace
 from .observability import LOG
+from .providers import Turn
 from .storage import MemoryErrorLocal
 from .tasks import Tasks
 from .tools import ToolCall
@@ -184,3 +185,72 @@ class Checkpoint:
             remaining = remaining[1:]
         lines.extend(f"Не выполнено — {label}" for label in remaining)
         return "\n".join(lines)
+
+
+class TurnCheckpoint:
+    """Coordinate verified writes and one replaceable archive entry for this turn."""
+
+    def __init__(self, session: "Session", question: str) -> None:
+        self.session = session
+        self.question = question
+        self.recovered = session.checkpoint
+        self._retry_seen = False
+        self._staged = False
+        self._todo: tuple[str, ...] = ()
+
+    def verify_recovery(self) -> None:
+        if self.recovered is None:
+            return
+        self.recovered.verify(self.session)
+        archive = self.session.archive
+        if archive and archive.enabled:
+            _ = archive.revision
+
+    def already_done(self, call: ToolCall) -> bool:
+        if not self.recovered:
+            return False
+        key = operation_key(call)
+        if not any(r.key == key for r in self.recovered.done):
+            return False
+        assert self.session.checkpoint
+        self.session.checkpoint.verify(self.session)
+        self._retry_seen = True
+        LOG.info("checkpoint_duplicate_skipped")
+        return True
+
+    def prepare(self, call: ToolCall, todo: tuple[str, ...]) -> Checkpoint:
+        state = self.session.checkpoint or Checkpoint(workspace_id(self.session))
+        state.prepare(self.session, call)
+        self.record(replace(state, uncertain=True), todo)
+        return state
+
+    def record(self, state: Checkpoint, todo: tuple[str, ...]) -> None:
+        self.session.checkpoint = state
+        self._todo = todo
+        archive = self.session.archive
+        if archive and archive.enabled:
+            archive.save(
+                Turn(self.question, state.summary(todo)), pending=state, replace_last=self._staged
+            )
+            if not archive.enabled:
+                raise CheckpointConflict("Не удалось сохранить состояние операции.")
+            self._staged = True
+        LOG.info("checkpoint_recorded", extra={"rows": len(state.done)})
+
+    def update_progress(self, todo: tuple[str, ...]) -> None:
+        state = self.session.checkpoint
+        if self._staged and state and not state.uncertain and todo != self._todo:
+            self.record(state, todo)
+
+    def finish(self, answer: str) -> None:
+        # An informational follow-up (e.g. "what happened?") is not a retry.
+        keep = (
+            self.recovered
+            if not self._retry_seen and self.session.checkpoint is self.recovered
+            else None
+        )
+        if self.session.archive:
+            self.session.archive.save(
+                Turn(self.question, answer), pending=keep, replace_last=self._staged
+            )
+        self.session.checkpoint = keep
