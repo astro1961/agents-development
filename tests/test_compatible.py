@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from agent.chat import chat_loop
 from agent.cli import execute
 from agent.config import Model, load_profile, model_preset
-from agent.llm import OpenAICompatibleProvider, payload
+from agent.llm import OpenAICompatibleProvider, payload, read_stream
 from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall
@@ -24,6 +24,28 @@ class CompatibleTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(root), NVIDIA_API_KEY="unrelated"))
         self.path = root / "client.toml"
+
+    def test_workers_decimal_fragments_preserve_the_original_digits(self) -> None:
+        def stream(token: bytes) -> Mock:
+            resp = Mock()
+            data = (
+                b'data: {"choices":[{"delta":{"content":"llama-"}}]}\n'
+                b'data: {"choices":[{"delta":{"content":' + token + b'},"finish_reason":"stop"}]}\n'
+                b"data: [DONE]\n"
+            )
+            resp.readline = io.BytesIO(data).readline
+            return resp
+
+        for token in (b"3.3", b"0.10000000000000001", b"1.2300", b"9e-5"):
+            parts: list[str] = []
+            result = read_stream(stream(token), parts.append, float("inf"), workers_ai=True)
+            self.assertEqual(result.decision, Answer("llama-" + token.decode()))
+            self.assertEqual(parts, ["llama-", token.decode()])
+            with self.assertRaises(ProviderFailure):
+                read_stream(stream(token), None, float("inf"))
+        for invalid in (b"true", b"[]", b"NaN", b"Infinity"):
+            with self.assertRaises(ProviderFailure):
+                read_stream(stream(invalid), None, float("inf"), workers_ai=True)
 
     def test_loopback_http_tool_roundtrip_and_stream(self) -> None:
         requests: list[tuple[str, str | None, bytes]] = []

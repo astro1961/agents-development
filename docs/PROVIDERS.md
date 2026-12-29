@@ -15,6 +15,8 @@
 - **`alibaba`**: `qwen-flash` через международную точку Model Studio в Сингапуре (`https://dashscope-intl.aliyuncs.com/compatible-mode/v1`). Для автоматической остановки после бесплатной квоты включите [Free Quota Only](https://www.alibabacloud.com/help/en/model-studio/new-free-quota).
 - **`cloudflare`**: `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (Workers AI). Требует токен `CLOUDFLARE_API_TOKEN` и идентификатор аккаунта `CLOUDFLARE_ACCOUNT_ID`. Дневной расход сверяйте с [условиями Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/).
 
+На живом потоке Workers AI 29 декабря 2026 года сегмент `3.3` в ID модели дважды пришёл дробным JSON-числом. До исправления это давало `invalid_sse` при HTTP 200. После исправления проверка ID и версии Smith прошла дважды. Декодер сохраняет исходные цифры числовых фрагментов в `delta.content`. Действие ограничено Workers AI.
+
 ## Google Gemini (`gemini`)
 
 Пресет использует `gemini-3.1-flash-lite` через [совместимый с OpenAI интерфейс Google](https://ai.google.dev/gemini-api/docs/openai). Запуск на один раз — `smith --model gemini 'Вычисли 27*8 через calculate'`. Для сохранения выбора в чате введи `/model gemini`. Модель в общем профиле остаётся NVIDIA.

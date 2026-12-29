@@ -406,6 +406,13 @@ def decode(
     return _decode_data(data, info=info, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
 
 
+@dataclass(frozen=True)
+class _WorkersDecimal:
+    """Keep numeric content fragments verbatim without treating other fields as strings."""
+
+    token: str
+
+
 def read_stream(
     response: HTTPResponse,
     emit: Callable[[str], None] | None,
@@ -434,7 +441,7 @@ def read_stream(
                 done = True
                 break
             info.code = "invalid_sse"
-            event = json.loads(raw)
+            event = json.loads(raw, parse_float=_WorkersDecimal if workers_ai else float)
             if not isinstance(event, dict):
                 raise ProviderFailure(
                     "invalid_response", usage=counts, reasoning_chars=reasoning_chars
@@ -458,6 +465,8 @@ def read_stream(
             text = delta.get("content")
             if workers_ai and type(text) is int:
                 text = str(text)
+            elif isinstance(text, _WorkersDecimal):
+                text = text.token
             if text is not None and text != "":
                 if not isinstance(text, str):
                     raise ProviderFailure(
