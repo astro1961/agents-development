@@ -12,7 +12,9 @@ NVIDIA = "https://integrate.api.nvidia.com/v1"
 ALIBABA = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
+HIRIFY = "https://api.hirify.me"
 _FILES = {
+    (HIRIFY, "HIRIFY_AGENT_KEY"): "hirify",
     (GEMINI, "GOOGLE_API_KEY"): "geminiapikey-*",
     (NVIDIA, "NVIDIA_API_KEY"): "llm/providers.env",
     (ALIBABA, "ALIBABA_API_KEY"): "alibaba",

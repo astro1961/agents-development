@@ -14,6 +14,7 @@ from .config import DEFAULT_PROFILE, apply_model, demo_profile, load_models, loa
 from .core import Result, run_task
 from .guard import Deny
 from .harness import Session
+from .hirify import HirifyError
 from .memory import MemoryErrorLocal
 from .observability import LOG, logging_session, safe
 from .providers import ProviderFailure
@@ -177,6 +178,8 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
         return Result("input_error", None, 0, 0, 0)
     try:
         local = session.local(task.strip())
+    except HirifyError as exc:
+        return Result("hirify_error", str(exc), 0, 0, 0)
     except MemoryErrorLocal:
         LOG.warning("memory_command_denied")
         return Result("memory_error", None, 0, 0, 0)

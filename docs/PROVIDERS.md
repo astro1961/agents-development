@@ -45,6 +45,10 @@ AGENT_ENV_DIR="$HOME/.env" .venv/bin/python -m evals.tool_eval --model gemini35
 
 Запись `[models.local]` в [agent/models.toml](../agent/models.toml) указывает на `http://127.0.0.1:11434/v1` и модель `qwen3:8b` (Ollama). Сервер модели ставится отдельно; локальный протокол проверен на HTTP-фикстурах, включая потоковый ответ, вызовы инструментов и повтор транзиентных `429`/`5xx`.
 
+## Hirify
+
+Локальные команды вакансий используют [Hirify Agent API](https://hirify.me/mcp-api) с правом `agent:read`. Переменная окружения `HIRIFY_AGENT_KEY` имеет приоритет над одноимённой строкой в `$AGENT_ENV_DIR/hirify`. Ключ привязан к `https://api.hirify.me`. Поиск и чтение расходуют лимиты аккаунта. Клиент проверен на тестовых ответах без обращения к личной выдаче. См. [ADR-0022](adr/0022-hirify.md).
+
 ## Tavily и внешний CLI `tavily-search`
 
 - Для веб-поиска (`web_search`, `web_extract`, `/search`) требуется установленный в `PATH` исполняемый файл `tavily-search` (либо явный абсолютный путь к обычному исполняемому файлу через `AGENT_TAVILY_BIN`) и ключ `TAVILY_API_KEY`. Без `tavily-search` чат полностью работоспособен (файлы, таблицы, задачи, память, калькулятор), а в баннере отображается `Веб: tavily-search не найден`.
