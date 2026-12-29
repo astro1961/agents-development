@@ -5,10 +5,24 @@ from unittest.mock import Mock
 from agent.config import load_profile
 from agent.providers import Answer, ModelResponse, ProviderFailure, ToolBatch
 from agent.tools import ToolCall
+from evals.live_eval import SCENARIOS, _run_one
 from evals.tool_eval import CASES, _periods, measure
 
 
 class ToolEvalTests(unittest.TestCase):
+    def test_live_scenarios_require_success_on_the_requested_file(self) -> None:
+        case = next(s for s in SCENARIOS if s.name == "typo_doc_lookup")
+        for path, expected in [
+            ("", "FAIL"),
+            ("Apps/app_01.txt", "FAIL"),
+            ("missing.md", "FAIL"),
+            ("Documents/guide/manual.md", "PASS"),
+        ]:
+            provider = Mock()
+            plan: list[object] = [ToolCall("file_read", {"path": path})] if path else []
+            provider.complete.side_effect = [*plan, Answer("4280")]
+            self.assertEqual(_run_one(case, load_profile(), provider).verdict, expected)
+
     def test_strict_calls_and_token_accounting(self) -> None:
         profile = load_profile(model="gemini35")
         self.assertEqual(profile.model.name, "gemini-3.5-flash-lite")

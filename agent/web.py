@@ -261,6 +261,28 @@ def _tavily(
     return results
 
 
+def _json_strings(text: str, question: str) -> str | None:
+    """Validate links in decoded JSON strings, without mistaking arrays for citations."""
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    if re.fullmatch(r"\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]\s*", text) and not re.search(
+        r"\b(?:json|массив\w*|array)\b", question, re.I
+    ):
+        return None
+    try:
+        stack = [json.loads(text, object_pairs_hook=list)]
+    except (ValueError, RecursionError):
+        return None
+    strings: list[str] = []
+    while stack:
+        value = stack.pop()
+        if isinstance(value, (list, tuple)):
+            stack.extend(reversed(value))
+        elif isinstance(value, str):
+            strings.append(value)
+    return "\n|\n".join(strings)
+
+
 class Web:
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -386,24 +408,32 @@ class Web:
         """Check visible references against this task. None requests a single rewrite."""
         if not self.used:
             return text
-        ids = list(dict.fromkeys(re.findall(r"\[\s*(\d+)\s*\]", text)))
+        decoded = _json_strings(text, self.question)
+        references = re.sub(
+            r"(?i)\b(?:пункт(?:ы|а|у|е|ом)?|п\.|раздел(?:а|е)?|section)\s+\[\s*\d+\s*\](?!\()",
+            "",
+            text if decoded is None else decoded,
+        )
+        ids = list(dict.fromkeys(re.findall(r"\[\s*(\d+)\s*\]", references)))
         if any(key not in self.current_ids for key in ids):
             return None
-        if re.search(r"\[\s*\d+\s*[,;–—-]", text):
+        if re.search(r"\[\s*\d+\s*[,;–—-]", references):
             return None
         allowed = {self.sources[key].url for key in (ids or self.current_ids)}
-        urls = re.findall(r"""(?i)(?:https?://|\bwww\.)[^\s<>"']+""", text)
+        urls = re.findall(r"""(?i)(?:https?://|\bwww\.)[^\s<>"']+""", references)
         cited = set()
         for token in urls:
             url = token if token in allowed else token.rstrip(".,;:!?)»*")
             if url not in allowed:
                 return None
             cited.add(url)
-        for key, target in re.findall(r"\[\s*(\d+)\s*\]\(\s*([^\s)]+)", text):
+        for key, target in re.findall(r"\[\s*(\d+)\s*\]\(\s*([^\s)]+)", references):
             if self.sources[key].url != target:
                 return None
-        if re.search(r"(?i)\]\(\s*(?!https?://)\S", text):
+        if re.search(r"(?i)\]\(\s*(?!https?://)\S", references):
             return None
+        if decoded is not None:
+            return text
         if not self.current_ids:
             return text.rstrip() + "\n\nВеб-поиск не дал подходящих источников."
         missing = [key for key in (ids or self.current_ids) if self.sources[key].url not in cited]

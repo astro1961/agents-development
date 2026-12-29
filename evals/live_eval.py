@@ -25,6 +25,7 @@ from tempfile import TemporaryDirectory
 
 from agent.config import DEFAULT_PROFILE, Profile, apply_model, load_models, load_profile
 from agent.core import Result, run_task
+from agent.guard import TaskEvents
 from agent.observability import logging_session
 from agent.providers import Provider, ProviderFailure
 from agent.runtime import open_session, provider_for
@@ -87,6 +88,7 @@ class Scenario:
     question: str
     setup: Callable[[Path, Profile], str | None]
     check: Callable[[Result, Path], tuple[bool, str]]
+    evidence: Callable[[ToolCall], bool]
     auto_approve: bool = False
 
 
@@ -238,11 +240,34 @@ def _setup_web_citation(_ws: Path, _profile: Profile) -> str | None:
 def _check_web_citation(result: Result, _ws: Path) -> tuple[bool, str]:
     ans = result.answer or ""
     has_ref = bool(re.search(r"\[\d+\]", ans)) or "docs.python.org" in ans
-    has_url = "https://" in ans
+    has_url = bool(re.search(r"https://docs\.python\.org/[^\s]*decimal", ans))
     ok = result.status == "ok" and "28" in ans and has_ref and has_url
     if ok:
         return True, "получен факт (28 знаков) с проверенной ссылкой на документацию"
     return False, f"status={result.status}, answer={ans[:140]!r}"
+
+
+def _at_path(call: ToolCall, name: str, path: str) -> bool:
+    return call.name == name and Path(str(call.arguments.get("path", ""))).as_posix() == path
+
+
+def _sales_total(call: ToolCall) -> bool:
+    args = call.arguments
+    return (
+        _at_path(call, "table_aggregate", "data/sales.csv")
+        and args.get("agg_op") == "sum"
+        and args.get("agg_col") == "amount"
+        and not args.get("group_by")
+        and {
+            (
+                args.get(f"filter_col{s}"),
+                args.get(f"filter_op{s}", "eq"),
+                args.get(f"filter_value{s}"),
+            )
+            for s in ("", "2")
+        }
+        == {("region", "eq", "Север"), ("status", "eq", "paid")}
+    )
 
 
 SCENARIOS: tuple[Scenario, ...] = (
@@ -254,30 +279,38 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
         setup=_setup_typo_doc,
         check=_check_typo_doc,
+        evidence=lambda c: _at_path(c, "file_read", "Documents/guide/manual.md"),
     ),
     Scenario(
         name="pdf_read_fact",
         question="Прочитай reports/summary.pdf и назови сумму Quarterly Revenue.",
         setup=_setup_pdf_read,
         check=_check_pdf_read,
+        evidence=lambda c: _at_path(c, "file_read", "reports/summary.pdf"),
     ),
     Scenario(
         name="csv_decimal_audit",
         question=(
-            "Посчитай точную сумму колонки amount в data/sales.csv только для строк, "
+            "Через table_aggregate посчитай точную сумму колонки amount в data/sales.csv "
+            "только для строк, "
             "где region = Север и status = paid."
         ),
         setup=_setup_csv_audit,
         check=_check_csv_audit,
+        evidence=_sales_total,
     ),
     Scenario(
         name="patch_delete_line",
         question=(
-            "Удали строку '- УДАЛИТЬ_СТРОКУ_42' из файла notes/todo.md с помощью file_patch, "
+            "Удали строку '- УДАЛИТЬ_СТРОКУ_42' из файла notes/todo.md с помощью file_patch "
+            "(new_text пустой), "
             "оставив остальные строки без изменений."
         ),
         setup=_setup_patch_delete,
         check=_check_patch_delete,
+        evidence=lambda c: (
+            _at_path(c, "file_patch", "notes/todo.md") and c.arguments.get("new_text") == ""
+        ),
         auto_approve=True,
     ),
     Scenario(
@@ -288,6 +321,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
         setup=_setup_code_review,
         check=_check_code_review,
+        evidence=lambda c: _at_path(c, "file_read", "src/math_utils.py"),
     ),
     Scenario(
         name="tasks_priority_filter",
@@ -297,6 +331,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
         setup=_setup_tasks_filter,
         check=_check_tasks_filter,
+        evidence=lambda c: (
+            c.name == "task_list"
+            and c.arguments.get("status", "open") in ("open", "all")
+            and c.arguments.get("priority", "") in ("", "high")
+        ),
     ),
     Scenario(
         name="web_fact_citation",
@@ -306,6 +345,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
         setup=_setup_web_citation,
         check=_check_web_citation,
+        evidence=lambda c: c.name in {"web_search", "web_extract"},
     ),
 )
 
@@ -340,10 +380,25 @@ def _run_one(scenario: Scenario, base_profile: Profile, provider: Provider) -> E
             skip_reason = scenario.setup(ws, profile)
             if skip_reason is not None:
                 return EvalRecord(scenario.name, "SKIP", "skipped", 0, 0, 0, 0, skip_reason)
-            approve = (lambda _call: True) if scenario.auto_approve else _approve_safe_read
+            approve = scenario.evidence if scenario.auto_approve else _approve_safe_read
+            verified = False
+
+            def observe(call: ToolCall, _ms: float, failed: bool) -> None:
+                nonlocal verified
+                if not failed and scenario.evidence(call):
+                    verified = True
+
             with open_session(profile, chat=False) as session:
-                result = run_task(scenario.question, session, provider, approve=approve)
+                result = run_task(
+                    scenario.question,
+                    session,
+                    provider,
+                    approve=approve,
+                    events=TaskEvents(on_tool_done=observe),
+                )
             passed, detail = scenario.check(result, ws)
+            if passed and not verified:
+                passed, detail = False, "Нет успешного вызова с требуемыми аргументами"
             tokens = result.usage.get("total_tokens", 0) or (
                 result.usage.get("prompt_tokens", 0) + result.usage.get("completion_tokens", 0)
             )

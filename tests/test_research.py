@@ -139,6 +139,31 @@ class ResearchTests(unittest.TestCase):
         plain = run_task("покажи массив", self.session, model(Answer("[99]")))
         self.assertEqual(plain.answer, "[99]")
 
+    def test_json_arrays_and_document_sections_are_not_external_citations(self) -> None:
+        for answer in ("[99]", '{"ids":[1,42]}', '[{"url":"https://docs.example.org/page"}]'):
+            self.session.reset()
+            client = model(SEARCH, Answer(answer))
+            result = run_task("Верни JSON", self.session, client)
+            self.assertEqual((result.status, result.answer), ("ok", answer))
+        self.session.reset()
+        result = run_task(
+            "/search пример", self.session, model(Answer("Пункт [23] договора. См. [1]."))
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertIn("Пункт [23]", result.answer or "")
+        self.assertIn(URL, result.answer or "")
+
+    def test_structured_output_cannot_hide_invented_web_links(self) -> None:
+        for bad in (
+            r'{"url":"https:\/\/example.org\/madeup"}',
+            '{"text":"См. [99]"}',
+            "Пункт [99](https://example.org/fake)",
+            "[99]",
+        ):
+            self.session.reset()
+            result = run_task("/search пример", self.session, model(Answer(bad), Answer(bad)))
+            self.assertEqual(result.status, "invalid_citations")
+
     def test_explicit_site_is_enforced_on_refinement(self) -> None:
         self.tavily.return_value = [HIT, {**HIT, "url": "https://docs.example.org.fake.org/test"}]
         llm = model(Answer("Факт [1]."))
