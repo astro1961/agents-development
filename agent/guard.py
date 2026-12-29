@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from . import __version__
 from .observability import safe
 from .tools import ToolCall, ToolSpec
 
@@ -127,6 +128,10 @@ def build_system_prompt(session: "Session", *, final_only: bool = False) -> str:
     """Assemble the complete system prompt in one deterministic place."""
     parts = [session.profile.instructions.strip()]
     if session.profile.provider != "demo":
+        parts.append(
+            f"Ты Smith {__version__}. ID выбранной модели: {session.profile.model.name}. "
+            "Ревизия весов неизвестна. Не придумывай номера сборок."
+        )
         parts.append(f"Сегодня {datetime.now().astimezone().date().isoformat()}.")
 
     files_cap = session.capabilities.get("files")

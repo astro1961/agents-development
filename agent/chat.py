@@ -27,6 +27,7 @@ from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HS
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
+from . import __version__
 from .capabilities import TasksCapability
 from .config import (
     DEFAULT_PROFILE,
@@ -1095,7 +1096,7 @@ class _ChatApp:
         think_state = "включён (on)" if self.view.show_thinking else "скрыт (off)"
         files_cap = self.session.capabilities.get("files")
         ws = getattr(files_cap, "workspace", None)
-        print("Настройки чата")
+        print(f"Настройки чата · Smith {__version__}")
         print(f"  Модель:        {model_note}  (сменить: /model имя)")
         print(f"  Рассуждения:   {think_state}  (переключить: /think on|off)")
         if ws is not None:

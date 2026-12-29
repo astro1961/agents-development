@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agent.config import Limits, Profile, load_profile
+from agent import __version__
+from agent.config import Limits, Profile, load_profile, model_preset
 from agent.core import run_task
 from agent.demo import calculate
 from agent.llm import NVIDIAProvider, decode, payload, read_stream
@@ -47,6 +48,17 @@ class ModelTests(unittest.TestCase):
             provider="nvidia",
         )
         self.session = self.enterContext(open_session(self.profile))
+
+    def test_instructions_use_current_routed_model_and_package(self) -> None:
+        for name in ("gemini", "nvidia", "alibaba"):
+            preset = model_preset(name)
+            self.session.set_model(preset.provider, preset.model, name)
+            for final in (True, False):
+                req = self.session.request("кто ты", final_only=final)
+                self.assertIn(payload(req)["model"], req.instructions)
+                self.assertRegex(__version__, r"^\d+\.\d+")
+                self.assertIn(f"Smith {__version__}", req.instructions)
+                self.assertIn("неизвестна", req.instructions)
 
     def test_http_200_diagnostics_are_fixed_and_private(self) -> None:
         for raw, code, finish, has_text, calls, stream in (
