@@ -671,6 +671,65 @@ def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], boo
     return list(table.headers), [list(r) for r in table.rows], False
 
 
+class _SchemaError(ValueError):
+    """A user-facing conflict with the current table header."""
+
+
+def _render_delimited(
+    headers: list[str], rows: list[list[str]], named: bool, fmt: str, existing_text: str = ""
+) -> str:
+    delimiter = "\t" if fmt == "tsv" else ","
+    write_header = True
+    existing_text = existing_text.removeprefix("\ufeff")
+    if existing_text.strip():
+        try:
+            existing = _parse_csv(existing_text, delimiter="\t" if fmt == "tsv" else None)
+        except ValueError:
+            raise _SchemaError("Не удалось разобрать схему существующего файла.") from None
+        existing_raw = existing.raw_headers or existing.headers
+        if len({h.casefold() for h in existing_raw}) != len(existing_raw):
+            raise _SchemaError(
+                "В существующей таблице есть дублирующиеся заголовки; append отклонён."
+            )
+        existing_map = {h.casefold(): i for i, h in enumerate(existing.headers)}
+        incoming_keys = [h.strip().casefold() for h in headers]
+        if len(set(incoming_keys)) != len(incoming_keys):
+            raise _SchemaError("В добавляемых данных есть дублирующиеся колонки.")
+        unknown = [h for h in headers if h.strip().casefold() not in existing_map]
+        if unknown:
+            raise _SchemaError(
+                f"Несовместимая схема для append (лишние колонки: "
+                f"{', '.join(unknown)}; ожидаются: {', '.join(existing.headers)})."
+            )
+        if not named and len(incoming_keys) != len(existing.headers):
+            raise _SchemaError(
+                f"Число колонок для append ({len(incoming_keys)}) не совпадает "
+                f"с файлом ({', '.join(existing.headers)})."
+            )
+        col_order = [existing_map[k] for k in incoming_keys]
+        aligned_rows: list[list[str]] = []
+        for row in rows:
+            aligned = [""] * len(existing.headers)
+            for src_i, dst_i in enumerate(col_order):
+                if src_i < len(row):
+                    aligned[dst_i] = row[src_i]
+            aligned_rows.append(aligned)
+        headers = list(existing.headers)
+        rows = aligned_rows
+        delimiter = existing.delimiter
+        write_header = False
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delimiter, lineterminator="\n")
+    if write_header:
+        writer.writerow([sanitize_csv_cell(h) for h in headers])
+    for row in rows:
+        padded = list(row[: len(headers)])
+        if len(padded) < len(headers):
+            padded.extend("" for _ in range(len(headers) - len(padded)))
+        writer.writerow([sanitize_csv_cell(c) for c in padded])
+    return buf.getvalue()
+
+
 class Tables:
     """Table inspection, exact Decimal aggregation, and safe writing on top of Workspace."""
 
@@ -1071,83 +1130,35 @@ class Tables:
             norm = _normalize_table(headers, rows, "")
             content = _render_md_table(norm.headers, list(norm.rows)) + "\n"
         else:
-            delimiter = "\t" if fmt == "tsv" else ","
-            write_header = True
-            if mode == "append":
-                try:
-                    fallbacks = ("cp1251",) if suffix in {".csv", ".tsv"} else ()
-                    _, existing_text = self.workspace.read_text(
-                        raw_path, max_bytes=MAX_CSV_BYTES, fallback_encodings=fallbacks
-                    )
-                except FileNotFoundError:
-                    existing_text = ""
-                except InvalidArguments:
-                    raise
-                except (IsADirectoryError, ValueError):
-                    return ActionError("Не удалось прочитать схему существующего файла таблицы.")
-                if existing_text.strip():
-                    try:
-                        existing = _parse_csv(
-                            existing_text, delimiter="\t" if fmt == "tsv" else None
-                        )
-                    except ValueError:
-                        return ActionError("Не удалось разобрать схему существующего файла.")
-                    existing_raw = existing.raw_headers or existing.headers
-                    if len({h.casefold() for h in existing_raw}) != len(existing_raw):
-                        return ActionError(
-                            "В существующей таблице есть дублирующиеся заголовки; append отклонён."
-                        )
-                    existing_map = {h.casefold(): i for i, h in enumerate(existing.headers)}
-                    incoming_keys = [h.strip().casefold() for h in headers]
-                    if len(set(incoming_keys)) != len(incoming_keys):
-                        return ActionError("В добавляемых данных есть дублирующиеся колонки.")
-                    unknown = [h for h in headers if h.strip().casefold() not in existing_map]
-                    if unknown:
-                        return ActionError(
-                            f"Несовместимая схема для append (лишние колонки: "
-                            f"{', '.join(unknown)}; ожидаются: {', '.join(existing.headers)})."
-                        )
-                    if not named and len(incoming_keys) != len(existing.headers):
-                        return ActionError(
-                            f"Число колонок для append ({len(incoming_keys)}) не совпадает "
-                            f"с файлом ({', '.join(existing.headers)})."
-                        )
-                    col_order = [existing_map[k] for k in incoming_keys]
-                    aligned_rows: list[list[str]] = []
-                    for row in rows:
-                        aligned = [""] * len(existing.headers)
-                        for src_i, dst_i in enumerate(col_order):
-                            if src_i < len(row):
-                                aligned[dst_i] = row[src_i]
-                        aligned_rows.append(aligned)
-                    headers = list(existing.headers)
-                    rows = aligned_rows
-                    delimiter = existing.delimiter
-                    write_header = False
-            buf = io.StringIO()
-            writer = csv.writer(buf, delimiter=delimiter, lineterminator="\n")
-            if write_header:
-                writer.writerow([sanitize_csv_cell(h) for h in headers])
-            for row in rows:
-                padded = list(row[: len(headers)])
-                if len(padded) < len(headers):
-                    padded.extend("" for _ in range(len(headers) - len(padded)))
-                writer.writerow([sanitize_csv_cell(c) for c in padded])
-            content = buf.getvalue()
+            content = "" if mode == "append" else _render_delimited(headers, rows, named, fmt)
+
+        def render_append(snapshot: str) -> str:
+            return _render_delimited(headers, rows, named, fmt, snapshot)
+
         append_sep = "\n\n" if fmt == "md" else "\n"
         try:
             rel, size = self.workspace.write_text(
-                raw_path, content, mode=mode, append_sep=append_sep
+                raw_path,
+                content,
+                mode=mode,
+                append_sep=append_sep,
+                prepare_append=render_append if fmt != "md" and mode == "append" else None,
             )
+        except _SchemaError as exc:
+            return ActionError(str(exc))
         except InvalidArguments:
             raise
         except FileExistsError:
             return ActionError("Файл уже существует. Укажите mode='overwrite' или mode='append'.")
-        except ValueError:
+        except ValueError as exc:
+            if str(exc) == "binary_file":
+                return ActionError(
+                    "Для append требуется текст в UTF-8. Файл оставлен без изменений."
+                )
             return ActionError("Размер таблицы превышает допустимый лимит записи.")
         LOG.info("table_written", extra={"rows": len(rows)})
         return (
-            f"Записана таблица {rel} (строк: {len(rows)}, колонок: {len(headers)}, {size} B). "
+            f"Записана таблица {rel} (строк: {len(rows)}, полей: {len(headers)}, {size} B). "
             "Операция завершена, не повторяй этот вызов."
         )
 

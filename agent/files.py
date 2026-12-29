@@ -16,7 +16,7 @@ import subprocess
 import time
 import zipfile
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -688,6 +688,7 @@ class Workspace:
         *,
         mode: str = "create",
         append_sep: str = "",
+        prepare_append: Callable[[str], str] | None = None,
     ) -> tuple[str, int]:
         if mode not in {"create", "overwrite", "append"}:
             raise InvalidArguments
@@ -738,6 +739,11 @@ class Workspace:
                         existing_text = raw_old.decode("utf-8")
                     except UnicodeDecodeError:
                         raise ValueError("binary_file") from None
+            if prepare_append is not None:
+                if mode != "append":
+                    raise InvalidArguments
+                # The renderer sees the same snapshot that will receive the new rows.
+                content = prepare_append(existing_text)
             if exists and mode == "append":
                 sep = ""
                 if append_sep and existing_text and not existing_text.endswith(append_sep):
@@ -748,7 +754,7 @@ class Workspace:
                 final_text = existing_text + sep + content
             else:
                 final_text = content
-            if has_secret(final_text):
+            if "\x00" in final_text or has_secret(final_text):
                 raise RejectedArguments
             final_bytes = final_text.encode("utf-8")
             if len(final_bytes) > MAX_WRITE_BYTES:

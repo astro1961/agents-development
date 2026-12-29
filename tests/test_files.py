@@ -8,6 +8,7 @@ from contextlib import chdir
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import Mock, patch
 
 from agent.config import load_profile
@@ -399,6 +400,27 @@ class FilesAndTablesTests(unittest.TestCase):
                 self.assertFalse(path.exists())
             else:
                 self.assertEqual(path.read_text(), "id\n1\n")
+
+    def test_append_reads_current_header_and_requires_utf8(self) -> None:
+        path = self.root / "money.csv"
+        other = Workspace(self.root, max_result_chars=6000)
+        original_write = self.ws.write_text
+        path.write_text("Имя,Сумма\nА,10\n")
+        args = {"path": path.name, "data": '[{"Имя":"Б","Сумма":12}]', "mode": "append"}
+
+        def concurrent_write(*a: Any, **kw: Any) -> tuple[str, int]:
+            other.write_text(path.name, "\ufeffСумма;Имя\n10;А\n", mode="overwrite")
+            return original_write(*a, **kw)
+
+        with patch.object(self.ws, "write_text", side_effect=concurrent_write):
+            self.assertNotIsInstance(self.tables.table_write(args, 1), ActionError)
+        self.assertEqual(path.read_text(), "\ufeffСумма;Имя\n10;А\n12;Б\n")
+        raw = "Имя,Сумма\nА,10\n".encode("cp1251")
+        path.write_bytes(raw)
+        result = self.tables.table_write(args, 1)
+        self.assertIsInstance(result, ActionError)
+        self.assertIn("UTF-8", result)
+        self.assertEqual(path.read_bytes(), raw)
 
     def test_table_write_csv_formula_neutralization_and_md_escaping(self) -> None:
         self.assertEqual(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
