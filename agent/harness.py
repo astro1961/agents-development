@@ -152,9 +152,6 @@ class Session:
         self.last_context_chars = 0
         if self.archive:
             self.archive.reset(private=private)
-        if self.memory is not None:
-            self.memory.question = ""
-            self.memory.pending = None
         if self.skills is not None:
             self.skills.reset()
         self.guard.reset()

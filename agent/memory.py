@@ -1,6 +1,9 @@
 """Private Markdown per profile. Only the local command handler can persist changes."""
 
 import re
+from dataclasses import dataclass, replace
+from datetime import date
+from hashlib import sha256
 from pathlib import Path
 
 from .observability import LOG
@@ -8,6 +11,7 @@ from .search import invalidate_indexes, search_files
 from .storage import MemoryErrorLocal as MemoryErrorLocal
 from .storage import has_secret, locked, private_dir, profile_path, read_md, write_md
 from .tools import Arguments, Parameter, Tool, ToolSpec, text_arg
+from .web import public_url
 
 _FILES = {"U": "USER.md", "M": "MEMORY.md"}
 _HEADERS = {"U": "# Предпочтения пользователя", "M": "# Факты и решения"}
@@ -18,17 +22,81 @@ def _check(text: str) -> str:
     text = text.strip()
     if not text or len(text) > 500 or not text.isprintable():
         raise MemoryErrorLocal("Нужна одна строка длиной до 500 символов.")
+    if "<!--smith:" in text:
+        raise MemoryErrorLocal("Служебная отметка памяти в тексте запрещена.")
     if has_secret(text):
         raise MemoryErrorLocal("Не сохраняю возможный секрет.")
     return text
+
+
+_STAMP = re.compile(
+    r"(.+) <!--smith:(user|accepted|web|legacy)(?::(\d{4}-\d{2}-\d{2}):[0-9a-f]{16})?-->"
+)
+_ORIGINS = {
+    "user": "пользователь",
+    "accepted": "сообщение пользователя (/accept)",
+    "legacy": "источник не указан",
+}
+
+
+@dataclass(frozen=True)
+class Note:
+    text: str
+    origin: str = "user"
+    url: str = ""
+    verified: date | None = None
+
+    @property
+    def body(self) -> str:
+        return f"{self.text} · {self.url}" if self.url else self.text
+
+    def display(self, *, compact: bool = False) -> str:
+        if compact and self.origin == "legacy" and not self.verified:
+            return self.body
+        source = self.body if self.url else f"{self.text} · {_ORIGINS[self.origin]}"
+        if self.verified:
+            return f"{source} · проверено пользователем {self.verified.isoformat()}"
+        return source if compact else f"{source} · без проверки"
+
+    def markdown(self) -> str:
+        stamp = self.origin
+        if self.verified:
+            stamp += ":" + self.verified.isoformat()
+            # Bind a manual check to this exact text and source, including edits in an editor.
+            stamp += ":" + sha256(f"{self.body}\0{stamp}".encode()).hexdigest()[:16]
+        return f"{self.body} <!--smith:{stamp}-->"
+
+    @classmethod
+    def parse(cls, raw: str) -> "Note":
+        match = _STAMP.fullmatch(raw)
+        if not match:
+            return cls.parse_legacy(raw)
+        body, origin, day = match.groups()
+        note = cls.parse_legacy(body) if origin in {"legacy", "web"} else cls(body, origin)
+        if not day:
+            return note
+        try:
+            checked = replace(note, verified=date.fromisoformat(day))
+        except ValueError:
+            return cls.parse_legacy(body)
+        if checked.verified and checked.verified <= date.today() and checked.markdown() == raw:
+            return checked
+        return cls.parse_legacy(body)
+
+    @classmethod
+    def parse_legacy(cls, body: str) -> "Note":
+        text, _, url = body.rpartition(" · ")
+        if text and public_url(url):
+            return cls(text, "web", url)
+        return cls(body, "legacy")
 
 
 class Memory:
     def __init__(self, profile_id: str, seed: Path | None = None) -> None:
         self.path = profile_path(profile_id)
         self.notes = private_dir(self.path / "memory")
-        # Pending proposal: (area_key, new_text, quote, action, entry_id, old_text).
-        self.pending: tuple[str, str, str, str, str | None, str] | None = None
+        # Pending proposal: (area_key, new_text, quote, action, entry_id, old_note).
+        self.pending: tuple[str, str, str, str, str | None, Note | None] | None = None
         self.question = ""
         with locked(self.path):
             if seed:
@@ -63,7 +131,7 @@ class Memory:
         self.soul, self.files = soul, files
 
     def context(self) -> str:
-        return "\n".join([self.soul, *self.files.values()])
+        return "\n".join([self.soul, self.data_context()])
 
     def data_context(self) -> str:
         blocks: list[str] = []
@@ -76,8 +144,8 @@ class Memory:
             for line in content.splitlines():
                 if line.strip() and not line.startswith("#"):
                     n += 1
-                    body = line.removeprefix("- ")
-                    out_lines.append(f"- [{key}{n}] {body}")
+                    note = Note.parse(line.removeprefix("- "))
+                    out_lines.append(f"- [{key}{n}] {note.display(compact=True)}")
                 else:
                     out_lines.append(line)
             blocks.append("\n".join(out_lines))
@@ -95,36 +163,52 @@ class Memory:
             content.strip() not in ("", _HEADERS[key]) for key, content in self.files.items()
         )
 
-    def entries(self) -> dict[str, tuple[str, int, str]]:
+    def entries(self) -> dict[str, tuple[str, int, Note]]:
         result = {}
         for key, content in self.files.items():
             n = 0
             for index, line in enumerate(content.splitlines()):
                 if line.strip() and not line.startswith("#"):
                     n += 1
-                    result[f"{key}{n}"] = (key, index, line.removeprefix("- "))
+                    result[f"{key}{n}"] = (key, index, Note.parse(line.removeprefix("- ")))
         return result
 
     def listing(self) -> str:
-        lines = [f"{i}  {text}" for i, (_, _, text) in self.entries().items()]
+        lines = [f"{i}  {note.display()}" for i, (_, _, note) in self.entries().items()]
         return f"Память · {self.path}\n" + ("\n".join(lines) or "Пока нет записей.")
 
-    def _change(self, key: str, text: str, index: int | None = None) -> str:
-        if text or index is None:
-            text = _check(text)
+    def _change(
+        self,
+        key: str,
+        text: str | None,
+        index: int | None = None,
+        *,
+        origin: str = "user",
+        url: str = "",
+        verified: date | None = None,
+    ) -> str:
+        note = None
+        if text is not None:
+            note = Note(_check(text), origin, url, verified)
+            _check(note.body)
         with locked(self.path):
             path = self.path / _FILES[key]
             if read_md(path, 4000) != self.files[key]:
                 raise MemoryErrorLocal("Файл изменён. Введите /memory и повторите команду.")
             lines = self.files[key].splitlines()
-            if text and any(t == text and k == key for k, _, t in self.entries().values()):
+            if (
+                note
+                and not verified
+                and any(old.text == note.text and k == key for k, _, old in self.entries().values())
+            ):
                 return "Такая запись уже есть."
-            if index is None:
-                lines.append("- " + text)
-            elif text:
-                lines[index] = "- " + text
-            else:
+            if note is None:
+                assert index is not None
                 del lines[index]
+            elif index is None:
+                lines.append("- " + note.markdown())
+            else:
+                lines[index] = "- " + note.markdown()
             content = "\n".join(lines) + "\n"
             if len(content) > 4000:
                 raise MemoryErrorLocal(
@@ -136,6 +220,31 @@ class Memory:
         LOG.info("memory_updated", extra={"rows": len(self.entries())})
         return "Сохранено в " + _FILES[key] if text else "Запись удалена."
 
+    def cite(self, text: str, url: str) -> str:
+        if not (source := public_url(url)):
+            raise MemoryErrorLocal("Укажите номер из /sources и текст факта.")
+        self.pending = None
+        return self._change("M", text, origin="web", url=source)
+
+    def verify(self, ident: str, url: str | None = None) -> str:
+        entry = self.entries().get(ident.upper())
+        source = public_url(url) if url is not None else ""
+        if not entry or (url is not None and not source):
+            raise MemoryErrorLocal("Используйте /verify M1 или /verify M1 2 с номером из /sources.")
+        key, index, old = entry
+        today = date.today()
+        self._change(
+            key,
+            old.text,
+            index,
+            origin="web" if source else old.origin,
+            url=source or old.url,
+            verified=today,
+        )
+        self.pending = None
+        LOG.info("memory_verified", extra={"rows": 1})
+        return f"{ident.upper()} · проверено пользователем {today.isoformat()}"
+
     def command(self, line: str) -> str | None:
         """Called for user input only, never for model replies or tool observations."""
         parts = line.strip().split(None, 1)
@@ -146,6 +255,8 @@ class Memory:
         if cmd == "/memory":
             self.reload()
             return self.listing()
+        if cmd == "/verify":
+            return self.verify(rest)
         if cmd in ("/remember", "запомни"):
             self.pending = None
             sub = rest.split(None, 1)
@@ -162,27 +273,29 @@ class Memory:
                 raise MemoryErrorLocal("Укажите номер записи из /memory, например M1.")
             key, index, _ = entry
             self.pending = None
-            return self._change(key, _check(text) if cmd == "/edit" else "", index)
+            return self._change(key, text if cmd == "/edit" else None, index)
         if cmd in ("/accept", "/reject"):
             if rest:
                 raise MemoryErrorLocal("Введите /accept или /reject без аргументов.")
             if not self.pending:
                 return "Нет предложения для подтверждения."
-            key, proposal, _, action, entry_id, old_text = self.pending
+            key, proposal, _, action, entry_id, old_note = self.pending
             if cmd == "/reject":
                 self.pending = None
                 return "Предложение отклонено."
             if action == "add":
-                result = self._change(key, proposal)
+                result = self._change(key, proposal, origin="accepted")
             else:
                 assert entry_id is not None
                 current = self.entries().get(entry_id)
-                if not current or current[0] != key or current[2] != old_text:
+                if not current or current[0] != key or current[2] != old_note:
                     self.pending = None
                     raise MemoryErrorLocal(
                         f"Запись {entry_id} изменилась. Введите /memory и повторите."
                     )
-                result = self._change(key, proposal if action == "edit" else "", current[1])
+                result = self._change(
+                    key, proposal if action == "edit" else None, current[1], origin="accepted"
+                )
             self.pending = None
             return result
         return None
@@ -207,36 +320,42 @@ class Memory:
                 proposal = _check(text_arg(args, "summary", quote))
             except MemoryErrorLocal:
                 return "Нельзя предлагать эту запись."
-            if any(t == proposal for _, _, t in self.entries().values()):
+            if any(note.text == proposal for _, _, note in self.entries().values()):
                 return "Запись уже есть."
-            if len(self.files[key]) + len(proposal) + 4 > 4000:
+            if (
+                len("\n".join(self.files[key].splitlines()))
+                + len(Note(proposal, "accepted").markdown())
+                + 4
+                > 4000
+            ):
                 return (
                     "Память почти заполнена; предложи замену устаревшей записи "
                     "(action='edit', entry_id='M1') или удаление (action='forget')."
                 )
-            self.pending = (key, proposal, quote, "add", None, "")
+            self.pending = (key, proposal, quote, "add", None, None)
             return "Отложено до подтверждения пользователем. Продолжай отвечать на вопрос."
         entry_id = text_arg(args, "entry_id", "").strip().upper()
         entry = self.entries().get(entry_id)
         if not entry or entry[0] != key:
             return f"Запись {entry_id or '?'} не найдена в разделе {_FILES[key]}."
-        old_text = entry[2]
+        old_note = entry[2]
         if action == "edit":
             try:
                 proposal = _check(text_arg(args, "summary", quote))
             except MemoryErrorLocal:
                 return "Нельзя предлагать эту запись."
-            if proposal == old_text:
+            if proposal == old_note.text:
                 return "Запись уже совпадает."
-            self.pending = (key, proposal, quote, "edit", entry_id, old_text)
+            self.pending = (key, proposal, quote, "edit", entry_id, old_note)
         else:
-            self.pending = (key, "", quote, "forget", entry_id, old_text)
+            self.pending = (key, "", quote, "forget", entry_id, old_note)
         return "Отложено до подтверждения пользователем. Продолжай отвечать на вопрос."
 
     def suggestion(self) -> str:
         if not self.pending:
             return ""
-        key, text, quote, action, entry_id, old_text = self.pending
+        key, text, quote, action, entry_id, old_note = self.pending
+        old_text = old_note.display() if old_note else ""
         origin = f"Цитата «{quote}»\n" if quote != text else ""
         if action == "edit":
             return (

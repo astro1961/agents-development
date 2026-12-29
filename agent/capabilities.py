@@ -12,7 +12,7 @@ from .skills import Skills
 from .tables import Tables
 from .tasks import Tasks
 from .tools import Tool, ToolCall
-from .web import Web, public_url
+from .web import Web
 
 if TYPE_CHECKING:
     from .harness import Session
@@ -70,7 +70,8 @@ class WebCapability(Capability):
 
 class MemoryCapability(Capability):
     commands = {
-        "/memory": "показать записи и перечитать файлы",
+        "/memory": "показать записи, источники и даты проверки",
+        "/verify": "отметить личную проверку, например /verify M1",
         "/remember": "сохранить факт или /remember user предпочтение",
         "/edit": "заменить запись, например /edit M1 новый текст",
         "/forget": "удалить запись по номеру",
@@ -82,13 +83,19 @@ class MemoryCapability(Capability):
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
         self.memory = Memory(profile.profile_id)
         if "web" in profile.toolsets:
-            self.commands = {**self.commands, "/cite": "сохранить факт со ссылкой · /cite 1 текст"}
+            self.commands = {
+                **self.commands,
+                "/cite": "сохранить факт со ссылкой · /cite 1 текст",
+                "/verify": "личная проверка · /verify M1 или /verify M1 2 с номером из /sources",
+            }
 
     def tools(self) -> tuple[Tool, ...]:
         return self.memory.tools()
 
     def reset(self) -> None:
         self.memory.reload()
+        self.memory.question = ""
+        self.memory.pending = None
 
     def local(self, session: "Session", line: str) -> str | None:
         parts = line.strip().split(None, 1)
@@ -97,19 +104,22 @@ class MemoryCapability(Capability):
         sub = rest.split(None, 1)
         ident = sub[0] if sub else ""
         text = sub[1].strip() if len(sub) > 1 else ""
-        if command.casefold() == "/cite" and session.web:
-            source = session.web.sources.get(ident)
-            if not source or not text.strip() or not (url := public_url(source.url)):
-                raise MemoryErrorLocal("Укажите номер из /sources и текст факта.")
-            return self.memory.command(f"/remember fact {text.strip()} · {url}")
-        if command.casefold().rstrip(":,") not in {"/edit", "/forget", "/accept"}:
+        cmd = command.casefold().rstrip(":,")
+        if session.web and (cmd == "/cite" or (cmd == "/verify" and text)):
+            source = session.web.sources.get(ident if cmd == "/cite" else text)
+            if not source or not text:
+                raise MemoryErrorLocal("Укажите номер из /sources и текст факта или ID заметки.")
+            if cmd == "/cite":
+                return self.memory.cite(text, source.url)
+            return self.memory.verify(ident, source.url)
+        if cmd not in {"/edit", "/forget", "/accept"}:
             return self.memory.command(line)
-        before = {(key, body) for key, _, body in self.memory.entries().values()}
+        before = {(key, note.text) for key, _, note in self.memory.entries().values()}
         result = self.memory.command(line)
-        after = {(key, body) for key, _, body in self.memory.entries().values()}
+        after = {(key, note.text) for key, _, note in self.memory.entries().values()}
         for _, removed in before - after:
-            if text := removed.partition(" · http")[0].strip():
-                session.forget_context(text)
+            if removed.strip():
+                session.forget_context(removed)
         return result
 
     def context(self) -> str:

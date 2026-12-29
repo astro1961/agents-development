@@ -166,7 +166,7 @@ def _web_ready() -> bool:
     return True
 
 
-_SENSITIVE_HISTORY_CMDS = frozenset({"/remember", "/edit", "/cite", "/private"})
+_SENSITIVE_HISTORY_CMDS = frozenset({"/remember", "/edit", "/cite", "/verify", "/private"})
 
 
 def _is_sensitive_history_line(text: str) -> bool:
