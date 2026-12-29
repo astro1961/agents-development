@@ -12,9 +12,7 @@ NVIDIA = "https://integrate.api.nvidia.com/v1"
 ALIBABA = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
-HIRIFY = "https://api.hirify.me"
 _FILES = {
-    (HIRIFY, "HIRIFY_AGENT_KEY"): "hirify",
     (GEMINI, "GOOGLE_API_KEY"): "geminiapikey-*",
     (NVIDIA, "NVIDIA_API_KEY"): "llm/providers.env",
     (ALIBABA, "ALIBABA_API_KEY"): "alibaba",
@@ -86,7 +84,9 @@ def credential(base_url: str, name: str) -> str:
     if owner is not None and base_url != owner:
         return ""
     if owner is None and (
-        name.upper() in _BLOCKED_EXACT or name.upper().startswith(_BLOCKED_PREFIXES)
+        name.upper() in _BLOCKED_EXACT
+        or name.upper().startswith(_BLOCKED_PREFIXES)
+        or name.upper().endswith("_AGENT_KEY")
     ):
         return ""
     if value := os.environ.get(name, "").strip():

@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 _SECRET_NEEDLES = (
-    "hirify_agent_key",
+    "_agent_key",
     "bearer",
     "password",
     "пароль",
@@ -38,7 +38,7 @@ _SECRET_NEEDLES = (
 )
 SECRET = re.compile(
     r"(?im)"
-    r"""\bhirify_agent_key['"]?[ \t]*[=:][ \t]*\S+|"""
+    r"""\b\w+_agent_key['"]?[ \t]*[=:][ \t]*\S+|"""
     r"(?:(?<!\w)|_)(?:"
     r"(?:bearer|password|пароль|secret|token|токен|api[_ -]?key|ключ api)"
     r"""['"]?[ \t]*(?:=(?!=)[ \t]*(?:['"][^\s'"]|"""

@@ -11,6 +11,7 @@ from agent.credentials import ALIBABA, CLOUDFLARE, GEMINI, NVIDIA, credential
 from agent.llm import compatible_provider
 from agent.providers import ProviderFailure
 from agent.runtime import provider_for
+from agent.storage import has_secret
 
 
 class CredentialTests(unittest.TestCase):
@@ -29,6 +30,11 @@ class CredentialTests(unittest.TestCase):
         )
         self.assertIn("local", load_models())
         self.profiles = [load_profile(model=name) for name in ("nvidia", "alibaba", "cloudflare")]
+
+    def test_service_agent_keys_are_private(self) -> None:
+        os.environ["SERVICE_AGENT_KEY"] = "fixture"
+        self.assertFalse(credential("https://example.org", "SERVICE_AGENT_KEY"))
+        self.assertTrue(has_secret("SERVICE_AGENT_KEY=fixture"))
 
     def test_opt_in_and_no_process_export(self) -> None:
         for profile in self.profiles:

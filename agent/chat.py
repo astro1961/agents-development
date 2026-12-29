@@ -40,7 +40,6 @@ from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents
 from .harness import Session
-from .hirify import HirifyError
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
 from .memory import MemoryErrorLocal
@@ -167,9 +166,7 @@ def _web_ready() -> bool:
     return True
 
 
-_SENSITIVE_HISTORY_CMDS = frozenset(
-    {"/remember", "/edit", "/cite", "/verify", "/find", "/jobs", "/job", "/private"}
-)
+_SENSITIVE_HISTORY_CMDS = frozenset({"/remember", "/edit", "/cite", "/verify", "/find", "/private"})
 
 
 def _is_sensitive_history_line(text: str) -> bool:
@@ -1362,7 +1359,7 @@ class _ChatApp:
                 except OSError:
                     print(self.errors["memory_error"])
                     continue
-                except (MemoryErrorLocal, HirifyError) as exc:
+                except MemoryErrorLocal as exc:
                     print(str(exc))
                     continue
                 if local is not None:

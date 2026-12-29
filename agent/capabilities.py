@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
 from .files import Workspace, resolve_workspace
-from .hirify import Hirify
 from .memory import Memory, MemoryErrorLocal
 from .providers import Answer
 from .skills import Skills
@@ -210,25 +209,6 @@ class TasksCapability(Capability):
         return f"Задачи: открыто {open_count} из {total}"
 
 
-class HirifyCapability(Capability):
-    commands = {
-        "/jobs": "поиск до 5 вакансий в Hirify · /jobs Python",
-        "/job": "карточка и подтверждение открытия · /job ID",
-    }
-
-    def __init__(self, profile: Profile, stack: ExitStack) -> None:
-        self.hirify = Hirify()
-
-    def local(self, session: "Session", line: str) -> str | None:
-        parts = line.split(None, 1)
-        if not parts or parts[0].casefold() not in self.commands:
-            return None
-        return self.hirify.command(parts[0].casefold(), parts[1].strip() if len(parts) == 2 else "")
-
-    def reset(self) -> None:
-        self.hirify.reset()
-
-
 class Basic(Capability):
     title = "◆ Agent · локальные инструменты"
     walkthrough = (
@@ -247,7 +227,6 @@ class Basic(Capability):
 BUILTINS: dict[str, Factory] = {
     "basic": lambda profile, stack: Basic(),
     "web": WebCapability,
-    "hirify": HirifyCapability,
     "memory": MemoryCapability,
     "skills": SkillCapability,
     "files": FilesCapability,

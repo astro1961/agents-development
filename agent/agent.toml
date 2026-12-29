@@ -2,7 +2,7 @@
 
 model = "nvidia"
 sessions = true
-toolsets = ["web", "memory", "skills", "files", "tasks", "hirify"]
+toolsets = ["web", "memory", "skills", "files", "tasks"]
 tools = ["calculate"]
 confirm_tools = ["file_write", "file_patch", "table_write", "task_delete"]
 
