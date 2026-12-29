@@ -609,14 +609,30 @@ def _check_formula_columns(table: TableData, indices: Sequence[int]) -> tuple[st
     return None, ""
 
 
+def _json_row(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    row = dict(pairs)
+    if len(row) != len(pairs) or not row or any(isinstance(v, (dict, list)) for v in row.values()):
+        raise ValueError("invalid_row")
+    return row
+
+
+def _reject_constant(_: str) -> None:
+    raise ValueError("invalid_number")
+
+
 def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], bool]:
     stripped = raw_data.strip()
-    if stripped.startswith("["):
+    if stripped.startswith(("[", "{")):
         try:
             # Cells are written as text. Keep all decimal digits, including trailing zeros.
-            parsed = json.loads(stripped, parse_float=str)
-        except json.JSONDecodeError:
-            parsed = None
+            parsed = json.loads(
+                stripped,
+                parse_float=str,
+                parse_constant=_reject_constant,
+                object_pairs_hook=_json_row,
+            )
+        except RecursionError:
+            raise ValueError("invalid_payload") from None
         if isinstance(parsed, list) and parsed:
             if all(isinstance(item, dict) for item in parsed):
                 headers: list[str] = []
@@ -632,6 +648,8 @@ def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], boo
                 rows = [[str(item.get(h, "")) for h in headers] for item in parsed]
                 return headers, rows, True
             if all(isinstance(item, list) for item in parsed):
+                if not parsed[0] or any(isinstance(c, (dict, list)) for row in parsed for c in row):
+                    raise ValueError("invalid_row")
                 headers = [str(c) for c in parsed[0]]
                 body = parsed[1:]
                 if len(headers) > MAX_TABLE_COLS:
@@ -642,6 +660,7 @@ def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], boo
                     raise ValueError("payload_wide_rows")
                 rows = [[str(c) for c in row] for row in body]
                 return headers, rows, False
+        raise ValueError("invalid_payload")
     table = _parse_csv(stripped)
     if table.rows_truncated:
         raise ValueError("payload_rows_limit")

@@ -18,7 +18,7 @@ from agent.observability import LOG_PATH
 from agent.providers import Answer
 from agent.runtime import open_session
 from agent.tables import Tables, parse_decimal, sanitize_csv_cell
-from agent.tools import RejectedArguments, ToolCall
+from agent.tools import ActionError, RejectedArguments, ToolCall
 
 WORKSPACE_PROFILE = Path(__file__).resolve().parents[1] / "agent" / "agent.toml"
 
@@ -361,6 +361,30 @@ class FilesAndTablesTests(unittest.TestCase):
         (self.root / "bomb.xlsx").write_bytes(bomb)
         with self.assertRaises(RejectedArguments):
             self.tables.table_read({"path": "bomb.xlsx"}, 5)
+
+    def test_invalid_json_never_replaces_a_table(self) -> None:
+        path = self.root / "data.csv"
+        original = b"qty,item\n1,A\n"
+        path.write_bytes(original)
+        for data in (
+            "[]",
+            '[{"a":1}',
+            '[{"a":1},3]',
+            '{"a":1}',
+            '[{"a":1,"a":2}]',
+            '[{"a":NaN}]',
+            '[{"a":[]}]',
+            "[{}]",
+            "[[]]",
+        ):
+            with self.subTest(data=data):
+                result = self.tables.table_write(
+                    {"path": path.name, "mode": "overwrite", "data": data}, 2
+                )
+                self.assertIsInstance(result, ActionError)
+                self.assertEqual(path.read_bytes(), original)
+        self.tables.table_write({"path": path.name, "mode": "overwrite", "data": "x,y\n1,2\n"}, 2)
+        self.assertEqual(path.read_text(), "x,y\n1,2\n")
 
     def test_table_write_csv_formula_neutralization_and_md_escaping(self) -> None:
         self.assertEqual(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
