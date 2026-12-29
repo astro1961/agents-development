@@ -2,7 +2,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 RUFF ?= $(if $(wildcard .venv/bin/ruff),.venv/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard .venv/bin/mypy),.venv/bin/mypy,mypy)
 
-.PHONY: check test lint typecheck demo chat eval live-eval retrieval-benchmark context-benchmark
+.PHONY: check test lint typecheck demo chat eval live-eval retrieval-benchmark context-benchmark local-check
 check: test lint typecheck
 
 test:
@@ -30,6 +30,10 @@ eval:
 
 live-eval:
 	@AGENT_ENV_DIR="$(AGENT_ENV_DIR)" PYTHONPATH=. $(PYTHON) evals/live_eval.py $(if $(MODEL),--model "$(MODEL)",)
+
+local-check:
+	@$(PYTHON) -m agent --model local --json '/local'
+	@$(PYTHON) -m evals.tool_eval --model local
 
 context-benchmark:
 	@$(PYTHON) -m evals.live_eval --scenario context --offline $(if $(MODEL),--model "$(MODEL)",)

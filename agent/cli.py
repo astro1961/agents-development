@@ -10,18 +10,28 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import NoReturn
 
-from .config import DEFAULT_PROFILE, apply_model, demo_profile, load_models, load_profile
+from .config import (
+    DEFAULT_PROFILE,
+    LocalConfigError,
+    apply_model,
+    demo_profile,
+    load_models,
+    load_profile,
+)
 from .core import Result, run_task
 from .guard import Deny
 from .harness import Session
 from .memory import MemoryErrorLocal
 from .observability import LOG, logging_session, safe
+from .ollama import ERRORS as LOCAL_ERRORS
+from .ollama import diagnose
 from .providers import ProviderFailure
 from .runtime import open_session, provider_for
 from .storage import load_settings
 from .tools import ToolCall
 
 _ERRORS = {
+    **LOCAL_ERRORS,
     "error": "Ошибка расширения агента.",
     "web_unavailable": "Поиск недоступен. Проверьте tavily-search и доступ к Tavily.",
     "invalid_citations": "Не получилось проверить ссылки в ответе. Повторите запрос.",
@@ -102,7 +112,7 @@ def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:
         "--model",
         type=str,
         default=None,
-        help="модель на один запуск (" + ", ".join(load_models()) + ")",
+        help="модель на один запуск (" + ", ".join(load_models()) + ", local:имя)",
     )
     parser.add_argument(
         "--workspace", type=Path, default=None, help="рабочая папка для files/tables"
@@ -131,8 +141,8 @@ def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:
                 models = load_models()
                 if (
                     isinstance(saved_model, str)
-                    and saved_model in models
-                    and models[saved_model].provider != "demo"
+                    and (saved_model in models or saved_model.startswith("local:"))
+                    and saved_model != "demo"
                 ):
                     loaded = apply_model(loaded, saved_model)
             else:
@@ -140,6 +150,8 @@ def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:
             if args.workspace is not None:
                 loaded = replace(loaded, workspace=args.workspace)
             session = stack.enter_context(open_session(loaded))
+        except LocalConfigError:
+            return Result("local_config", None, 0, 0, 0)
         except MemoryErrorLocal:
             LOG.error("memory_open_failed")
             return Result("memory_error", None, 0, 0, 0)
@@ -175,6 +187,9 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
     except (OSError, UnicodeError):
         LOG.error("input_failed")
         return Result("input_error", None, 0, 0, 0)
+    if task.strip().casefold() == "/local" and session.profile.provider != "demo":
+        status, report = diagnose(session.profile)
+        return Result(status, report, 0, 0, 0)
     try:
         local = session.local(task.strip())
     except MemoryErrorLocal:
@@ -187,6 +202,8 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
         return Result("command_error", None, 0, 0, 0)
     try:
         provider = provider_for(session.profile)
+    except LocalConfigError:
+        return Result("local_config", None, 0, 0, 0)
     except ProviderFailure as exc:
         LOG.warning("missing_key")
         return Result(exc.status, None, 0, 0, 0)

@@ -187,6 +187,26 @@ def profile_path(profile_id: str) -> Path:
 
 
 _SETTINGS_MODEL_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_LOCAL_TAG = re.compile(
+    r"(?:[a-zA-Z0-9][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9][a-zA-Z0-9_.-]*)?"
+)
+
+
+def valid_local_tag(tag: str) -> bool:
+    return (
+        0 < len(tag) <= 160
+        and bool(_LOCAL_TAG.fullmatch(tag))
+        and not re.search(r"[:_-]cloud(?:$|[:_-])", tag, re.I)
+        and not has_secret(tag)
+    )
+
+
+def _valid_model_setting(model: str) -> bool:
+    return bool(_SETTINGS_MODEL_RE.fullmatch(model)) or (
+        model.startswith("local:") and valid_local_tag(model[6:])
+    )
+
+
 _MAX_SETTINGS_BYTES = 4096
 
 
@@ -215,11 +235,7 @@ def load_settings(profile_id: str) -> dict[str, object]:
         return {}
     clean: dict[str, object] = {}
     model = parsed.get("model")
-    if (
-        isinstance(model, str)
-        and model.casefold() != "demo"
-        and _SETTINGS_MODEL_RE.fullmatch(model)
-    ):
+    if isinstance(model, str) and model.casefold() != "demo" and _valid_model_setting(model):
         clean["model"] = model
     show_thinking = parsed.get("show_thinking")
     if type(show_thinking) is bool:
@@ -240,7 +256,7 @@ def save_settings(profile_id: str, updates: Mapping[str, object]) -> dict[str, o
             if (
                 isinstance(model, str)
                 and model.casefold() != "demo"
-                and _SETTINGS_MODEL_RE.fullmatch(model)
+                and _valid_model_setting(model)
             ):
                 current["model"] = model
             elif model is None:

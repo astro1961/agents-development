@@ -20,6 +20,7 @@ from typing import Any
 from .config import DEFAULT_MODEL, Model, endpoint
 from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
 from .observability import LOG
+from .ollama import Ollama
 from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
 
@@ -506,6 +507,7 @@ class OpenAICompatibleProvider:
     ) -> None:
         self.url = endpoint(base_url)
         self._key = key
+        self.ollama: Ollama | None = None
         self.emit = emit
         self.emit_reasoning = emit_reasoning
         self._local = threading.local()
@@ -514,6 +516,7 @@ class OpenAICompatibleProvider:
         copied = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
         copied.url = self.url
         copied._key = self._key
+        copied.ollama = self.ollama
         copied.emit = self.emit
         copied.emit_reasoning = self.emit_reasoning
         copied._local = threading.local()
@@ -530,6 +533,10 @@ class OpenAICompatibleProvider:
         if timeout <= 0:
             raise TimeoutError
         deadline = start + timeout
+        if self.ollama:
+            if request.model.name != self.ollama.model.name:
+                raise ProviderFailure("local_config")
+            self.ollama.check(deadline, tools=bool(request.tools))
         transport = HTTPSConnection if self.url.scheme == "https" else HTTPConnection
         headers = {"Content-Type": "application/json"}
         if self._key:
@@ -597,6 +604,10 @@ class OpenAICompatibleProvider:
                             conn.close()
                             time.sleep(delay)
                             continue
+                    if self.ollama and status == 404:
+                        raise ProviderFailure("local_model_missing")
+                    if self.ollama and status in (401, 403):
+                        raise ProviderFailure("local_auth")
                     if status in (401, 403):
                         raise ProviderFailure("auth_error")
                     if status == 429:
@@ -636,6 +647,12 @@ class OpenAICompatibleProvider:
                     else:
                         conn.close()
             raise ProviderFailure("provider_error")
+        except TimeoutError:
+            raise
+        except (HTTPException, OSError):
+            if self.ollama:
+                raise ProviderFailure("local_unavailable") from None
+            raise
         finally:
             LOG.info(
                 "model_finished",
@@ -662,6 +679,13 @@ def compatible_provider(
 ) -> OpenAICompatibleProvider | None:
     if not model.base_url:
         raise ValueError("Missing base_url")
+    if model.ollama:
+        server = Ollama(model)
+        client = OpenAICompatibleProvider(
+            server.url.geturl(), server.key, emit=emit, emit_reasoning=emit_reasoning
+        )
+        client.ollama = server
+        return client
     url = model.base_url
     key = credential(url, model.api_key_env) if model.api_key_env else ""
     if model.api_key_env and not key:

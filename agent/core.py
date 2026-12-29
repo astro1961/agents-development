@@ -510,6 +510,7 @@ def run_task(
             step_reserved = False
             task_charged += reserved
             steps += 1
+            session.last_local_usage = None
             LOG.debug("provider_call", extra={"steps": steps})
             if events and events.on_model_start:
                 events.on_model_start()
@@ -539,6 +540,8 @@ def run_task(
             else:
                 return finish("invalid_response")
 
+            if fitted.model.ollama and "prompt_tokens" in response.usage:
+                session.last_local_usage = response.usage["prompt_tokens"], fitted.model.max_tokens
             task_charged += budget.settle(reserved, response.usage)
             responses.append(response)
             if events and events.on_model_end:

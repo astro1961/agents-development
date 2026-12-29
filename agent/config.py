@@ -1,13 +1,14 @@
 """Load and validate models registry and agent profile. Missing permissions never grant access."""
 
 import hashlib
+import os
 import re
 import tomllib
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
-from .storage import read_builtin_text, read_md
+from .storage import read_builtin_text, read_md, valid_local_tag
 
 DEFAULT_PROFILE = Path(__file__).with_name("agent.toml")
 MODELS_FILE = Path(__file__).with_name("models.toml")
@@ -44,6 +45,7 @@ class Model:
     final_thinking: str | bool | None = None
     base_url: str | None = None
     api_key_env: str | None = None
+    ollama: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip() or not self.name.isprintable():
@@ -61,6 +63,11 @@ class Model:
                 and level not in ("auto", "off", "low", "medium", "high")
             ):
                 raise ValueError("thinking")
+        if type(self.ollama) is not bool or (
+            self.ollama
+            and (not self.base_url or self.api_key_env or not valid_local_tag(self.name))
+        ):
+            raise ValueError("ollama")
         if self.base_url is not None:
             endpoint(self.base_url)
         if self.api_key_env is not None and (
@@ -127,6 +134,19 @@ class Profile:
     confirm_tools: frozenset[str] = frozenset()
     workspace: Path | None = None
     model_key: str = ""
+    base_model: Model | None = None
+
+    def with_model(self, provider: str, model: Model, key: str) -> "Profile":
+        # A small local output cap belongs to this preset, not to the next one.
+        base = self.base_model or self.model
+        selected = replace(
+            model,
+            max_tokens=min(base.max_tokens, model.max_tokens),
+            final_thinking=(
+                model.final_thinking if model.final_thinking is not None else base.final_thinking
+            ),
+        )
+        return replace(self, provider=provider, model=selected, model_key=key, base_model=base)
 
 
 def _validate_provider_model(provider: str, model_data: dict[str, object]) -> Model:
@@ -170,26 +190,50 @@ def load_models(path: Path = MODELS_FILE) -> dict[str, ModelPreset]:
     return presets
 
 
+class LocalConfigError(ValueError):
+    """An invalid local override must never switch the user to a cloud preset."""
+
+
+def local_url(raw: str) -> str:
+    try:
+        url = endpoint(raw)
+    except ValueError:
+        raise LocalConfigError("AGENT_LOCAL_URL") from None
+    path = url.path.rstrip("/")
+    if (
+        not re.fullmatch(r"(?:/[a-zA-Z0-9_.-]+)*", path)
+        or set(path.split("/")) & {".", ".."}
+        or (url.hostname or "").rstrip(".").split(".")[-2:] == ["ollama", "com"]
+    ):
+        raise LocalConfigError("AGENT_LOCAL_URL")
+    return url._replace(path=path.removesuffix("/v1") + "/v1").geturl()
+
+
 def model_preset(name: str, *, path: Path = MODELS_FILE) -> ModelPreset:
     presets = load_models(path)
-    preset = presets.get(name)
-    if preset is None:
+    key, sep, tag = name.partition(":")
+    preset = presets.get(key)
+    if preset is None or (sep and (key != "local" or not preset.model.ollama)):
         raise ValueError("Unknown model preset")
-    return preset
+    if key != "local" or not preset.model.ollama:
+        return preset
+    model = preset.model
+    raw = os.environ.get("AGENT_LOCAL_URL", model.base_url or "")
+    url = local_url(raw)
+    selected = tag if sep else os.environ.get("AGENT_LOCAL_MODEL", model.name)
+    if not valid_local_tag(selected):
+        raise LocalConfigError("AGENT_LOCAL_MODEL")
+    reserve = os.environ.get("AGENT_LOCAL_MAX_TOKENS", str(model.max_tokens))
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", reserve) or int(reserve) > model.max_tokens:
+        raise LocalConfigError("AGENT_LOCAL_MAX_TOKENS")
+    return replace(
+        preset, model=replace(model, name=selected, base_url=url, max_tokens=int(reserve))
+    )
 
 
 def apply_model(profile: Profile, name: str, *, models_path: Path = MODELS_FILE) -> Profile:
     preset = model_preset(name, path=models_path)
-    merged = replace(
-        preset.model,
-        max_tokens=min(profile.model.max_tokens, preset.model.max_tokens),
-        final_thinking=(
-            preset.model.final_thinking
-            if preset.model.final_thinking is not None
-            else profile.model.final_thinking
-        ),
-    )
-    return replace(profile, provider=preset.provider, model=merged, model_key=preset.key)
+    return profile.with_model(preset.provider, preset.model, preset.key)
 
 
 def demo_profile() -> Profile:

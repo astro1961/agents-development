@@ -5,7 +5,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, replace
 
-from agent.config import Profile, apply_model, load_profile
+from agent.config import LocalConfigError, Profile, apply_model, load_profile
 from agent.core import run_task
 from agent.guard import TaskEvents
 from agent.llm import compatible_provider
@@ -124,18 +124,29 @@ def measure(profile: Profile, provider: Provider) -> list[Record]:
                     meter.steps,
                 )
             )
-            if result.status in {"auth_error", "rate_limit", "provider_error", "timeout"}:
+            if result.status.startswith("local_") or result.status in {
+                "auth_error",
+                "rate_limit",
+                "provider_error",
+                "timeout",
+            }:
                 break
     return records
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("gemini", "gemini35", "local"), required=True)
+    parser.add_argument("--model", required=True, help="gemini, gemini35, local, local:имя")
     args = parser.parse_args()
-    profile = apply_model(load_profile(), args.model)
+    if args.model not in ("gemini", "gemini35", "local") and not args.model.startswith("local:"):
+        parser.error("Ожидается gemini, gemini35, local или local:имя")
     with logging_session(True):
-        provider = compatible_provider(profile.model, emit=lambda _: None)
+        try:
+            profile = apply_model(load_profile(), args.model)
+            provider = compatible_provider(profile.model, emit=lambda _: None)
+        except LocalConfigError:
+            print(json.dumps({"status": "local_config"}))
+            return 2
         if not provider:
             print(json.dumps({"status": "missing_key"}))
             return 2

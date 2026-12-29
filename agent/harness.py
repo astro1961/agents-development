@@ -2,7 +2,6 @@
 
 from collections.abc import Callable, Mapping
 from copy import copy
-from dataclasses import replace
 
 from .capabilities import Capability
 from .checkpoint import Checkpoint
@@ -28,6 +27,7 @@ class Session:
         self._registry = registry
         self._tools = registry.allowed(profile.tools)
         self.transcript = Transcript(profile.limits)
+        self.last_local_usage: tuple[int, int] | None = None
         self.last_context_chars = 0
         self.archive = archive
         self.checkpoint: Checkpoint | None = None
@@ -46,7 +46,8 @@ class Session:
     def set_model(self, provider: str, model: Model, model_key: str = "") -> None:
         if provider not in {"nvidia", "openai_compatible"}:
             raise ValueError("Unsupported provider")
-        self._profile = replace(self._profile, provider=provider, model=model, model_key=model_key)
+        self.last_local_usage = None
+        self._profile = self._profile.with_model(provider, model, model_key)
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:
@@ -77,6 +78,8 @@ class Session:
         if self.skills is not None:
             self.skills.begin()
         self.guard.begin_task(has_user_memory=bool(self.memory and self.memory.has_user_data()))
+        if self.profile.model.ollama:
+            self.guard.mark_private()
 
     def active_tools(self) -> tuple[ToolSpec, ...]:
         out: list[ToolSpec] = []
@@ -141,6 +144,7 @@ class Session:
         self.checkpoint = None
         self.transcript = Transcript(self.profile.limits)
         self.last_context_chars = 0
+        self.last_local_usage = None
         if self.archive:
             self.archive.reset(private=not self.archive.enabled)
 
@@ -150,6 +154,7 @@ class Session:
             capability.reset()
         self.transcript = Transcript(self.profile.limits)
         self.last_context_chars = 0
+        self.last_local_usage = None
         if self.archive:
             self.archive.reset(private=private)
         if self.skills is not None:
@@ -189,6 +194,7 @@ class Session:
             self.checkpoint = candidate.pending
             self.transcript = history
             self.last_context_chars = 0
+            self.last_local_usage = None
             self.guard.reset()
             if self.archive.turns:
                 self.guard.mark_private()
@@ -256,6 +262,15 @@ class Session:
                 f"\nПоследний запрос: {self.last_context_chars}/"
                 f"{self.profile.limits.context_chars} симв."
             )
+            if self.profile.model.ollama:
+                if self.last_local_usage:
+                    prompt, reserve = self.last_local_usage
+                    info += (
+                        f"\nOllama · вход + резерв: {prompt} + {reserve}"
+                        f" = {prompt + reserve} токенов"
+                    )
+                else:
+                    info += "\nOllama · нет данных о токенах последнего запроса."
             if limit := self.profile.limits.history_chars:
                 info += (
                     f"\nИстория: {self.transcript.size()}/{limit} симв."

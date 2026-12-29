@@ -29,11 +29,13 @@ from prompt_toolkit.styles import Style
 
 from .config import (
     DEFAULT_PROFILE,
+    LocalConfigError,
     Profile,
     apply_model,
     demo_profile,
     load_models,
     load_profile,
+    model_preset,
 )
 from .core import run_task
 from .credentials import NVIDIA, credential, file_value
@@ -45,6 +47,8 @@ from .markdown import render_markdown
 from .memory import MemoryErrorLocal
 from .observability import LOG, active_log_path
 from .observability import safe as safe
+from .ollama import ERRORS as LOCAL_ERRORS
+from .ollama import diagnose
 from .providers import Answer, Message, ModelResponse, Provider, ProviderFailure, Request
 from .runtime import open_session
 from .storage import has_secret, load_settings, profile_path, save_settings
@@ -890,6 +894,8 @@ class _ChatApp:
 
     def _collect_commands(self) -> dict[str, str]:
         cmds = COMMANDS.copy()
+        if self.cloud:
+            cmds["/local"] = "проверить Ollama и список локальных моделей · /model local:имя"
         for cap in self.session.capabilities.values():
             cmds.update(cap.commands)
         if self.session.archive:
@@ -954,6 +960,8 @@ class _ChatApp:
         cleaned = raw.strip().lstrip("-").strip().casefold()
         if not cleaned:
             return None
+        if cleaned.startswith("local:") and "local" in self.presets:
+            return "local:" + raw.strip().split(":", 1)[1]
         if cleaned.isdigit():
             idx = int(cleaned)
             if 1 <= idx <= len(self.presets):
@@ -978,6 +986,17 @@ class _ChatApp:
                 presets = load_models()
                 for idx, name in enumerate(self.presets, start=1):
                     mark = "*" if name == self.model_badge else " "
+                    if name == "local":
+                        try:
+                            local = (
+                                self.session.profile.model
+                                if name == self.model_badge
+                                else model_preset(name).model
+                            )
+                            print(f"  {idx}. {mark} {name:<10} ?  {local.name} · проверка /local")
+                        except LocalConfigError:
+                            print(f"  {idx}. {mark} {name:<10} ✗  проверьте /local")
+                        continue
                     ready = "✓" if _preset_ready(name) else "✗"
                     print(f"  {idx}. {mark} {name:<10} {ready}  {presets[name].model.name}")
                 if self.tty:
@@ -1009,14 +1028,28 @@ class _ChatApp:
             opts = ", ".join(f"/model {name}" for name in self.presets)
             print(f"Неизвестная модель «{safe(arg)}». Используйте: {opts}")
             return
-        updated = apply_model(self.session.profile, target)
-        candidate = _build_provider(updated, self.stream, self.view.emit_reasoning)
+        try:
+            updated = apply_model(self.session.profile, target)
+            candidate = _build_provider(updated, self.stream, self.view.emit_reasoning)
+            if isinstance(candidate, OpenAICompatibleProvider) and candidate.ollama:
+                candidate.ollama.check(time.monotonic() + 5)
+        except (ProviderFailure, LocalConfigError, TimeoutError) as exc:
+            status = exc.status if isinstance(exc, ProviderFailure) else "local_config"
+            reason = (
+                "Время подключения к Ollama истекло."
+                if isinstance(exc, TimeoutError)
+                else LOCAL_ERRORS[status]
+            )
+            print(f"{reason} Текущая модель остаётся {self.model_badge}.")
+            return
         if candidate is None:
             LOG.warning("missing_key")
             print(self.errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
             return
         _close_provider(self.provider)
         self.provider = candidate
+        if self.session.profile.model.ollama or updated.model.ollama:
+            self.view.web_approved_session = False
         self.session.set_model(updated.provider, updated.model, updated.model_key)
         saved = self._persist_setting("model", target)
         LOG.info(
@@ -1155,6 +1188,10 @@ class _ChatApp:
             if self.tty:
                 clear()
             return "handled"
+        if cmd == "/local" and self.cloud:
+            _, report = diagnose(self.session.profile, self.session.last_local_usage)
+            print(safe(report))
+            return "handled"
         if command.casefold() == "/model":
             self._handle_model(arg)
             return "handled"
@@ -1258,16 +1295,31 @@ class _ChatApp:
     def run(self) -> int:
         fallback_note = ""
         if self.cloud:
-            remote = _build_provider(self.session.profile, self.stream, self.view.emit_reasoning)
+            try:
+                remote = _build_provider(
+                    self.session.profile, self.stream, self.view.emit_reasoning
+                )
+            except LocalConfigError:
+                print(LOCAL_ERRORS["local_config"], file=sys.stderr)
+                return 1
             if remote is None and not self.explicit_model:
                 original = self.model_badge
                 for alt in self.presets:
                     if alt == original:
                         continue
-                    cand_profile = apply_model(self.session.profile, alt)
-                    cand_provider = _build_provider(
-                        cand_profile, self.stream, self.view.emit_reasoning
-                    )
+                    try:
+                        cand_profile = apply_model(self.session.profile, alt)
+                        cand_provider = _build_provider(
+                            cand_profile, self.stream, self.view.emit_reasoning
+                        )
+                        if (
+                            isinstance(cand_provider, OpenAICompatibleProvider)
+                            and cand_provider.ollama
+                        ):
+                            cand_provider.ollama.check(time.monotonic() + 2)
+                    except (ProviderFailure, LocalConfigError, TimeoutError):
+                        LOG.warning("local_fallback_unavailable")
+                        continue
                     if cand_provider is not None:
                         remote = cand_provider
                         self.session.set_model(
@@ -1394,9 +1446,8 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
     mode.add_argument("--demo", action="store_true", help="локальный показ без сети и LLM")
     parser.add_argument(
         "--model",
-        choices=presets,
         default=None,
-        help="модель на один запуск (" + ", ".join(presets) + "); по умолчанию берётся из /model",
+        help="модель на один запуск (" + ", ".join(presets) + ", local:имя)",
     )
     parser.add_argument(
         "--workspace",
@@ -1408,6 +1459,9 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
         args = parser.parse_args(argv)
     except ValueError:
         print(errors.get("usage_error", "Проверьте аргументы запуска."), file=sys.stderr)
+        return 1
+    if args.model and args.model not in presets and not args.model.startswith("local:"):
+        print(errors["usage_error"], file=sys.stderr)
         return 1
     if args.demo and args.model:
         print(errors.get("usage_error", "Проверьте аргументы запуска."), file=sys.stderr)
@@ -1426,9 +1480,14 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
                 loaded = apply_model(loaded, args.model)
             elif loaded.provider != "demo":
                 saved_model = saved.get("model")
-                if isinstance(saved_model, str) and saved_model in presets:
+                if isinstance(saved_model, str) and (
+                    saved_model in presets or saved_model.startswith("local:")
+                ):
                     loaded = apply_model(loaded, saved_model)
             session = stack.enter_context(open_session(loaded, chat=True))
+        except LocalConfigError:
+            print(LOCAL_ERRORS["local_config"], file=sys.stderr)
+            return 1
         except MemoryErrorLocal:
             LOG.error("memory_open_failed")
             print(errors["memory_error"], file=sys.stderr)
