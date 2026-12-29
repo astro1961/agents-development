@@ -48,6 +48,17 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_storage_error_is_not_a_checkpoint_conflict(self) -> None:
+        session = self.chat()
+        with (
+            patch.object(session, "request", side_effect=MemoryErrorLocal("private_marker")),
+            self.assertLogs("agent") as logs,
+        ):
+            result = run_task("тест", session, bot())
+        self.assertEqual(result.status, "memory_error")
+        self.assertNotIn("checkpoint_conflict", str(logs.output))
+        self.assertNotIn("private_marker", str(logs.output))
+
     def test_read_again_only_after_mutation_in_same_domain(self) -> None:
         path = self.root / "a.txt"
         path.write_text("old")

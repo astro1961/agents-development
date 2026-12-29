@@ -22,6 +22,10 @@ _HEX = re.compile("[a-f0-9]{64}")
 _CONFLICT = "Состояние записи изменилось. Проверьте результат и начните новый диалог через /new."
 
 
+class CheckpointConflict(MemoryErrorLocal):
+    """The interrupted operation cannot safely be resumed or confirmed."""
+
+
 def _workspace(session: "Session") -> Workspace | None:
     return getattr(session.capabilities.get("files"), "workspace", None)
 
@@ -82,34 +86,34 @@ class Receipt:
             ws = _workspace(session)
             target = "/".join(normalize_rel(str(call.arguments["path"])))
             if not ws or not ws.last_write or ws.last_write[0] != target:
-                raise MemoryErrorLocal(_CONFLICT)
+                raise CheckpointConflict(_CONFLICT)
             digest = ws.last_write[1]
         else:
             tasks = session_tasks(session)
             if not tasks or not tasks.last_write:
-                raise MemoryErrorLocal(_CONFLICT)
+                raise CheckpointConflict(_CONFLICT)
             target, digest = tasks.last_write
         receipt = cls(call.name, target, operation_key(call), digest)
         try:
             receipt.verify(session)
         except (OSError, ValueError) as exc:
-            raise MemoryErrorLocal(_CONFLICT) from exc
+            raise CheckpointConflict(_CONFLICT) from exc
         return receipt
 
     def verify(self, session: "Session") -> None:
         if self.name in FILE_TOOLS:
             ws = _workspace(session)
             if not ws or self.target != "/".join(normalize_rel(self.target)):
-                raise MemoryErrorLocal(_CONFLICT)
+                raise CheckpointConflict(_CONFLICT)
             _, raw = ws.open_read_bytes(self.target)
             actual = sha256(raw).hexdigest()
         else:
             tasks = session_tasks(session)
             if not tasks or not re.fullmatch(r"T[0-9]+", self.target):
-                raise MemoryErrorLocal(_CONFLICT)
+                raise CheckpointConflict(_CONFLICT)
             actual = tasks.revision()
         if actual != self.digest:
-            raise MemoryErrorLocal(_CONFLICT)
+            raise CheckpointConflict(_CONFLICT)
 
 
 @dataclass(frozen=True)
@@ -130,7 +134,7 @@ class Checkpoint:
         elif call.name in TASK_TOOLS and tasks:
             tasks.last_write = None
         else:
-            raise MemoryErrorLocal(_CONFLICT)
+            raise CheckpointConflict(_CONFLICT)
 
     @classmethod
     def parse(cls, raw: str) -> "Checkpoint":
@@ -151,24 +155,24 @@ class Checkpoint:
                 raise ValueError
             return cls(data["workspace"], receipts, data["uncertain"])
         except (KeyError, TypeError, ValueError, RecursionError) as exc:
-            raise MemoryErrorLocal("Повреждена запись о прерванном действии.") from exc
+            raise CheckpointConflict("Повреждена запись о прерванном действии.") from exc
 
     def verify(self, session: "Session") -> None:
         try:
             if self.workspace != workspace_id(session):
-                raise MemoryErrorLocal("Откройте исходную рабочую папку и повторите /resume.")
+                raise CheckpointConflict("Откройте исходную рабочую папку и повторите /resume.")
             if self.uncertain:
-                raise MemoryErrorLocal(
+                raise CheckpointConflict(
                     "Запись прервана без подтверждения. Проверьте результат вручную перед /new."
                 )
             # A later edit supersedes the prior revision, but both calls remain guarded.
             latest = {(r.target if r.name in FILE_TOOLS else ""): r for r in self.done}
             for receipt in latest.values():
                 receipt.verify(session)
-        except MemoryErrorLocal:
+        except CheckpointConflict:
             raise
         except (OSError, ValueError) as exc:
-            raise MemoryErrorLocal(_CONFLICT) from exc
+            raise CheckpointConflict(_CONFLICT) from exc
         LOG.info("checkpoint_verified", extra={"rows": len(self.done)})
 
     def summary(self, remaining: tuple[str, ...]) -> str:

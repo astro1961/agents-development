@@ -97,6 +97,7 @@ class PermissionGate:
             return "deny"
         if spec.sends_external and not direct and (self.session_private or has_user_memory):
             return "ask"
+        # ADR-0021 requires DOCX confirmation even with an empty confirm_tools profile.
         if call.name == "file_write" and str(
             call.arguments.get("path", "")
         ).strip().casefold().endswith(".docx"):

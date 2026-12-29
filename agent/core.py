@@ -13,6 +13,7 @@ from .checkpoint import (
     FILE_TOOLS,
     TASK_TOOLS,
     Checkpoint,
+    CheckpointConflict,
     Receipt,
     operation_key,
     session_tasks,
@@ -231,7 +232,7 @@ def run_task(
                 Turn(text_q, state.summary(todo)), pending=state, replace_last=staged
             )
             if not session.archive.enabled:
-                raise MemoryErrorLocal("Не удалось сохранить состояние операции.")
+                raise CheckpointConflict("Не удалось сохранить состояние операции.")
             staged = True
         LOG.info("checkpoint_recorded", extra={"rows": len(state.done)})
 
@@ -421,21 +422,21 @@ def run_task(
             return failure(call, f"Ошибка аргументов ({reason}). Исправь параметры и повтори.")
         except ToolFailure as exc:
             if state:
-                raise MemoryErrorLocal("Результат записи не подтверждён.") from exc
+                raise CheckpointConflict("Результат записи не подтверждён.") from exc
             return failure(call, f"Ошибка инструмента ({public_status(exc.status)}).")
         except (TimeoutError, KeyboardInterrupt):
             raise
         except Exception as exc:
             LOG.error("call_failed", extra={"status": "tool_error", "exc_type": type(exc).__name__})
             if state:
-                raise MemoryErrorLocal("Результат записи не подтверждён.") from exc
+                raise CheckpointConflict("Результат записи не подтверждён.") from exc
             return failure(call, "Ошибка выполнения инструмента.")
         finally:
             active.reset(token)
 
         if state:
             if not isinstance(raw_out, str):
-                raise MemoryErrorLocal("Результат записи не подтверждён.")
+                raise CheckpointConflict("Результат записи не подтверждён.")
             if isinstance(raw_out, ActionError):
                 record(state, todo)
             else:
@@ -480,10 +481,10 @@ def run_task(
             LOG.warning("checkpoint_conflict")
             return Result("recovery_conflict", None, 0, 0, 0)
     LOG.info("task_started")
-    session.begin_task(text_q)
-    session.transcript.append(Message("user", text_q))
-
     try:
+        session.begin_task(text_q)
+        session.transcript.append(Message("user", text_q))
+
         # Handle direct /search <query> command without asking for web approval.
         q_parts = text_q.split(None, 1)
         if (
@@ -717,9 +718,12 @@ def run_task(
         return finish("timeout")
     except KeyboardInterrupt:
         return finish("cancelled")
-    except MemoryErrorLocal:
+    except CheckpointConflict:
         LOG.warning("checkpoint_conflict")
         return finish("recovery_conflict")
+    except MemoryErrorLocal:
+        LOG.warning("storage_error")
+        return finish("memory_error")
     except Exception as exc:
         LOG.error("call_failed", extra={"status": "engine_error", "exc_type": type(exc).__name__})
         return finish("error")
