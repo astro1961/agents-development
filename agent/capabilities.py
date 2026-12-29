@@ -102,13 +102,14 @@ class MemoryCapability(Capability):
             if not source or not text.strip() or not (url := public_url(source.url)):
                 raise MemoryErrorLocal("Укажите номер из /sources и текст факта.")
             return self.memory.command(f"/remember fact {text.strip()} · {url}")
-        if command.casefold().rstrip(":,") not in {"/edit", "/forget"}:
+        if command.casefold().rstrip(":,") not in {"/edit", "/forget", "/accept"}:
             return self.memory.command(line)
-        old = self.memory.entries().get(ident.upper())
-        before = self.memory.files.copy()
+        before = {(key, body) for key, _, body in self.memory.entries().values()}
         result = self.memory.command(line)
-        if old and before != self.memory.files:
-            session.forget_context(old[2].split(" · http")[0])
+        after = {(key, body) for key, _, body in self.memory.entries().values()}
+        for _, removed in before - after:
+            if text := removed.partition(" · http")[0].strip():
+                session.forget_context(text)
         return result
 
     def context(self) -> str:

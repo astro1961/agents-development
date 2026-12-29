@@ -21,7 +21,7 @@ from .providers import (
     group_turns,
     message_cost,
 )
-from .search import search_files
+from .search import invalidate_indexes, search_files
 from .storage import (
     MemoryErrorLocal,
     has_secret,
@@ -487,6 +487,7 @@ class Archive:
                     raise MemoryErrorLocal("Файл изменён в другой сессии.")
                 if not turns:
                     path.unlink(missing_ok=True)
+                    invalidate_indexes(path)
                     self.reset()
                     LOG.info("archive_saved", extra={"rows": 0})
                     return
@@ -505,6 +506,7 @@ class Archive:
                 if has_secret(data):
                     raise MemoryErrorLocal("Обнаружен возможный секрет.")
                 write_md(path, data)
+                invalidate_indexes(path)
         except (OSError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, MemoryErrorLocal) else "Ошибка записи."
             self.reset(private=True)

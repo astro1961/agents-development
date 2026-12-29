@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from .observability import LOG
-from .search import search_files
+from .search import invalidate_indexes, search_files
 from .storage import MemoryErrorLocal as MemoryErrorLocal
 from .storage import has_secret, locked, private_dir, profile_path, read_md, write_md
 from .tools import Arguments, Parameter, Tool, ToolSpec, text_arg
@@ -132,6 +132,7 @@ class Memory:
                 )
             write_md(path, content)
             self.files[key] = content
+            invalidate_indexes(path)
         LOG.info("memory_updated", extra={"rows": len(self.entries())})
         return "Сохранено в " + _FILES[key] if text else "Запись удалена."
 

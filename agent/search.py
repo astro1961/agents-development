@@ -6,6 +6,8 @@ import stat
 import time
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -177,30 +179,43 @@ def _build_index(
         raise
 
 
-def _get_index(files: list[Path], limit: int, archive: bool, deadline: float) -> _CachedIndex:
-    sig, valid = _snapshot(files, limit, archive)
+def invalidate_indexes(path: Path) -> None:
+    """Drop every in-process snapshot containing a rewritten or removed source."""
     with _CACHE_LOCK:
-        cached = _CACHE.get(sig)
-        if cached is not None:
-            _CACHE.move_to_end(sig)
-            return cached
-    db = _build_index(valid, limit, archive, deadline)
-    evicted: list[_CachedIndex] = []
+        stale = [sig for sig in _CACHE if any(row[0] == str(path) for row in sig[2])]
+        for sig in stale:
+            entry = _CACHE.pop(sig)
+            with entry.lock:
+                entry.db.close()
+    if stale:
+        LOG.info("search_invalidated", extra={"rows": len(stale)})
+
+
+@contextmanager
+def _index(
+    files: list[Path], limit: int, archive: bool, deadline: float
+) -> Iterator[sqlite3.Connection]:
+    # Publish a snapshot and lease its connection under the same lock. Otherwise
+    # a concurrent forget could close it before use or miss an in-flight build.
     with _CACHE_LOCK:
-        existing = _CACHE.get(sig)
-        if existing is not None:
+        sig, valid = _snapshot(files, limit, archive)
+        entry = _CACHE.get(sig)
+        if entry is None:
+            entry = _CachedIndex(_build_index(valid, limit, archive, deadline), Lock())
+            _CACHE[sig] = entry
+            if len(_CACHE) > _CACHE_LIMIT:
+                _, old = _CACHE.popitem(last=False)
+                with old.lock:
+                    old.db.close()
+        else:
             _CACHE.move_to_end(sig)
-            db.close()
-            return existing
-        entry = _CachedIndex(db, Lock())
-        _CACHE[sig] = entry
-        while len(_CACHE) > _CACHE_LIMIT:
-            _, old = _CACHE.popitem(last=False)
-            evicted.append(old)
-    for old in evicted:
-        with old.lock:
-            old.db.close()
-    return entry
+        entry.lock.acquire()
+    try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        yield entry.db
+    finally:
+        entry.lock.release()
 
 
 def search_files(
@@ -216,9 +231,7 @@ def search_files(
         raise TimeoutError
     results: list[str] = []
     try:
-        index = _get_index(files, limit, archive, deadline)
-        with index.lock:
-            db = index.db
+        with _index(files, limit, archive, deadline) as db:
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
             try:
                 hits = db.execute(
