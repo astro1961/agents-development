@@ -20,6 +20,7 @@ from agent.chat import COMMANDS, Stats, _ChatApp
 from agent.cli import _ERRORS, _is_chat_invocation
 from agent.config import load_profile
 from agent.guard import Deny
+from agent.markdown import render_markdown
 from agent.providers import EmptyCompletion, ModelResponse, Turn
 from agent.runtime import open_session
 from agent.tools import ToolCall
@@ -257,6 +258,37 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: "Ctrl+Y" in self.screen())
         self.assertEqual(self.ui.app.clipboard.get_data().text, "**отчёт**")
         self.assertEqual(len(identities), 1)
+
+    async def test_feed_reuses_rows_and_drops_them_on_clear(self) -> None:
+        with patch("agent.ui.layout.render_markdown", wraps=render_markdown) as render:
+            self.ui.render_answer("**прошлый ответ**")
+            self.ui.feed.create_content(80, 15)
+            for i in range(10):
+                self.ui.emit_reasoning(str(i))
+                self.ui.feed.create_content(80, 15)
+            self.assertEqual(render.call_count, 1)
+            self.ui.feed.create_content(60, 15)
+            self.assertEqual(render.call_count, 2)
+            self.ui.clear(session=True)
+            self.ui.feed.create_content(60, 15)
+            self.assertFalse(self.ui.feed._rows)
+
+    async def test_long_resume_keeps_confirmation_visible(self) -> None:
+        archive = self.session.archive
+        assert archive is not None
+        answer = "\n".join(f"строка {i}" for i in range(60))
+        archive.save(Turn("вопрос", answer))
+        chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)
+        chat.view = self.ui
+        chat.tty = True
+        for number in ("²", "9" * 5000):
+            self.assertIsNone(chat._resolve_model_target(number))
+        events = self.ui.task_events(lambda: chat.stats)
+        self.ui.handler = lambda line: chat._dispatch(line, events)
+        self.pipe.send_text("/resume " + archive.id + "\r")
+        await self.wait_for(lambda: "Восстановлен диалог" in self.screen())
+        self.assertIn("строка 59", self.screen())
+        self.assertEqual(self.ui.last_answer, answer)
 
     async def test_model_failures_report_zero_tools_and_reasoning_budget(self) -> None:
         chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)

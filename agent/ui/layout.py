@@ -54,6 +54,7 @@ from .state import (
     AssistantItem,
     CockpitState,
     Inspector,
+    Item,
     NoticeItem,
     ThinkingItem,
     ToolGroupItem,
@@ -113,24 +114,21 @@ def _tool_group(item: ToolGroupItem, width: int, expanded: bool) -> FormattedTex
     return out
 
 
-def _feed(state: CockpitState, width: int) -> FormattedText:
+def _render_item(state: CockpitState, item: Item, width: int) -> FormattedText:
     out = FormattedText()
-    for item in state.items:
-        if out:
-            out.append(("", "\n\n"))
-        if isinstance(item, UserItem):
-            out.extend([("class:accent", "❯ "), ("", item.text)])
-        elif isinstance(item, AssistantItem):
-            out.extend(render_markdown(item.text, width=max(8, width)))
-        elif isinstance(item, NoticeItem):
-            out.append(("class:meta", item.text))
-        elif isinstance(item, ThinkingItem):
-            mark = "▾" if state.show_thinking else "▸"
-            out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · Ctrl+O"))
-            if state.show_thinking:
-                out.append(("class:meta italic", "\n" + item.text))
-        elif isinstance(item, ToolGroupItem):
-            out.extend(_tool_group(item, width, state.show_steps))
+    if isinstance(item, UserItem):
+        out.extend([("class:accent", "❯ "), ("", item.text)])
+    elif isinstance(item, AssistantItem):
+        out.extend(render_markdown(item.text, width=max(8, width)))
+    elif isinstance(item, NoticeItem):
+        out.append(("class:meta", item.text))
+    elif isinstance(item, ThinkingItem):
+        mark = "▾" if state.show_thinking else "▸"
+        out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · Ctrl+O"))
+        if state.show_thinking:
+            out.append(("class:meta italic", "\n" + item.text))
+    elif isinstance(item, ToolGroupItem):
+        out.extend(_tool_group(item, width, state.show_steps))
     return out
 
 
@@ -142,22 +140,44 @@ class Viewport(UIControl):
         self.page = 1
         self._key: tuple[object, ...] = ()
         self._lines: list[FormattedText] = []
+        self._rows: dict[Item, list[FormattedText]] = {}
+
+    def _feed_rows(self, items: tuple[Item, ...], width: int) -> list[FormattedText]:
+        # Keep only the current feed. New stream fragments replace one immutable item.
+        current: dict[Item, list[FormattedText]] = {}
+        rows: list[FormattedText] = []
+        for item in items:
+            cached = self._rows.get(item)
+            if cached is None:
+                cached = _lines(_render_item(self.state, item, width), max(1, width))
+            current[item] = cached
+            if rows:
+                rows.append(FormattedText())
+            rows.extend(cached)
+        self._rows = current
+        return rows
 
     def create_content(self, width: int, height: int) -> UIContent:
         state = self.state
         dialog = state.modal if self.modal else None
+        items = () if self.modal else state.items
         key = (
             width,
-            state.items,
             state.show_thinking,
             state.show_steps,
+            items,
             dialog,
             dialog.full if dialog else None,
             dialog.index if dialog else None,
         )
         if key != self._key:
-            text = dialog.preview(width) if dialog else _feed(state, width)
-            self._lines = _lines(text, max(1, width))
+            if key[:3] != self._key[:3]:
+                self._rows.clear()
+            self._lines = (
+                _lines(dialog.preview(width), max(1, width))
+                if dialog
+                else self._feed_rows(items, width)
+            )
             self._key = key
         rows = self._lines
         self.page = max(1, height - 1)
@@ -172,6 +192,7 @@ class Viewport(UIControl):
     def reset(self) -> None:
         self._key = ()
         self._lines = []
+        self._rows.clear()
         self.offset = 0
 
     def scroll(self, amount: int) -> None:

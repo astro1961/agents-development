@@ -858,7 +858,7 @@ class _ChatApp:
             return None
         if cleaned.startswith("local:") and "local" in self.presets:
             return "local:" + raw.strip().split(":", 1)[1]
-        if cleaned.isdigit():
+        if cleaned.isdecimal() and len(cleaned) <= 8:
             idx = int(cleaned)
             if 1 <= idx <= len(self.presets):
                 return self.presets[idx - 1]
@@ -1242,6 +1242,8 @@ class _ChatApp:
                     archive = self.session.archive
                     if command.casefold() == "/resume" and archive and archive.turns:
                         self.view.last_answer = safe(archive.turns[-1].answer)
+                        heading, _, transcript = local.partition("\n")
+                        local = f"{transcript}\n\n{heading}"
                 self.stats = Stats()
                 self.view.web_approved_session = False
             self._say(safe(local))
