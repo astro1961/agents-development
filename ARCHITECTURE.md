@@ -58,6 +58,7 @@ flowchart TD
     Eval["evals.live_eval · context"] --> Scenario["evals.context_eval · 7 временных файлов"]
     Scenario --> Session
     Scenario --> Engine
+    SSE["evals.tool_eval · calculate по периодам"] --> Engine
     Engine --> Budget["budget.Budget"]
     Engine --> Provider["providers.Provider"]
     Provider -.-> Measure["context_eval._Measured · размер JSON и usage"]
@@ -96,6 +97,7 @@ flowchart TD
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).
 - `make eval` — 20 сквозных сценариев поведения ядра и политик.
 - `make context-benchmark` — [пять ходов](docs/ROADMAP.md#v22-контекст-и-измерения) в одной `Session` с единственным инструментом `file_read`. В [evals/context_eval.py](evals/context_eval.py) автономный провайдер извлекает коды из сообщений, которые ему передало ядро. В обоих режимах фиксируется наличие фактов до ответа модели и до возможного повторного чтения. При запуске через `--scenario context --model gemini` тот же сценарий выполняет реальная модель. Выбор модели через `make context-benchmark MODEL=gemini` сохраняет автономный режим.
+- `python -m evals.tool_eval --model gemini35` — три синтетических запроса в одном диалоге SSE с единственным инструментом `calculate`. Замеряет время до и после инструмента, сопоставляет успешные вызовы, выражения и итоговый JSON по периодам.
 - `make retrieval-benchmark` — сравнение качества поиска FTS5 в памяти.
 - `make live-eval [MODEL=alibaba|nvidia]` — ручной прогон 7 синтетических сценариев на реальной облачной модели (`evals/live_eval.py`).
 - Документы: [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), [docs/HOOKS.md](docs/HOOKS.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/TODO.md](docs/TODO.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/adr/README.md](docs/adr/README.md).

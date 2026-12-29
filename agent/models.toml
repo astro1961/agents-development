@@ -30,6 +30,14 @@ api_key_env = "GOOGLE_API_KEY"
 final_thinking = "auto"
 max_tokens = 8192
 
+[models.gemini35]
+provider = "openai_compatible"
+name = "gemini-3.5-flash-lite"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GOOGLE_API_KEY"
+final_thinking = "auto"
+max_tokens = 8192
+
 [models.local]
 provider = "openai_compatible"
 name = "qwen3:8b"
