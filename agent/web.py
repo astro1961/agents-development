@@ -283,6 +283,29 @@ def _json_strings(text: str, question: str) -> str | None:
     return "\n|\n".join(strings)
 
 
+_CITATION_HINTS = {
+    "unknown_source": "В ответе есть неизвестный номер источника.",
+    "invalid_group": "Не удалось проверить группу источников. Раздели её на отдельные ссылки.",
+    "unverified_url": "URL не совпадает с допустимыми источниками.",
+    "mismatched_link": "Номер и URL в ссылке относятся к разным источникам.",
+    "invalid_link": "Недопустимый формат ссылки.",
+}
+
+
+def _expand_group(match: re.Match[str], limit: int) -> str:
+    group = match[1]
+    if re.fullmatch(r"\s*\d+(?:\s*,\s*\d+)+\s*", group):
+        ids = [part.strip() for part in group.split(",")]
+    elif span := re.fullmatch(r"\s*([1-9]\d{0,7})\s*[-–—]\s*([1-9]\d{0,7})\s*", group):
+        start, end = map(int, span.groups())
+        if not 1 <= end - start < limit:
+            return match[0]
+        ids = [str(index) for index in range(start, end + 1)]
+    else:
+        return match[0]
+    return " ".join(f"[{key}]" for key in ids)
+
+
 class Web:
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -296,6 +319,7 @@ class Web:
 
     def begin(self, question: str) -> None:
         self.current_ids.clear()
+        self.citation_issue = ""
         self.question = question
         self.searches = 0
         self.extracts = 0
@@ -404,11 +428,26 @@ class Web:
             return f"[{key}] {self.sources[key].title}\nURL: {returned}\n{content}"[: self.limit]
         return "Текст страницы недоступен. Используй другие результаты или уточни запрос."
 
+    def retry_hint(self) -> str:
+        ids = " ".join(f"[{key}]" for key in self.current_ids) or "нет"
+        return (
+            f"Исправь ссылки. {_CITATION_HINTS[self.citation_issue]} "
+            f"Допустимые номера текущего поиска — {ids}. "
+            "Не пиши URL, программа добавит проверенные ссылки."
+        )
+
     def answer(self, text: str) -> str | None:
         """Check visible references against this task. None requests a single rewrite."""
+        self.citation_issue = ""
         if not self.used:
             return text
         decoded = _json_strings(text, self.question)
+        if decoded is None:
+            text = re.sub(
+                r"\[([0-9 \t,–—-]+)\](?!\()",
+                lambda m: _expand_group(m, len(self.current_ids)),
+                text,
+            )
         references = re.sub(
             r"(?i)\b(?:пункт(?:ы|а|у|е|ом)?|п\.|раздел(?:а|е)?|section)\s+\[\s*\d+\s*\](?!\()",
             "",
@@ -416,8 +455,10 @@ class Web:
         )
         ids = list(dict.fromkeys(re.findall(r"\[\s*(\d+)\s*\]", references)))
         if any(key not in self.current_ids for key in ids):
+            self.citation_issue = "unknown_source"
             return None
         if re.search(r"\[\s*\d+\s*[,;–—-]", references):
+            self.citation_issue = "invalid_group"
             return None
         allowed = {self.sources[key].url for key in (ids or self.current_ids)}
         urls = re.findall(r"""(?i)(?:https?://|\bwww\.)[^\s<>"']+""", references)
@@ -425,12 +466,15 @@ class Web:
         for token in urls:
             url = token if token in allowed else token.rstrip(".,;:!?)»*")
             if url not in allowed:
+                self.citation_issue = "unverified_url"
                 return None
             cited.add(url)
         for key, target in re.findall(r"\[\s*(\d+)\s*\]\(\s*([^\s)]+)", references):
             if self.sources[key].url != target:
+                self.citation_issue = "mismatched_link"
                 return None
         if re.search(r"(?i)\]\(\s*(?!https?://)\S", references):
+            self.citation_issue = "invalid_link"
             return None
         if decoded is not None:
             return text

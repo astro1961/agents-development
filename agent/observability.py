@@ -119,6 +119,7 @@ class EventFormatter(logging.Formatter):
             "reasoning_chars",
             "reasoning_tokens",
             "rows",
+            "reason_code",
             "exc_type",
         ):
             if key in record.__dict__:

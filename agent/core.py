@@ -522,13 +522,8 @@ def run_task(
                 final_only = True
 
             req = session.request(final_only=final_only)
-            if citation_retry:
-                req = replace(
-                    req,
-                    instructions=req.instructions
-                    + "\nИсправь ссылки. Укажи только номера [N] из результатов текущего поиска. "
-                    "Не пиши URL, программа добавит проверенные ссылки.",
-                )
+            if citation_retry and session.web:
+                req = replace(req, instructions=req.instructions + "\n" + session.web.retry_hint())
             try:
                 fitted, ctx_chars = req.fit_context(limits.context_chars)
             except ProviderFailure as exc:
@@ -602,10 +597,13 @@ def run_task(
                     return finish("invalid_response")
                 answer = session.web.answer(decision.text) if session.web else decision.text
                 if answer is None:
+                    assert session.web is not None
+                    diagnostic = {"reason_code": session.web.citation_issue}
                     if citation_retry or steps >= limits.max_steps or not budget.has_step():
+                        LOG.warning("invalid_citations", extra=diagnostic)
                         return finish("invalid_citations")
                     citation_retry = final_only = True
-                    LOG.warning("citation_retry")
+                    LOG.warning("citation_retry", extra=diagnostic)
                     continue
                 return finish("ok", answer)
 

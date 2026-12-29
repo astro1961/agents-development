@@ -43,6 +43,30 @@ class ResearchTests(unittest.TestCase):
         self.session = self.enterContext(open_session(self.profile))
         self.tavily = self.enterContext(patch("agent.web._tavily", return_value=[HIT]))
 
+    def test_normalize_current_groups_and_explain_retry_without_draft(self) -> None:
+        self.tavily.return_value = [HIT, {**HIT, "url": URL + "-two"}]
+        for group in ("[1, 2]", "[1–2]", "[1-2]"):
+            self.session.reset()
+            result = run_task("/search a", self.session, model(Answer("См. " + group)))
+            self.assertEqual((result.status, result.steps), ("ok", 1))
+            self.assertIn("См. [1] [2]", result.answer or "")
+            self.assertIn(URL + "-two", result.answer or "")
+        for bad, hint in (
+            ("[1,99]", "номер"),
+            ("[1–9999999999999999]", "групп"),
+            ("[1](https://unknown.test/x)", "URL"),
+            ("[1,2](" + URL + ")", "групп"),
+        ):
+            self.session.reset()
+            client = model(Answer("private_draft " + bad), Answer("См. [2]"))
+            result = run_task("/search a", self.session, client)
+            self.assertEqual((result.status, result.steps), ("ok", 2))
+            prompt = client.complete.call_args.args[0].instructions
+            self.assertIn(hint, prompt)
+            self.assertIn("[1] [2]", prompt)
+            self.assertNotIn("private_draft", prompt)
+            self.assertNotIn("unknown.test", prompt)
+
     def test_force_search_then_read_and_cite(self) -> None:
         self.tavily.side_effect = [
             [HIT, HIT, {"url": "file:///test", "content": "bad"}],
