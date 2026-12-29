@@ -5,9 +5,9 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
 from types import MappingProxyType
 
+from .batch import BatchTracker, mutation_target
 from .budget import Budget
 from .checkpoint import (
     FILE_TOOLS,
@@ -17,7 +17,7 @@ from .checkpoint import (
     TurnCheckpoint,
     session_tasks,
 )
-from .guard import Approval, Deny, StepStatus, TaskEvents
+from .guard import Approval, Deny, TaskEvents
 from .harness import Session
 from .observability import LOG, public_status, safe
 from .providers import (
@@ -66,32 +66,6 @@ active: ContextVar[Execution] = ContextVar("active_task")
 _UNRESOLVED_HEADER = "\n\nНевыполненные изменения:\n"
 
 
-def _mutation_target(call: ToolCall) -> tuple[tuple[str, ...], str]:
-    if call.name in {"file_write", "file_patch", "table_write"} and "path" in call.arguments:
-        raw_path = str(call.arguments["path"]).strip()
-        norm = Path(raw_path).as_posix() if raw_path else ""
-        # A retry can change the write mode without changing the intended contents.
-        fields = {
-            "file_patch": ("old_text", "new_text"),
-            "file_write": ("content",),
-            "table_write": ("data",),
-        }
-        keys = fields[call.name]
-        intent = (
-            tuple(str(call.arguments[k]) for k in keys)
-            if all(k in call.arguments for k in keys)
-            else ()
-        )
-        target = (call.name, norm, *intent)
-        return target, f"{call.name} {safe(raw_path)[:80]}"
-    if call.name in {"task_update", "task_delete"} and "task_id" in call.arguments:
-        ident = str(call.arguments["task_id"]).strip().upper()
-        return ("task", ident), f"{call.name} {safe(ident)}"
-    if call.name == "task_add":
-        return ("task_add", str(call.arguments.get("text", "")).strip().casefold()), call.name
-    return (call.name, ""), call.name
-
-
 def _truncate_result(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -136,18 +110,11 @@ def run_task(
     output_retried = False
     citation_retry = False
     consecutive_errors = 0
-    pending_tool_ids: list[tuple[str, str]] = []
-    plan: list[StepStatus] = []
     step_reserved = False
     reserved_calls = 0
     known = {spec.name: spec for spec in session.tools}
     checkpoint = TurnCheckpoint(session, text_q)
-    verified_id: str | None = None
-    labels: tuple[str, ...] = ()
-    used_ids = {
-        c.call_id for msg in session.transcript.messages for c in msg.tool_calls if c.call_id
-    }
-    call_seq = 0
+    batch = BatchTracker(session.transcript, known, events)
 
     def remaining() -> float:
         left = deadline - time.monotonic()
@@ -155,25 +122,10 @@ def run_task(
             raise TimeoutError
         return left
 
-    def assign_ids(batch: tuple[ToolCall, ...]) -> tuple[ToolCall, ...]:
-        nonlocal call_seq
-        supplied = {c.call_id for c in batch if c.call_id}
-        assigned = []
-        for call in batch:
-            cid = call.call_id
-            while not cid or cid in used_ids:
-                call_seq += 1
-                cid = f"call_{call_seq}"
-                if cid in supplied:
-                    cid = None
-            used_ids.add(cid)
-            assigned.append(replace(call, call_id=cid))
-        return tuple(assigned)
-
     def failure(call: ToolCall, message: str) -> tuple[str, bool]:
         spec = known.get(call.name)
         if spec and spec.mutating:
-            target, label = _mutation_target(call)
+            target, label = mutation_target(call)
             reason = safe(message).strip().partition("\n")[0][:200] or "ошибка записи"
             unresolved_failures[target] = (label, reason)
         return message, True
@@ -192,38 +144,12 @@ def run_task(
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
             return f"Ошибка аргументов ({reason}). Исправь параметры по описанию."
 
-    def close_dangling_tools() -> tuple[str, ...]:
-        remaining_labels = labels[-len(pending_tool_ids) :] if pending_tool_ids else ()
-        while pending_tool_ids:
-            cid, name = pending_tool_ids.pop(0)
-            verified = cid == verified_id
-            if verified:
-                remaining_labels = remaining_labels[1:]
-            session.transcript.append(
-                Message(
-                    "tool",
-                    "Запись проверена и выполнена." if verified else "Прервано.",
-                    tool_call_id=cid,
-                    tool_name=name,
-                    error=not verified,
-                )
-            )
-        return remaining_labels
-
-    def close_plan() -> None:
-        if plan:
-            outcomes = tuple(plan)
-            plan.clear()
-            if events and events.on_plan_done:
-                events.on_plan_done(outcomes)
-
     def update_progress(remaining_labels: tuple[str, ...]) -> None:
         failed = (label for label, _ in unresolved_failures.values())
         checkpoint.update_progress((*failed, *declined_labels, *remaining_labels))
 
     def finish(status: str, answer: str | None = None) -> Result:
-        remaining_labels = close_dangling_tools()
-        close_plan()
+        remaining_labels = batch.close()
         elapsed = int((time.monotonic() - started) * 1000)
         usage: dict[str, int] = {}
         for item in responses:
@@ -285,10 +211,8 @@ def run_task(
         finally:
             deadline += time.monotonic() - wait_start
 
-    def execute_call(
-        call: ToolCall, tool: Tool, *, direct: bool = False, plan_index: int | None = None
-    ) -> tuple[str, bool]:
-        nonlocal tool_calls, final_only, reserved_calls, verified_id
+    def execute_call(call: ToolCall, tool: Tool, *, direct: bool = False) -> tuple[str, bool]:
+        nonlocal tool_calls, final_only, reserved_calls
         spec = tool.spec
         if final_only:
             return failure(call, "Инструменты отключены до завершения задачи.")
@@ -334,7 +258,7 @@ def run_task(
             if approve is None:
                 reason = "Подтверждение недоступно в этом режиме."
                 if spec.mutating:
-                    needs_approval.append(_mutation_target(call)[1])
+                    needs_approval.append(mutation_target(call)[1])
                     return failure(call, reason)
                 declined_tools.add(call.name)
                 return reason, True
@@ -360,7 +284,7 @@ def run_task(
                 True,
             )
 
-        todo = labels[plan_index:] if tracked and plan_index is not None else ()
+        todo = batch.remaining if tracked else ()
         state = checkpoint.prepare(call, todo) if tracked else None
         timeout = remaining()
         if direct:
@@ -368,8 +292,7 @@ def run_task(
         else:
             reserved_calls -= 1
         tool_calls += 1
-        if plan and plan_index is not None:
-            plan[plan_index] = "unconfirmed"
+        batch.started()
         t0 = time.monotonic()
         token = active.set(Execution(session, provider, budget, deadline))
         try:
@@ -405,9 +328,7 @@ def run_task(
                 checkpoint.record(state, todo)
             else:
                 receipt = Receipt.capture(session, call)
-                verified_id = call.call_id
-                if plan and plan_index is not None:
-                    plan[plan_index] = "done"
+                batch.verified()
                 checkpoint.record(replace(state, done=(*state.done, receipt)), todo[1:])
         remaining()
         elapsed_ms = (time.monotonic() - t0) * 1000
@@ -417,7 +338,7 @@ def run_task(
         output = mask_secrets(raw_out) if spec.domain == "files" else str(raw_out)
         content = _truncate_result(output, limits.max_result_chars)
         if spec.mutating and not is_err:
-            target, _ = _mutation_target(call)
+            target, _ = mutation_target(call)
             unresolved_failures.pop(target, None)
             # A successful retry also supplies previously missing required fields.
             unresolved_failures.pop(target[:2], None)
@@ -455,24 +376,14 @@ def run_task(
             and len(q_parts) > 1
             and q_parts[1].strip()
         ):
-            (search_call,) = assign_ids((ToolCall("web_search", {"query": q_parts[1].strip()}),))
-            assert search_call.call_id is not None
-            session.transcript.append(Message("assistant", "", tool_calls=(search_call,)))
-            pending_tool_ids.append((search_call.call_id, search_call.name))
+            (search_call,) = batch.register(
+                (ToolCall("web_search", {"query": q_parts[1].strip()}),)
+            )
             search = prepare(search_call)
             out_text, is_err = (
                 (search, True) if isinstance(search, str) else execute_call(*search, direct=True)
             )
-            pending_tool_ids.pop(0)
-            session.transcript.append(
-                Message(
-                    "tool",
-                    out_text,
-                    tool_call_id=search_call.call_id,
-                    tool_name=search_call.name,
-                    error=is_err,
-                )
-            )
+            batch.reply(out_text, is_err)
 
         while steps < limits.max_steps:
             if (
@@ -591,18 +502,7 @@ def run_task(
             ):
                 return finish("invalid_response")
 
-            calls = assign_ids(raw_calls)
-            stored_calls = tuple(
-                c
-                if isinstance(c.arguments, Mapping)
-                else replace(c, arguments=MappingProxyType({}))
-                for c in calls
-            )
-            session.transcript.append(Message("assistant", "", tool_calls=stored_calls))
-            for c in calls:
-                assert c.call_id is not None
-                pending_tool_ids.append((c.call_id, c.name))
-            labels = tuple(_mutation_target(c)[1] if c.name in known else "?" for c in stored_calls)
+            calls = batch.register(raw_calls)
 
             # Validate all schemas before the first write. Policy is still checked at
             # dispatch time because earlier reads can change the permission gate.
@@ -624,42 +524,24 @@ def run_task(
                 step_reserved = True
                 reserved_calls = count
 
-            if len(calls) > 1 and events and (events.on_plan or events.on_plan_done):
-                plan.extend(["skipped"] * len(calls))
-                if events.on_plan:
-                    # Only registered names, never arguments or arbitrary model text.
-                    events.on_plan(tuple(c.name if c.name in known else "?" for c in calls))
-
-            dispatch = zip(calls, prepared, stored_calls, strict=True)
-            for index, (c, item, stored) in enumerate(dispatch):
-                assert c.call_id is not None
+            batch.announce()
+            for c, item in zip(calls, prepared, strict=True):
                 if batch_error:
-                    out_text, is_err = failure(stored, batch_error)
+                    out_text, is_err = failure(batch.current, batch_error)
                 elif isinstance(item, str):
-                    out_text, is_err = failure(stored, item)
+                    out_text, is_err = failure(batch.current, item)
                 else:
-                    out_text, is_err = execute_call(*item, plan_index=index)
+                    out_text, is_err = execute_call(*item)
                     if is_err and c.name in declined_tools and item[1].spec.mutating:
-                        declined_labels.append(f"{labels[index]} (отклонено, не повторяй)")
-                    if plan and plan[index] == "unconfirmed":
-                        plan[index] = "failed" if is_err else "done"
-                pending_tool_ids.pop(0)
-                session.transcript.append(
-                    Message(
-                        "tool",
-                        out_text,
-                        tool_call_id=c.call_id,
-                        tool_name=c.name,
-                        error=is_err,
-                    )
-                )
+                        declined_labels.append(f"{batch.remaining[0]} (отклонено, не повторяй)")
+                batch.reply(out_text, is_err)
                 if is_err:
                     consecutive_errors += 1
                 else:
                     consecutive_errors = 0
 
             update_progress(())
-            close_plan()
+            batch.close()
             budget.refund_tools(reserved_calls)
             reserved_calls = 0
             if needs_approval:

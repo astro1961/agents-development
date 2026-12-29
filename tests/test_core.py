@@ -35,6 +35,55 @@ class EngineTests(unittest.TestCase):
     def new_session(self, **limits: int) -> Session:
         return Session(Profile("test", frozenset({"lookup"}), Limits(**limits)), self.registry)
 
+    def test_reserve_failure_closes_every_call_without_publishing_plan(self) -> None:
+        batch = ToolBatch((CALL, ToolCall("lookup", {"query": "b"})))
+        seen: list[object] = []
+        result = run_task(
+            "x",
+            self.session,
+            Script(batch),
+            budget=Budget(3, 1),
+            events=TaskEvents(on_plan=seen.append, on_plan_done=seen.append),
+        )
+        self.assertEqual((result.status, result.tool_calls), ("budget_limit", 0))
+        self.assertEqual(seen, [])
+        history = self.session.transcript.messages
+        self.assertEqual(
+            [m.tool_call_id for m in history[2:]], [c.call_id for c in history[1].tool_calls]
+        )
+        self.assertTrue(all(m.error for m in history[2:]))
+
+    def test_cancel_second_batch_preserves_ids_and_only_closes_pending(self) -> None:
+        first = ToolBatch(
+            (ToolCall("lookup", {"query": "a"}, "same"), ToolCall("lookup", {"query": "b"}))
+        )
+        second = ToolBatch(
+            (
+                ToolCall("lookup", {"query": "c"}, "same"),
+                ToolCall("lookup", {"query": "d"}, "call_2"),
+                ToolCall("lookup", {"query": "e"}),
+            )
+        )
+        self.execute.side_effect = ["a", "b", "c", KeyboardInterrupt()]
+        seen: list[object] = []
+        session = self.new_session(max_tool_calls=6, max_steps=5)
+        budget = Budget(5, 6)
+        result = run_task(
+            "x",
+            session,
+            Script(first, second),
+            budget=budget,
+            events=TaskEvents(on_plan_done=seen.append),
+        )
+        self.assertEqual((result.status, result.tool_calls, budget.calls), ("cancelled", 4, 2))
+        self.assertEqual(seen, [("done", "done"), ("done", "unconfirmed", "skipped")])
+        ids = [c.call_id for m in session.transcript.messages for c in m.tool_calls]
+        replies = [m for m in session.transcript.messages if m.role == "tool"]
+        self.assertEqual(len(set(ids)), 5)
+        self.assertEqual(ids, [m.tool_call_id for m in replies])
+        self.assertEqual([m.content for m in replies], ["a", "b", "c", "Прервано.", "Прервано."])
+        self.assertEqual([m.error for m in replies], [False] * 3 + [True] * 2)
+
     def test_plan_reports_executed_steps_without_arguments_or_extra_model_calls(self) -> None:
         events_seen: list[object] = []
         events = TaskEvents(on_plan=events_seen.append, on_plan_done=events_seen.append)
