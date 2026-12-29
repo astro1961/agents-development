@@ -20,6 +20,14 @@ class Deny:
     terminal: bool = False
 
 
+def approval_answer(normalized: str) -> bool | Deny | None:
+    if normalized in {"да", "д", "yes", "y"}:
+        return True
+    if normalized in {"", "нет", "н", "no", "n"}:
+        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+    return None
+
+
 Approval = Callable[[ToolCall], bool | Deny]
 StepStatus = Literal["done", "failed", "skipped", "unconfirmed"]
 

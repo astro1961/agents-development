@@ -41,7 +41,7 @@ from .config import (
 from .core import run_task
 from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
-from .guard import Deny, StepStatus, TaskEvents
+from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
@@ -761,9 +761,10 @@ class _ChatView:
                 self.web_approved_session = True
                 print("  Веб-поиск разрешён до конца текущей сессии (сброс: /new или /private).")
                 return True
-            if normalized in {"да", "д", "yes", "y"}:
-                return True
-            return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+            verdict = approval_answer(normalized)
+            if verdict is not None:
+                return verdict
+            print("  Ответ не распознан. Выберите один из предложенных вариантов.")
 
     def render_answer(self, answer: str) -> None:
         if self.tty:

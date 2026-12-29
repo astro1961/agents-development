@@ -19,7 +19,7 @@ from .config import (
     load_profile,
 )
 from .core import Result, run_task
-from .guard import Deny
+from .guard import Deny, approval_answer
 from .harness import Session
 from .memory import MemoryErrorLocal
 from .observability import LOG, logging_session, safe
@@ -95,9 +95,10 @@ def _tty_approve(call: ToolCall) -> bool | Deny:
         if not full and normalized in {"полный", "п", "full", "show"}:
             full = True
             continue
-        if normalized in {"да", "д", "yes", "y"}:
-            return True
-        return Deny("Пользователь отклонил действие. Продолжи без него.", terminal=False)
+        verdict = approval_answer(normalized)
+        if verdict is not None:
+            return verdict
+        print("  Ответ не распознан. Выберите один из предложенных вариантов.", file=sys.stderr)
 
 
 def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:

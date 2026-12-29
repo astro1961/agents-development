@@ -7,10 +7,12 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from agent.cli import main
+from agent.chat import _ChatView
+from agent.cli import _tty_approve, main
 from agent.config import load_profile
+from agent.guard import Deny
 from agent.observability import LOG_PATH, PrivateLog
 from agent.providers import Answer
 from agent.tools import ToolCall
@@ -27,6 +29,34 @@ class CliTests(unittest.TestCase):
         with redirect_stderr(err), redirect_stdout(out), patch("sys.stdin", io.StringIO(stdin)):
             code = main(args)
         return code, out.getvalue(), err.getvalue()
+
+    def test_approval_reprompts_and_fails_closed(self) -> None:
+        call = ToolCall("web_search", {"query": "topic"})
+        for answers, expected in [
+            (["дв", "да"], True),
+            (["нет"], Deny),
+            ([""], Deny),
+            ([], False),
+            (["дв", "n"], Deny),
+        ]:
+            view = _ChatView(Mock(), tty=False, cloud=True)
+            with (
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+                patch("builtins.input", side_effect=[*answers, EOFError()]),
+                patch("sys.stdin", io.StringIO("".join(a + "\n" for a in answers))),
+            ):
+                for result in (view.approve(call), _tty_approve(call)):
+                    if expected is Deny:
+                        self.assertIsInstance(result, Deny)
+                    else:
+                        self.assertIs(result, expected)
+        with (
+            redirect_stdout(io.StringIO()),
+            patch("builtins.input", side_effect=["дв", KeyboardInterrupt()]),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            view.approve(call)
 
     def test_json_cannot_claim_unapproved_write(self) -> None:
         with patch("agent.cli.provider_for") as factory:
