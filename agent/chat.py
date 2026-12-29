@@ -27,6 +27,7 @@ from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HS
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
+from .capabilities import TasksCapability
 from .config import (
     DEFAULT_PROFILE,
     LocalConfigError,
@@ -170,7 +171,9 @@ def _web_ready() -> bool:
     return True
 
 
-_SENSITIVE_HISTORY_CMDS = frozenset({"/remember", "/edit", "/cite", "/verify", "/find", "/private"})
+_SENSITIVE_HISTORY_CMDS = frozenset(
+    {"/remember", "/edit", "/cite", "/verify", "/find", "/private", "/agenda"}
+)
 
 
 def _is_sensitive_history_line(text: str) -> bool:
@@ -835,6 +838,8 @@ def _make_prompt(
         completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
     if "/tasks" in commands:
         completions.extend(("/tasks all", "/tasks done"))
+    if "/agenda" in commands:
+        completions.extend(("/agenda on ", "/agenda off"))
 
     ui: PromptSession[str] = PromptSession(
         [("class:prompt", " › ")],
@@ -945,6 +950,10 @@ class _ChatApp:
             items.append("Ctrl+C×2 или /exit — выход")
         for item in items:
             print(f"◆ {item}")
+        tasks_cap = self.session.capabilities.get("tasks")
+        if self.tty and isinstance(tasks_cap, TasksCapability):
+            if notice := tasks_cap.tasks.startup_agenda():
+                print(f"◆ {notice}")
 
     def _persist_setting(self, key: str, value: object) -> bool:
         if self.demo or not self.cloud:

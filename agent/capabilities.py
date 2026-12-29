@@ -190,10 +190,11 @@ class FilesCapability(Capability):
 
 class TasksCapability(Capability):
     commands = {
+        "/agenda": "сводка по срокам · /agenda on ЧЧ:ММ · /agenda off",
         "/tasks": "показать задачи (/tasks all, /tasks done, /tasks #тег)",
         "/task": "добавить/закрыть/удалить задачу (/task add|done|reopen|del)",
     }
-    hints = ("Задачи · /tasks   /task add текст   /task done T1",)
+    hints = ("Задачи · /tasks   /agenda   /task add текст   /task done T1",)
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
         self.tasks = Tasks(profile.profile_id, profile.limits.max_result_chars)

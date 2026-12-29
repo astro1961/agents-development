@@ -1,8 +1,9 @@
 """Profile-scoped private Markdown checklist (tasks.md) with local commands and tools."""
 
+import json
 import re
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 
 from .observability import LOG, safe
@@ -23,6 +24,7 @@ _MAX_FILE_BYTES = 48_000
 _MAX_TASKS = 200
 _PRIORITIES = ("high", "normal", "low")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
+_CLOCK_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _TAG_RE = re.compile(r"^[a-zA-Zа-яА-ЯёЁ0-9_-]{1,32}$")
 _ID_RE = re.compile(r"^T(\d+)$", re.IGNORECASE)
 _LINE_RE = re.compile(
@@ -69,6 +71,44 @@ class TaskItem:
             meta.append(f"#{self.tag}")
         extra = f"  [{', '.join(meta)}]" if meta else ""
         return f"  {mark} {self.ident:<4} {self.text}{extra}"
+
+
+def _render_agenda(items: list[TaskItem], today: date, *, brief: bool) -> str:
+    overdue: list[TaskItem] = []
+    current: list[TaskItem] = []
+    upcoming: list[TaskItem] = []
+    invalid = 0
+    for item in items:
+        if item.done or not item.due:
+            continue
+        try:
+            days = (date.fromisoformat(item.due) - today).days
+        except ValueError:
+            invalid += 1
+            continue
+        if days < 0:
+            overdue.append(item)
+        elif days == 0:
+            current.append(item)
+        elif days <= 7:
+            upcoming.append(item)
+
+    lines = [f"Сводка на {today.isoformat()}"]
+    groups = (("Просрочено", overdue), ("Сегодня", current), ("Ближайшие 7 дней", upcoming))
+    for heading, tasks in groups:
+        if not tasks:
+            continue
+        lines.append(f"{heading} ({len(tasks)})")
+        if not brief:
+            tasks.sort(key=lambda it: (it.due, _PRIORITY_RANK[it.priority], it.num))
+            lines.extend(it.render_line() for it in tasks)
+    if len(lines) == 1:
+        lines.append("Нет просроченных задач и сроков на сегодня или ближайшие 7 дней.")
+    if invalid:
+        lines.append(f"Пропущено из-за неверной даты в tasks.md — {invalid}.")
+    if brief:
+        return " · ".join([*lines, "/agenda"])
+    return safe("\n".join(lines))
 
 
 def _validate_text(raw: str, *, for_tool: bool) -> str:
@@ -146,6 +186,7 @@ class Tasks:
     def __init__(self, profile_id: str, max_result_chars: int = 5500) -> None:
         self.path = profile_path(profile_id)
         self.file = self.path / "tasks.md"
+        self.agenda_file = self.path / "agenda.json"
         self.last_write: tuple[str, str] | None = None
         self.max_result_chars = max(512, max_result_chars)
         with locked(self.path):
@@ -367,12 +408,82 @@ class Tasks:
             return 0, "Задач нет."
         return len(filtered), "\n".join(it.render_line() for it in filtered)
 
+    def _schedule_unlocked(self) -> tuple[str, str]:
+        raw = read_md(self.agenda_file, 1024)
+        if not raw:
+            return "", ""
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                clock, last = data.get("time"), data.get("last_shown")
+                if (
+                    isinstance(clock, str)
+                    and (not clock or _CLOCK_RE.fullmatch(clock))
+                    and isinstance(last, str)
+                    and (not last or date.fromisoformat(last).isoformat() == last)
+                ):
+                    return clock, last
+        except (ValueError, RecursionError):
+            pass
+        LOG.warning("agenda_invalid_schedule")
+        return "", ""
+
+    def _save_schedule_unlocked(self, clock: str, last: str) -> None:
+        write_md(self.agenda_file, json.dumps({"time": clock, "last_shown": last}) + "\n")
+
+    def _agenda_command(self, arg: str) -> str:
+        if not arg:
+            with locked(self.path):
+                items, _, _, _ = self._load_unlocked()
+                try:
+                    clock, _ = self._schedule_unlocked()
+                    status = f"при входе с {clock}" if clock else "выключен"
+                except (OSError, MemoryErrorLocal, UnicodeError):
+                    LOG.warning("agenda_schedule_unavailable")
+                    status = "недоступен. Проверьте agenda.json"
+            LOG.info("agenda_requested")
+            return _render_agenda(items, date.today(), brief=False) + f"\nАвтопоказ {status}."
+        parts = arg.casefold().split()
+        if parts == ["off"]:
+            clock = ""
+        elif len(parts) == 2 and parts[0] == "on" and _CLOCK_RE.fullmatch(parts[1]):
+            clock = parts[1]
+        else:
+            raise MemoryErrorLocal("Используйте /agenda, /agenda on ЧЧ:ММ или /agenda off.")
+        with locked(self.path):
+            _, last = self._schedule_unlocked()
+            self._save_schedule_unlocked(clock, last)
+        LOG.info("agenda_enabled" if clock else "agenda_disabled")
+        if not clock:
+            return "Автопоказ сводки выключен."
+        return f"Сводка включена. Раз в день при первом входе в чат с {clock} по местному времени."
+
+    def startup_agenda(self, now: datetime | None = None) -> str | None:
+        """Claim the profile's daily notice before displaying it in one terminal."""
+        try:
+            with locked(self.path):
+                clock, last = self._schedule_unlocked()
+                now = now or datetime.now()
+                today = now.date().isoformat()
+                if not clock or now.strftime("%H:%M") < clock or last >= today:
+                    return None
+                items, _, _, _ = self._load_unlocked()
+                notice = _render_agenda(items, now.date(), brief=True)
+                self._save_schedule_unlocked(clock, today)
+        except (OSError, ValueError):
+            LOG.warning("agenda_startup_failed")
+            return None
+        LOG.info("agenda_claimed")
+        return notice
+
     def command(self, line: str) -> str | None:
         parts = line.strip().split(None, 1)
         if not parts:
             return None
         cmd = parts[0].casefold()
         rest = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "/agenda":
+            return self._agenda_command(rest)
         if cmd == "/tasks":
             status = "open"
             tag = ""
