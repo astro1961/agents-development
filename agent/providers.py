@@ -269,5 +269,12 @@ class ProviderFailure(Exception):
         self.reasoning_chars = reasoning_chars
 
 
+class EmptyCompletion(ProviderFailure):
+    """A completed stop response had neither visible text nor proposed calls."""
+
+    def __init__(self, usage: dict[str, int], reasoning_chars: int) -> None:
+        super().__init__("invalid_response", usage=usage, reasoning_chars=reasoning_chars)
+
+
 class Provider(Protocol):
     def complete(self, request: Request, *, timeout: float) -> ModelResponse | Decision: ...

@@ -12,7 +12,7 @@ from agent.core import run_task
 from agent.files import Workspace
 from agent.guard import TaskEvents
 from agent.harness import Session
-from agent.providers import Answer, ProviderFailure, ToolBatch
+from agent.providers import Answer, EmptyCompletion, ProviderFailure, ToolBatch
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
 from agent.tools import ToolCall
@@ -47,6 +47,19 @@ class CheckpointTests(unittest.TestCase):
         )
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
+
+    def test_empty_completion_after_verified_append_never_replays_the_write(self) -> None:
+        session = self.chat()
+        approve = Mock(return_value=True)
+        model = bot(APPEND, EmptyCompletion({"total_tokens": 44}, 0), Answer("готово"))
+        result = run_task("запиши", session, model, approve=approve)
+        self.assertEqual((result.status, result.steps, result.tool_calls), ("ok", 3, 1))
+        self.assertEqual(result.usage["total_tokens"], 44)
+        self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
+        approve.assert_called_once()
+        self.assertTrue(model.complete.call_args.args[0].final_only)
+        self.assertIsNone(session.checkpoint)
+        self.assertIn("готово", self.chat().local("/resume") or "")
 
     def test_storage_error_is_not_a_checkpoint_conflict(self) -> None:
         session = self.chat()

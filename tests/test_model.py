@@ -49,6 +49,63 @@ class ModelTests(unittest.TestCase):
         )
         self.session = self.enterContext(open_session(self.profile))
 
+    def test_empty_retry_respects_budget_and_ignores_malformed_responses(self) -> None:
+        for steps, last in [
+            (2, response("stop", content=None)),
+            (4, response("stop", content=[], tool_calls=None)),
+            (4, b"bad-json"),
+            (4, response("stop", content="", tool_calls={})),
+        ]:
+            with (
+                self.subTest(steps=steps, last=last),
+                patch("agent.llm.HTTPSConnection") as http,
+                open_session(
+                    replace(self.profile, limits=replace(self.profile.limits, max_steps=steps))
+                ) as session,
+            ):
+                reply = http.return_value.getresponse.return_value
+                reply.status = 200
+                reply.read.side_effect = [
+                    response("tool_calls", tool_calls=[function(1, "6*7")]),
+                    last,
+                ]
+                result = run_task("посчитай", session, NVIDIAProvider("synthetic"))
+                self.assertEqual(
+                    (result.status, result.steps, result.tool_calls), ("invalid_response", 2, 1)
+                )
+                self.assertEqual(reply.read.call_count, 2)
+
+    def test_empty_after_tool_retries_once_without_tools_and_counts_usage(self) -> None:
+        empty = response("stop", content="")
+        for last, expected in (
+            (response("stop", content="42"), "ok"),
+            (empty, "invalid_response"),
+            (response("tool_calls", tool_calls=[function(2, "1+1")]), "forbidden_tool"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch("agent.llm.HTTPSConnection") as http,
+                open_session(self.profile) as session,
+            ):
+                reply = http.return_value.getresponse.return_value
+                reply.status = 200
+                reply.read.side_effect = [
+                    response("tool_calls", tool_calls=[function(1, "6*7")]),
+                    empty,
+                    last,
+                ]
+                result = run_task("посчитай", session, NVIDIAProvider("synthetic"))
+                self.assertEqual((result.status, result.steps, result.tool_calls), (expected, 3, 1))
+                self.assertEqual(result.usage["completion_tokens"], 15)
+                payloads = [json.loads(c.args[2]) for c in http.return_value.request.call_args_list]
+                self.assertEqual(len(payloads), 3)
+                self.assertIn("tools", payloads[1])
+                self.assertNotIn("tools", payloads[2])
+                self.assertEqual(payloads[1]["messages"][1:], payloads[2]["messages"][1:])
+                self.assertEqual(
+                    [m.content for m in session.transcript.messages if m.role == "tool"], ["42"]
+                )
+
     def test_instructions_use_current_routed_model_and_package(self) -> None:
         for name in ("gemini", "nvidia", "alibaba"):
             preset = model_preset(name)

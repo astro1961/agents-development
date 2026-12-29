@@ -23,6 +23,7 @@ from .observability import LOG, public_status, safe
 from .providers import (
     Answer,
     Decision,
+    EmptyCompletion,
     Message,
     ModelResponse,
     Provider,
@@ -431,6 +432,21 @@ def run_task(
                 if exc.usage:
                     task_charged += budget.settle(reserved, exc.usage)
                     responses.append(ModelResponse(None, exc.usage, "error", exc.reasoning_chars))
+                if (
+                    isinstance(exc, EmptyCompletion)
+                    and not fitted.final_only
+                    and steps < limits.max_steps
+                    and budget.has_step()
+                    and tool_calls
+                    and fitted.messages
+                    and fitted.messages[-1].role == "tool"
+                    and not fitted.messages[-1].error
+                ):
+                    if events and events.on_model_end:
+                        events.on_model_end(exc.usage, exc.reasoning_chars)
+                    output_retried = final_only = True
+                    LOG.warning("empty_completion_retry")
+                    continue
                 raise
             except (TimeoutError, KeyboardInterrupt):
                 raise

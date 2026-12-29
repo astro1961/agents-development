@@ -21,7 +21,7 @@ from .config import DEFAULT_MODEL, Model, endpoint
 from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
 from .observability import LOG
 from .ollama import Ollama
-from .providers import Answer, ModelResponse, ProviderFailure, Request, ToolBatch
+from .providers import Answer, EmptyCompletion, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import ToolCall
 
 MODEL = DEFAULT_MODEL
@@ -358,7 +358,14 @@ def _decode_data(
         info.code = "invalid_tool_call"
         empty_text = content is None or (isinstance(content, str) and not content.strip())
         if not calls and reason == "stop":
-            info.code = "empty_content" if empty_text else "invalid_content"
+            if (
+                empty_text
+                and isinstance(choice.get("message"), dict)
+                and (calls is None or calls == [])
+            ):
+                info.code = "empty_content"
+                raise EmptyCompletion(counts, reasoning_chars)
+            info.code = "invalid_content"
             if isinstance(content, str) and content.strip():
                 return ModelResponse(Answer(content), counts, reason, reasoning_chars)
         if (
@@ -476,7 +483,14 @@ def read_stream(
                 content.append(text)
                 if emit is not None:
                     emit(text)
-            delta_calls = delta.get("tool_calls") or ()
+            delta_calls = delta.get("tool_calls")
+            if delta_calls is None:
+                delta_calls = []
+            elif not isinstance(delta_calls, list):
+                info.code = "invalid_sse_tool_call"
+                raise ProviderFailure(
+                    "invalid_response", usage=counts, reasoning_chars=reasoning_chars
+                )
             for pos, call in enumerate(delta_calls):
                 info.code = "invalid_sse_tool_call"
                 # Gemini can send parallel calls as separate events, each without index.
