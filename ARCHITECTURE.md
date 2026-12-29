@@ -63,7 +63,8 @@ flowchart TD
     Eval["evals.live_eval · context"] --> Scenario["evals.context_eval · 7 временных файлов"]
     Scenario --> Session
     Scenario --> Engine
-    SSE["evals.tool_eval · calculate по периодам"] --> Engine
+    SSE["evals.tool_eval · periods и quality"] --> Engine
+    SSE -->|явный пресет и SSE| Provider
     Engine --> Budget["budget.Budget"]
     Engine --> Provider["providers.Provider"]
     Provider -.-> Measure["context_eval._Measured · размер JSON и usage"]
