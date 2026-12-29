@@ -6,6 +6,7 @@ import unicodedata
 from prompt_toolkit.formatted_text import FormattedText
 
 from .observability import safe
+from .ui.theme import ACCENT, AMBER
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
@@ -34,23 +35,23 @@ _LINK_RE = re.compile(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$")
 _MIN_MEDIUM_COL = 14
 _MIN_LONG_COL = 22
 
-_STYLE_H1 = "bold #58cfc0"
+_STYLE_H1 = "bold " + ACCENT
 _STYLE_H1_RULE = "#4a7c82"
-_STYLE_H2 = "bold #58cfc0"
+_STYLE_H2 = "bold " + ACCENT
 _STYLE_H3 = "bold"
 _STYLE_CODE_INLINE = "#e5c07b"
 _STYLE_CODE_BLOCK = "#a8d4c8"
 _STYLE_CODE_HEADER = "italic #6f8b99"
 _STYLE_RULE = "#5c7a89"
-_STYLE_BULLET = "bold #58cfc0"
-_STYLE_CITE = "bold #e0af68"
+_STYLE_BULLET = "bold " + ACCENT
+_STYLE_CITE = "bold " + AMBER
 _STYLE_URL = "#6bb6c9"
 _STYLE_QUOTE = "italic #8faab8"
 _STYLE_STRIKE = "strike #7f9aa6"
 _STYLE_TABLE_HEAD = "bold"
 _STYLE_TABLE_GRID = "#5c7a89"
 _STYLE_TABLE_ROW_SEP = "#3f5866"
-_STYLE_CARD_TITLE = "bold #58cfc0"
+_STYLE_CARD_TITLE = "bold " + ACCENT
 _STYLE_CARD_KEY = "bold"
 
 

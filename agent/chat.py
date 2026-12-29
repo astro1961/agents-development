@@ -1,7 +1,6 @@
 """Interactive terminal session backed by agent.toml and models.toml."""
 
 import difflib
-import hashlib
 import json
 import os
 import shutil
@@ -24,6 +23,7 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Window
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
 
@@ -55,6 +55,9 @@ from .providers import Answer, Message, ModelResponse, Provider, ProviderFailure
 from .runtime import open_session
 from .storage import has_secret, load_settings, profile_path, save_settings
 from .tools import ToolCall
+from .ui.layout import Cockpit
+from .ui.modals import format_approval_preview as format_approval_preview
+from .ui.theme import no_color
 from .web import _tavily_binary
 
 _MAX_HISTORY_ENTRIES = 500
@@ -309,161 +312,6 @@ def _build_history(
         return InMemoryHistory()
 
 
-def _clip_line(line: str, limit: int = 120) -> tuple[str, bool]:
-    if len(line) <= limit:
-        return line, False
-    return f"{line[:limit]}… (+{len(line) - limit} симв.)", True
-
-
-def _payload_digest(call: ToolCall) -> str:
-    encoded = json.dumps(
-        dict(call.arguments), ensure_ascii=False, sort_keys=True, default=str
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:8]
-
-
-def format_approval_preview(
-    call: ToolCall, *, detail: str = "", full: bool = False
-) -> FormattedText:
-    """Build a human-readable, safe preview for tool confirmation prompts."""
-    args = call.arguments
-    name = call.name
-    frags: list[tuple[str, str]] = [("bold #e0af68", f"  Подтверждение · {name}")]
-    truncated = False
-
-    if name == "file_patch":
-        path = safe(str(args.get("path", "")))
-        old_lines = safe(str(args.get("old_text", ""))).splitlines()
-        new_lines = safe(str(args.get("new_text", ""))).splitlines()
-        frags.append(("bold", f"  {path}"))
-        shown_old = old_lines if full else old_lines[:8]
-        for line in shown_old:
-            shown, clipped = (line, False) if full else _clip_line(line)
-            truncated = truncated or clipped
-            frags.append(("", "\n"))
-            frags.append(("#f7768e", f"    - {shown}"))
-        if not full and len(old_lines) > 8:
-            truncated = True
-            frags.append(("#6f8b99", f"\n    … (+{len(old_lines) - 8} уд. строк)"))
-        shown_new = new_lines if full else new_lines[:8]
-        for line in shown_new:
-            shown, clipped = (line, False) if full else _clip_line(line)
-            truncated = truncated or clipped
-            frags.append(("", "\n"))
-            frags.append(("#9ece6a", f"    + {shown}"))
-        if not full and len(new_lines) > 8:
-            truncated = True
-            frags.append(("#6f8b99", f"\n    … (+{len(new_lines) - 8} доб. строк)"))
-        if truncated:
-            frags.append(
-                (
-                    "italic #6f8b99",
-                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
-                )
-            )
-        return FormattedText(frags)
-
-    if name == "file_write":
-        path = safe(str(args.get("path", "")))
-        mode = safe(str(args.get("mode", "create")))
-        mode_ru = {"create": "создать", "overwrite": "перезаписать", "append": "дополнить"}.get(
-            mode, mode
-        )
-        content = safe(str(args.get("content", "")))
-        lines = content.splitlines()
-        size = len(content.encode("utf-8"))
-        frags.append(("bold", f"  {path}"))
-        if path.strip().casefold().endswith(".docx"):
-            frags.append(("bold", "  DOCX · только создание · # заголовки · исходный текст"))
-        frags.append(("#6f8b99", f"  ({mode_ru} · {size} B · строк: {len(lines)})"))
-        shown_lines = lines if full else lines[:8]
-        for line in shown_lines:
-            shown, clipped = (line, False) if full else _clip_line(line)
-            truncated = truncated or clipped
-            frags.append(("", "\n"))
-            frags.append(("#3b5563", "    │ "))
-            frags.append(("#b1d6d4", shown))
-        if not full and len(lines) > 8:
-            truncated = True
-            frags.append(("#6f8b99", f"\n    … (+{len(lines) - 8} строк)"))
-        if truncated:
-            frags.append(
-                (
-                    "italic #6f8b99",
-                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
-                )
-            )
-        return FormattedText(frags)
-
-    if name == "table_write":
-        path = safe(str(args.get("path", "")))
-        mode = safe(str(args.get("mode", "create")))
-        mode_ru = {"create": "создать", "overwrite": "перезаписать", "append": "дополнить"}.get(
-            mode, mode
-        )
-        raw_data = safe(str(args.get("data", "")))
-        lines = raw_data.splitlines()
-        frags.append(("bold", f"  {path}"))
-        frags.append(("#6f8b99", f"  ({mode_ru} · {len(raw_data.encode('utf-8'))} B)"))
-        shown_lines = lines if full else lines[:6]
-        for line in shown_lines:
-            shown, clipped = (line, False) if full else _clip_line(line)
-            truncated = truncated or clipped
-            frags.append(("", "\n"))
-            frags.append(("#3b5563", "    │ "))
-            frags.append(("#b1d6d4", shown))
-        if not full and len(lines) > 6:
-            truncated = True
-            frags.append(("#6f8b99", f"\n    … (+{len(lines) - 6} строк)"))
-        if truncated:
-            frags.append(
-                (
-                    "italic #6f8b99",
-                    f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
-                )
-            )
-        return FormattedText(frags)
-
-    if name == "task_delete":
-        task_id = safe(str(args.get("task_id", "")))
-        frags.append(("bold", f"  {task_id}"))
-        detail = call.approval_detail or detail
-        if detail:
-            frags.append(("", f"  «{safe(detail)}»"))
-        return FormattedText(frags)
-
-    if name == "web_search":
-        query = safe(str(args.get("query", "")))
-        frags.append(("", f"  «{query}»"))
-        return FormattedText(frags)
-
-    if name == "web_extract":
-        source = safe(str(args.get("source", "")))
-        frags.append(("", f"  {source}"))
-        return FormattedText(frags)
-
-    parts: list[str] = []
-    for k, v in args.items():
-        raw_v = safe(str(v))
-        shown, clipped = (raw_v, False) if full else _clip_line(raw_v, 100)
-        truncated = truncated or clipped
-        parts.append(f"{k}={shown}")
-    summary = ", ".join(parts)
-    if not full and len(summary) > 300:
-        truncated = True
-        summary = f"{summary[:300]}… (+{len(summary) - 300} симв.)"
-    if summary:
-        frags.append(("", f"  {summary}"))
-    if truncated:
-        frags.append(
-            (
-                "italic #6f8b99",
-                f"\n    (фрагмент · sha256:{_payload_digest(call)} · введите «полный» / «п»)",
-            )
-        )
-    return FormattedText(frags)
-
-
 @dataclass
 class Stats:
     start: float = field(default_factory=time.monotonic)
@@ -509,6 +357,13 @@ class Stats:
         return FormattedText([(style, text)])
 
 
+def _classic_print(text: FormattedText) -> None:
+    if no_color():
+        print("".join(part[1] for part in text))
+    else:
+        print_formatted_text(text)
+
+
 class _ChatView:
     """Handles terminal output, live timer, optional reasoning, tool badges, and confirmations."""
 
@@ -531,7 +386,11 @@ class _ChatView:
         self._hidden_thought_chars = 0
         self._stream_chars = 0
         self.completed_mutations: list[str] = []
-        self.confirm_prompt: PromptSession[str] | None = PromptSession(style=STYLE) if tty else None
+        self.confirm_prompt: PromptSession[str] | None = (
+            PromptSession(style=STYLE, color_depth=ColorDepth.DEPTH_1_BIT if no_color() else None)
+            if tty
+            else None
+        )
 
     def reset_turn(self) -> None:
         self.clear_wait()
@@ -570,7 +429,9 @@ class _ChatView:
             label = f"  … думает {elapsed:.1f}s · {self._hidden_thought_chars} симв."
         else:
             label = f"  … думает {elapsed:.1f}s"
-        print(f"\r\033[2K\033[2m{label}\033[0m", end="", flush=True)
+        if not no_color():
+            label = f"\033[2m{label}\033[0m"
+        print(f"\r\033[2K{label}", end="", flush=True)
 
     def note_stream_chunk(self, text: str) -> None:
         if not text:
@@ -600,7 +461,7 @@ class _ChatView:
 
     def heading(self, title: str) -> None:
         if self.tty:
-            print_formatted_text(FormattedText([("bold #58cfc0", title)]))
+            _classic_print(FormattedText([("bold #58cfc0", title)]))
         else:
             print(title)
 
@@ -618,11 +479,19 @@ class _ChatView:
             self.writing = False
         if not self.thinking:
             prefix = "  · мысли: "
-            print(f"\033[2;3m{prefix}\033[0m" if self.tty else prefix, end="", flush=True)
+            print(
+                f"\033[2;3m{prefix}\033[0m" if self.tty and not no_color() else prefix,
+                end="",
+                flush=True,
+            )
             self.thinking = True
             self.had_intermediate = True
         formatted = cleaned.replace("\n", "\n    ")
-        print(f"\033[2;3m{formatted}\033[0m" if self.tty else formatted, end="", flush=True)
+        print(
+            f"\033[2;3m{formatted}\033[0m" if self.tty and not no_color() else formatted,
+            end="",
+            flush=True,
+        )
 
     def emit(self, text: str) -> None:
         cleaned = safe(text)
@@ -708,7 +577,7 @@ class _ChatView:
                 self.completed_mutations.append(f"{name}{detail}")
         mark = "✗" if error else "✓"
         line_text = f"  {mark} {name}{detail}  {millis:.1f} ms"
-        if self.tty:
+        if self.tty and not no_color():
             ansi = "\033[31m" if error else "\033[2m"
             print(f"\r\033[2K{ansi}{line_text}\033[0m", flush=True)
         else:
@@ -732,11 +601,11 @@ class _ChatView:
         while True:
             preview = format_approval_preview(call, full=full)
             if self.tty:
-                print_formatted_text(preview)
+                _classic_print(preview)
                 if is_web:
                     print(
-                        "\033[2m  (подтверждение нужно, т.к. в сессии есть личная память "
-                        "или локальные файлы)\033[0m"
+                        "  (подтверждение нужно, т.к. в сессии есть личная память "
+                        "или локальные файлы)"
                     )
             else:
                 print("".join(item[1] for item in preview))
@@ -772,10 +641,10 @@ class _ChatView:
             width = shutil.get_terminal_size().columns
             if self.had_intermediate:
                 rule_len = min(max(20, width - 4), 72)
-                print_formatted_text(FormattedText([("#3f5866", "  " + "─" * rule_len)]))
+                _classic_print(FormattedText([("#3f5866", "  " + "─" * rule_len)]))
             else:
                 print(flush=True)
-            print_formatted_text(render_markdown(answer, width=width))
+            _classic_print(render_markdown(answer, width=width))
             print(flush=True)
         else:
             if self.had_intermediate:
@@ -836,6 +705,7 @@ def _make_prompt(
     ui: PromptSession[str] = PromptSession(
         [("class:prompt", " › ")],
         style=STYLE,
+        color_depth=ColorDepth.DEPTH_1_BIT if no_color() else None,
         history=history,
         key_bindings=kb,
         completer=WordCompleter(completions, sentence=True),
@@ -869,6 +739,7 @@ class _ChatApp:
         demo: bool,
         show_thinking: bool = True,
         explicit_model: bool = False,
+        classic: bool = False,
     ) -> None:
         self.session = session
         self.errors = errors
@@ -878,8 +749,21 @@ class _ChatApp:
         self.cloud = session.profile.provider != "demo"
         self.presets = _cloud_presets() if self.cloud else ()
         self.stats = Stats()
-        self.view = _ChatView(session, tty=self.tty, cloud=self.cloud, show_thinking=show_thinking)
+        self.history = _build_history(
+            self.session.profile.profile_id,
+            persistent=self.tty and not self.demo and self.session.profile.sessions,
+            enabled=lambda: bool(self.session.archive and self.session.archive.enabled),
+        )
         self.commands = self._collect_commands()
+        self.view: _ChatView | Cockpit
+        if self.tty and not classic:
+            self.view = Cockpit(
+                session, self.commands, show_thinking=show_thinking, history=self.history
+            )
+        else:
+            self.view = _ChatView(
+                session, tty=self.tty, cloud=self.cloud, show_thinking=show_thinking
+            )
         self.stream: Callable[[str], None] | None = (
             self.view.note_stream_chunk if (self.tty and self.cloud) else None
         )
@@ -909,21 +793,32 @@ class _ChatApp:
     def model_badge(self) -> str:
         return _model_badge(self.session.profile)
 
+    def _say(self, text: str = "", *, flush: bool = False) -> None:
+        if isinstance(self.view, Cockpit):
+            self.view.notice(text)
+        else:
+            print(text, flush=flush)
+
     def _show_warning(self) -> None:
         if self.session.archive and self.session.archive.warning:
-            print(self.session.archive.warning)
+            self._say(self.session.archive.warning)
             self.session.archive.warning = ""
 
     def _print_banner(self) -> None:
         if self.demo:
             LOG.info("walkthrough_started")
             self.view.heading(self.walkthrough.title if self.walkthrough else "Демо")
-            print("  Локальный показ без сети и LLM")
+            self._say("  Локальный показ без сети и LLM")
+            return
+        if isinstance(self.view, Cockpit):
+            tasks = self.session.capabilities.get("tasks")
+            if isinstance(tasks, TasksCapability) and (agenda := tasks.tasks.startup_agenda()):
+                self._say(agenda)
             return
         files_cap = self.session.capabilities.get("files")
         ws = getattr(files_cap, "workspace", None)
         ws_part = f" · папка: {safe(ws.root.name)}" if ws is not None else ""
-        print(f"◆ Agent · {self.model_badge} ({self.model_name}){ws_part} · /help")
+        self._say(f"◆ Agent · {self.model_badge} ({self.model_name}){ws_part} · /help")
         items: list[str] = []
         if "files" in self.session.capabilities:
             items.append("Файлы (/files)")
@@ -941,11 +836,11 @@ class _ChatApp:
                 items.append("/resume — прошлый чат")
             items.append("Ctrl+C×2 или /exit — выход")
         for item in items:
-            print(f"◆ {item}")
+            self._say(f"◆ {item}")
         tasks_cap = self.session.capabilities.get("tasks")
         if self.tty and isinstance(tasks_cap, TasksCapability):
             if notice := tasks_cap.tasks.startup_agenda():
-                print(f"◆ {notice}")
+                self._say(f"◆ {notice}")
 
     def _persist_setting(self, key: str, value: object) -> bool:
         if self.demo or not self.cloud:
@@ -982,7 +877,7 @@ class _ChatApp:
 
     def _handle_model(self, arg: str) -> None:
         if not arg:
-            print(f"{self.model_badge} · {self.model_name}")
+            self._say(f"{self.model_badge} · {self.model_name}")
             if self.cloud:
                 presets = load_models()
                 for idx, name in enumerate(self.presets, start=1):
@@ -994,13 +889,15 @@ class _ChatApp:
                                 if name == self.model_badge
                                 else model_preset(name).model
                             )
-                            print(f"  {idx}. {mark} {name:<10} ?  {local.name} · проверка /local")
+                            self._say(
+                                f"  {idx}. {mark} {name:<10} ?  {local.name} · проверка /local"
+                            )
                         except LocalConfigError:
-                            print(f"  {idx}. {mark} {name:<10} ✗  проверьте /local")
+                            self._say(f"  {idx}. {mark} {name:<10} ✗  проверьте /local")
                         continue
                     ready = "✓" if _preset_ready(name) else "✗"
-                    print(f"  {idx}. {mark} {name:<10} {ready}  {presets[name].model.name}")
-                if self.tty:
+                    self._say(f"  {idx}. {mark} {name:<10} {ready}  {presets[name].model.name}")
+                if isinstance(self.view, _ChatView) and self.tty:
                     try:
                         picker = self.view.confirm_prompt
                         choice = (
@@ -1015,19 +912,19 @@ class _ChatApp:
                     arg = choice
                 else:
                     example = self.presets[0] if self.presets else "nvidia"
-                    print(
+                    self._say(
                         f"  Сменить: /model <имя> или /model <номер> (например: /model {example})"
                     )
                     return
             else:
                 return
         if not self.cloud:
-            print("Переключение модели доступно только в облачных профилях.")
+            self._say("Переключение модели доступно только в облачных профилях.")
             return
         target = self._resolve_model_target(arg)
         if target is None:
             opts = ", ".join(f"/model {name}" for name in self.presets)
-            print(f"Неизвестная модель «{safe(arg)}». Используйте: {opts}")
+            self._say(f"Неизвестная модель «{safe(arg)}». Используйте: {opts}")
             return
         try:
             updated = apply_model(self.session.profile, target)
@@ -1041,11 +938,11 @@ class _ChatApp:
                 if isinstance(exc, TimeoutError)
                 else LOCAL_ERRORS[status]
             )
-            print(f"{reason} Текущая модель остаётся {self.model_badge}.")
+            self._say(f"{reason} Текущая модель остаётся {self.model_badge}.")
             return
         if candidate is None:
             LOG.warning("missing_key")
-            print(self.errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
+            self._say(self.errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
             return
         _close_provider(self.provider)
         self.provider = candidate
@@ -1058,9 +955,9 @@ class _ChatApp:
             extra={"profile": self.session.profile.profile_id, "model": self.model_badge},
         )
         suffix = " (сохранена по умолчанию)" if saved else ""
-        print(f"Модель переключена: {self.model_badge} · {self.model_name}{suffix}")
+        self._say(f"Модель переключена: {self.model_badge} · {self.model_name}{suffix}")
         if self.session.history_size:
-            print(
+            self._say(
                 "  Внимание: история текущего диалога будет передана новой модели (сбросить: /new)."
             )
 
@@ -1068,23 +965,23 @@ class _ChatApp:
         mode = arg.casefold()
         if not mode:
             state = "включены (on)" if self.view.show_thinking else "скрыты (off)"
-            print(
+            self._say(
                 f"Показ рассуждений в терминале: {state} "
                 "(не влияет на генерацию модели). Переключить: /think on или /think off"
             )
         elif mode in {"on", "вкл", "1", "true"}:
             self.view.show_thinking = True
             self._persist_setting("show_thinking", True)
-            print("Показ рассуждений в терминале: включён.")
+            self._say("Показ рассуждений в терминале: включён.")
         elif mode in {"off", "выкл", "0", "false"}:
             self.view.show_thinking = False
             self._persist_setting("show_thinking", False)
-            print(
+            self._say(
                 "Показ рассуждений в терминале: скрыт "
                 "(расход токенов на рассуждения задаётся настройкой модели)."
             )
         else:
-            print("Используйте /think on или /think off.")
+            self._say("Используйте /think on или /think off.")
 
     def _handle_settings(self) -> None:
         profile = self.session.profile
@@ -1096,40 +993,40 @@ class _ChatApp:
         think_state = "включён (on)" if self.view.show_thinking else "скрыт (off)"
         files_cap = self.session.capabilities.get("files")
         ws = getattr(files_cap, "workspace", None)
-        print(f"Настройки чата · Smith {__version__}")
-        print(f"  Модель:        {model_note}  (сменить: /model имя)")
-        print(f"  Рассуждения:   {think_state}  (переключить: /think on|off)")
+        self._say(f"Настройки чата · Smith {__version__}")
+        self._say(f"  Модель:        {model_note}  (сменить: /model имя)")
+        self._say(f"  Рассуждения:   {think_state}  (переключить: /think on|off)")
         if ws is not None:
-            print(f"  Рабочая папка: {ws.root}")
+            self._say(f"  Рабочая папка: {ws.root}")
         archive_state = (
             "включена" if (self.session.archive and self.session.archive.enabled) else "отключена"
         )
-        print(f"  История:       {archive_state}")
-        print(f"  Журнал:        {active_log_path()}")
+        self._say(f"  История:       {archive_state}")
+        self._say(f"  Журнал:        {active_log_path()}")
         if not self.demo:
             try:
-                print(f"  Файл настроек: {profile_path(profile.profile_id) / 'settings.json'}")
+                self._say(f"  Файл настроек: {profile_path(profile.profile_id) / 'settings.json'}")
             except (OSError, MemoryErrorLocal):
                 pass
 
     def _handle_stats(self) -> None:
         profile = self.session.profile
-        print(self.stats.line(self.model_badge))
-        print(
+        self._say(self.stats.line(self.model_badge))
+        self._say(
             f"  Запросов: {self.stats.requests}  ·  инструментов: {self.stats.tools}"
             f"  ·  пары: {self.session.history_size}/{profile.limits.history_turns}"
         )
-        print(f"  Журнал: {active_log_path()}")
+        self._say(f"  Журнал: {active_log_path()}")
         if self.cloud:
-            print(
+            self._say(
                 f"  Вход: {self.stats.incoming}  ·  выход: {self.stats.outgoing}"
                 f"  ·  с данными о расходе: {self.stats.measured}/{self.stats.requests}"
             )
-            print("  ctx — вход последнего запроса. * — неполные данные.")
+            self._say("  ctx — вход последнего запроса. * — неполные данные.")
             if self.stats.reasoning_chars or self.stats.reasoning_tokens:
                 chars = self.stats.reasoning_chars or "—"
                 tokens = self.stats.reasoning_tokens or "—"
-                print(f"  Рассуждения по данным API · символов: {chars} · токенов: {tokens}")
+                self._say(f"  Рассуждения по данным API · символов: {chars} · токенов: {tokens}")
 
     def _handle_compact(self) -> str:
         source = self.session.compact_source()
@@ -1178,20 +1075,24 @@ class _ChatApp:
             try:
                 self.session.reset()
             except (OSError, ValueError):
-                print(self.errors.get("memory_error", "Ошибка памяти."))
+                self._say(self.errors.get("memory_error", "Ошибка памяти."))
                 return "handled"
             self.view.web_approved_session = False
             self.stats = Stats()
+            if isinstance(self.view, Cockpit):
+                self.view.clear(session=True)
             LOG.info("chat_reset")
-            print("Новая сессия")
+            self._say("Новая сессия")
             return "handled"
         if cmd == "/clear":
-            if self.tty:
+            if isinstance(self.view, Cockpit):
+                self.view.clear()
+            elif self.tty:
                 clear()
             return "handled"
         if cmd == "/local" and self.cloud:
             _, report = diagnose(self.session.profile, self.session.last_local_usage)
-            print(safe(report))
+            self._say(safe(report))
             return "handled"
         if command.casefold() == "/model":
             self._handle_model(arg)
@@ -1205,7 +1106,7 @@ class _ChatApp:
         if cmd == "/tools":
             for spec in self.session.tools:
                 names = [k if p.required else k + "?" for k, p in spec.parameters.items()]
-                print(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
+                self._say(safe(f"  {spec.name}({', '.join(names)})  ·  {spec.description}"))
             return "handled"
         if cmd == "/stats":
             self._handle_stats()
@@ -1213,22 +1114,22 @@ class _ChatApp:
         if denied := self.session.rejected_command(line):
             if line.startswith("/"):
                 if command.casefold() != "/help":
-                    print(denied)
+                    self._say(denied)
                     close = difflib.get_close_matches(
                         command.casefold(), list(self.commands), n=3, cutoff=0.55
                     )
                     if close:
-                        print("  Возможно, имелось в виду: " + ", ".join(close))
+                        self._say("  Возможно, имелось в виду: " + ", ".join(close))
                         return "handled"
                 pad = max((len(name) for name in self.commands), default=8)
                 for name, desc in self.commands.items():
-                    print(f"  {name:<{pad}}  {desc}")
-                print(
+                    self._say(f"  {name:<{pad}}  {desc}")
+                self._say(
                     "  Alt+Enter — новая строка  ·  Ctrl+C — отмена (×2 — выход)"
                     "  ·  Ctrl+D — выход  ·  Tab — дополнение"
                 )
             else:
-                print(denied)
+                self._say(denied)
             return "handled"
         return None
 
@@ -1254,44 +1155,104 @@ class _ChatApp:
             if self.stats.measured == measured and result.steps:
                 self.stats.context = None
         if self.view.writing:
-            print()
+            self._say()
         if result.answer is None:
-            print(self.errors.get(result.status, self.errors.get("error", result.status)))
+            message = self.errors.get(result.status, self.errors.get("error", result.status))
+            if isinstance(self.view, Cockpit):
+                if result.status == "output_limit" and result.reasoning_chars:
+                    message += "\nЧасть лимита ушла на рассуждение модели."
+                if not result.tool_calls and result.status in {"invalid_response", "output_limit"}:
+                    message += "\nИнструменты не запускались."
+            self._say(message)
             if self.view.completed_mutations:
-                print(
+                self._say(
                     "  Внимание: до сбоя уже выполнены изменения: "
                     + ", ".join(self.view.completed_mutations)
                 )
             if self.session.checkpoint and result.status != "recovery_conflict":
                 archive = self.session.archive
                 if self.session.checkpoint.uncertain:
-                    print("  Результат записи неизвестен. Проверьте его вручную перед повтором.")
+                    self._say(
+                        "  Результат записи неизвестен. Проверьте его вручную перед повтором."
+                    )
                 elif archive and archive.enabled and archive.pending:
-                    print(f"  Для проверки и продолжения после перезапуска — /resume {archive.id}")
+                    self._say(
+                        f"  Для проверки и продолжения после перезапуска — /resume {archive.id}"
+                    )
         elif not self.view.writing:
             self.view.render_answer(result.answer)
         self._show_warning()
         if result.status == "ok":
             for cap in self.session.capabilities.values():
                 if notice := cap.notice():
-                    print(safe(notice))
+                    self._say(safe(notice))
         if self.demo and not self.tty and result.status != "ok":
             LOG.error("walkthrough_failed")
             return 1
         if self.demo and self.step < len(self.steps) and self.tty:
-            print(f"\n  Enter → {self.steps[self.step][0]}   ·   /exit")
+            self._say(f"\n  Enter → {self.steps[self.step][0]}   ·   /exit")
         if self.demo and self.step == len(self.steps):
             LOG.info("walkthrough_finished")
             if self.tty:
                 self.view.heading("\nПоказ завершён. Локальный чат открыт.")
                 if self.walkthrough and self.walkthrough.hints:
-                    print("  " + self.walkthrough.hints[0] + " Выход — /exit.")
+                    self._say("  " + self.walkthrough.hints[0] + " Выход — /exit.")
             self.demo = False
             if not self.tty:
                 return 0
         if not self.tty and not self.demo:
-            print(self.stats.line(self.model_badge), flush=True)
+            self._say(self.stats.line(self.model_badge), flush=True)
         return None
+
+    def _dispatch(self, line: str, events: TaskEvents) -> int | None:
+        if not line and self.step < len(self.steps):
+            question, line = self.steps[self.step]
+            self.step += 1
+            self.view.heading(f"\n{self.step:02} / {len(self.steps):02}   {question}")
+            self._say(f"  › {line}")
+        if not line:
+            return None
+        parts = line.split(None, 1)
+        command = parts[0] if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if (ru_cmd := _ru_layout_command(line, self.commands)) is not None:
+            extra_exit = " (или Ctrl+D)" if ru_cmd == "/exit" else ""
+            self._say(f"Похоже, команда набрана в русской раскладке: введите {ru_cmd}{extra_exit}.")
+            return None
+        try:
+            if (
+                command.casefold() == "/compact"
+                and not arg
+                and self.session.profile.limits.history_chars
+            ):
+                self._say(safe(self._handle_compact()))
+                self._show_warning()
+                return None
+            local = self.session.local(line)
+        except OSError:
+            self._say(self.errors["memory_error"])
+            return None
+        except MemoryErrorLocal as exc:
+            self._say(str(exc))
+            return None
+        if local is not None:
+            if command.casefold() in {"/resume", "/private"}:
+                if isinstance(self.view, Cockpit):
+                    self.view.clear(session=True)
+                    archive = self.session.archive
+                    if command.casefold() == "/resume" and archive and archive.turns:
+                        self.view.last_answer = safe(archive.turns[-1].answer)
+                self.stats = Stats()
+                self.view.web_approved_session = False
+            self._say(safe(local))
+            self._show_warning()
+            return None
+        action = self._handle_builtin(line, command, arg)
+        if action == "exit":
+            return 0
+        if action == "handled":
+            return None
+        return self._run_turn(line, events)
 
     def run(self) -> int:
         fallback_note = ""
@@ -1337,22 +1298,17 @@ class _ChatApp:
                 return 1
             self.provider = remote
 
-        history = _build_history(
-            self.session.profile.profile_id,
-            persistent=self.tty and not self.demo and self.session.profile.sessions,
-            enabled=lambda: bool(self.session.archive and self.session.archive.enabled),
-        )
         prompt = (
             _make_prompt(
                 self.commands,
                 cloud=self.cloud,
                 presets=self.presets,
-                history=history,
+                history=self.history,
                 status_line=lambda: self.stats.fragments(
                     self.model_badge, self.session.context_fill_ratio()
                 ),
             )
-            if self.tty
+            if self.tty and isinstance(self.view, _ChatView)
             else None
         )
         events = self.view.task_events(lambda: self.stats)
@@ -1362,7 +1318,16 @@ class _ChatApp:
         )
         self._print_banner()
         if fallback_note:
-            print(fallback_note)
+            self._say(fallback_note)
+        if isinstance(self.view, Cockpit):
+            try:
+                return self.view.run(
+                    lambda line: self._dispatch(line, events),
+                    demo=self.demo,
+                    close=lambda: _close_provider(self.provider),
+                )
+            finally:
+                LOG.info("chat_finished")
         last_ctrl_c = 0.0
         try:
             while True:
@@ -1382,53 +1347,7 @@ class _ChatApp:
                     print("Нажмите Ctrl+C ещё раз для выхода (или /exit).")
                     continue
                 last_ctrl_c = 0.0
-                if not line and self.step < len(self.steps):
-                    question, line = self.steps[self.step]
-                    self.step += 1
-                    self.view.heading(f"\n{self.step:02} / {len(self.steps):02}   {question}")
-                    print(f"  › {line}")
-                if not line:
-                    continue
-                parts = line.split(None, 1)
-                command = parts[0] if parts else ""
-                arg = parts[1].strip() if len(parts) > 1 else ""
-                if (ru_cmd := _ru_layout_command(line, self.commands)) is not None:
-                    extra_exit = " (или Ctrl+D)" if ru_cmd == "/exit" else ""
-                    print(
-                        "Похоже, команда набрана в русской раскладке: "
-                        f"введите {ru_cmd}{extra_exit}."
-                    )
-                    continue
-                try:
-                    if (
-                        command.casefold() == "/compact"
-                        and not arg
-                        and self.session.profile.limits.history_chars
-                    ):
-                        print(safe(self._handle_compact()))
-                        self._show_warning()
-                        continue
-                    local = self.session.local(line)
-                except OSError:
-                    print(self.errors["memory_error"])
-                    continue
-                except MemoryErrorLocal as exc:
-                    print(str(exc))
-                    continue
-                if local is not None:
-                    if command.casefold() in {"/resume", "/private"}:
-                        self.stats = Stats()
-                        self.view.web_approved_session = False
-                    print(safe(local))
-                    self._show_warning()
-                    continue
-                action = self._handle_builtin(line, command, arg)
-                if action == "exit":
-                    break
-                if action == "handled":
-                    continue
-                done = self._run_turn(line, events)
-                if done is not None:
+                if (done := self._dispatch(line, events)) is not None:
                     return done
         finally:
             self.view.clear_wait()
@@ -1442,6 +1361,9 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
 
     presets = _cloud_presets()
     parser = Parser(prog="smith chat", allow_abbrev=False)
+    parser.add_argument(
+        "--classic", action="store_true", help="линейный чат без полноэкранного режима"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     mode.add_argument("--demo", action="store_true", help="локальный показ без сети и LLM")
@@ -1503,6 +1425,7 @@ def chat_main(argv: Sequence[str], errors: dict[str, str]) -> int:
             demo=args.demo,
             show_thinking=bool(saved.get("show_thinking", True)),
             explicit_model=bool(args.model),
+            classic=args.classic,
         )
 
 
@@ -1513,6 +1436,7 @@ def chat_loop(
     demo: bool = False,
     show_thinking: bool = True,
     explicit_model: bool = False,
+    classic: bool = False,
 ) -> int:
     return _ChatApp(
         session,
@@ -1520,4 +1444,5 @@ def chat_loop(
         demo=demo,
         show_thinking=show_thinking,
         explicit_model=explicit_model,
+        classic=classic,
     ).run()

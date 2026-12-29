@@ -76,7 +76,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def _tty_approve(call: ToolCall) -> bool | Deny:
-    from .chat import format_approval_preview
+    from .ui.modals import format_approval_preview
 
     full = False
     while True:
@@ -119,6 +119,7 @@ def execute(argv: Sequence[str], *, default_cloud: bool = False) -> Result:
     parser.add_argument(
         "--workspace", type=Path, default=None, help="рабочая папка для files/tables"
     )
+    parser.add_argument("--classic", action="store_true", help="линейный терминальный чат")
     parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
     try:
         args = parser.parse_args(argv)
@@ -232,7 +233,7 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
 
 
 _CHAT_VALUE_FLAGS = frozenset({"--model", "--workspace", "--profile"})
-_CHAT_BOOL_FLAGS = frozenset({"--demo"})
+_CHAT_BOOL_FLAGS = frozenset({"--demo", "--classic"})
 
 
 def _is_chat_invocation(argv: Sequence[str]) -> tuple[bool, Sequence[str]]:

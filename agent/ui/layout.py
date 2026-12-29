@@ -1,0 +1,707 @@
+"""Cockpit Split. Only the prompt-toolkit event loop owns keyboard input."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import time
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.completion import ThreadedCompleter
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import History
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import (
+    BufferControl,
+    ConditionalContainer,
+    Dimension,
+    Float,
+    FloatContainer,
+    FormattedTextControl,
+    HSplit,
+    Layout,
+    VSplit,
+    Window,
+)
+from prompt_toolkit.layout.controls import UIContent, UIControl
+from prompt_toolkit.layout.menus import CompletionsMenu
+from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+from prompt_toolkit.output import ColorDepth, Output
+from prompt_toolkit.utils import get_cwidth
+from prompt_toolkit.widgets import Frame
+
+from ..config import load_models
+from ..guard import Deny
+from ..harness import Session
+from ..markdown import render_markdown
+from ..observability import LOG, safe
+from ..storage import MemoryErrorLocal
+from ..tools import ToolCall
+from . import theme
+from .completer import SmithCompleter
+from .modals import Dialog, picker
+from .state import (
+    AssistantItem,
+    CockpitState,
+    Inspector,
+    NoticeItem,
+    ThinkingItem,
+    ToolGroupItem,
+    UserItem,
+)
+
+
+def _lines(text: FormattedText, width: int) -> list[FormattedText]:
+    """Wrap even long unbroken diff lines by cells, without losing whitespace."""
+    lines = [FormattedText()]
+    column = 0
+    for style, value, *_ in text:
+        value = value.expandtabs(4)
+        start = 0
+        for i, c in enumerate(value):
+            size = get_cwidth(c)
+            if c == "\n" or column + size > width:
+                if i > start:
+                    lines[-1].append((style, value[start:i]))
+                start = i + int(c == "\n")
+                lines.append(FormattedText())
+                column = 0
+            if c != "\n":
+                column += size
+        if start < len(value):
+            lines[-1].append((style, value[start:]))
+    return lines
+
+
+def _tool_group(item: ToolGroupItem, width: int, expanded: bool) -> FormattedText:
+    mark = "▾" if expanded else "▸"
+    total = sum(s.ms for s in item.steps)
+    title = f" {mark} Выполнено шагов: {len(item.steps)} ({total:.0f} ms)"
+    out = FormattedText([("class:step", theme.clip(title, width).ljust(width))])
+    if not expanded:
+        return out
+    for step in item.steps:
+        timing = f"  {step.ms:.0f} ms"
+        label = theme.clip(step.name, width - 7 - len(timing))
+        padding = " " * max(0, width - 6 - get_cwidth(label) - len(timing))
+        out.extend(
+            [
+                ("class:rule", "\n│  "),
+                ("class:negative", "✗ ") if step.error else ("class:positive", "✓ "),
+                ("", label),
+                ("class:meta", timing),
+                ("class:rule", padding + "│"),
+            ]
+        )
+    if item.plan and not item.outcomes:
+        out.append(("class:meta", "\n│  План · " + " → ".join(item.plan)))
+    for name, status in zip(item.plan, item.outcomes, strict=False):
+        if status in {"skipped", "unconfirmed"}:
+            desc = "пропущен" if status == "skipped" else "не подтверждён"
+            out.append(("class:warning", f"\n│  · {name} · {desc}"))
+    out.append(("class:rule", "\n╰" + "─" * max(0, width - 2) + "╯"))
+    return out
+
+
+def _feed(state: CockpitState, width: int) -> FormattedText:
+    out = FormattedText()
+    for item in state.items:
+        if out:
+            out.append(("", "\n\n"))
+        if isinstance(item, UserItem):
+            out.extend([("class:accent", "❯ "), ("", item.text)])
+        elif isinstance(item, AssistantItem):
+            out.extend(render_markdown(item.text, width=max(8, width)))
+        elif isinstance(item, NoticeItem):
+            out.append(("class:meta", item.text))
+        elif isinstance(item, ThinkingItem):
+            mark = "▾" if state.show_thinking else "▸"
+            out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · Ctrl+O"))
+            if state.show_thinking:
+                out.append(("class:meta italic", "\n" + item.text))
+        elif isinstance(item, ToolGroupItem):
+            out.extend(_tool_group(item, width, state.show_steps))
+    return out
+
+
+class Viewport(UIControl):
+    def __init__(self, state: Cockpit, *, modal: bool = False) -> None:
+        self.state = state
+        self.modal = modal
+        self.offset = 0
+        self.page = 1
+        self._key: tuple[object, ...] = ()
+        self._lines: list[FormattedText] = []
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        state = self.state
+        dialog = state.modal if self.modal else None
+        key = (
+            width,
+            state.items,
+            state.show_thinking,
+            state.show_steps,
+            dialog,
+            dialog.full if dialog else None,
+            dialog.index if dialog else None,
+        )
+        if key != self._key:
+            text = dialog.preview(width) if dialog else _feed(state, width)
+            self._lines = _lines(text, max(1, width))
+            self._key = key
+        rows = self._lines
+        self.page = max(1, height - 1)
+        limit = max(0, len(rows) - height)
+        self.offset = max(0, min(self.offset, limit))
+        start = self.offset if self.modal else limit - self.offset
+        if dialog and dialog.options:
+            start = min(limit, max(0, dialog.index - height // 2))
+        visible = rows[start : start + height]
+        return UIContent(get_line=lambda n: visible[n], line_count=len(visible), show_cursor=False)
+
+    def reset(self) -> None:
+        self._key = ()
+        self._lines = []
+        self.offset = 0
+
+    def scroll(self, amount: int) -> None:
+        self.offset += amount if self.modal else -amount
+        self.state.invalidate()
+
+    def mouse_handler(self, mouse_event: MouseEvent) -> None:
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            self.scroll(-3)
+        if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            self.scroll(3)
+
+
+def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) -> FormattedText:
+    out = FormattedText()
+    rule = "─" * width
+
+    def line(text: str = "", style: str = "") -> None:
+        if out:
+            out.append(("", "\n"))
+        out.append((style, theme.clip(text, width)))
+
+    def section(label: str) -> None:
+        if height >= 23:
+            line(rule, "class:rule")
+        if height >= 32:
+            line()
+        line(label, "class:accent")
+
+    line("ИНСПЕКТОР", "class:accent")
+    section("СЕССИЯ")
+    line("Модель  " + snapshot.model)
+    percent = int(snapshot.ratio * 100)
+    filled = min(10, percent // 10)
+    line(f"ctx {percent:>3}%  ", "class:meta")
+    out.extend(
+        [
+            ("class:warning" if percent >= 75 else "class:accent", "█" * filled),
+            ("class:rule", "░" * (10 - filled)),
+        ]
+    )
+    total = f"{snapshot.tokens:,}".replace(",", " ") if snapshot.tokens is not None else "—"
+    line(f"Токены  {total}")
+    line("Режим   " + snapshot.mode)
+    section("РАБОЧАЯ ПАПКА" + (f"  ({snapshot.root})" if snapshot.root else ""))
+    if not snapshot.files:
+        line("Пусто" if snapshot.root else "Отключено", "class:meta")
+    previous = ""
+    task_rows = max(1, min(5, height - 22))
+    # Reserve headings, task rows and capability badges on short screens.
+    fixed = 11 + 4 * int(height >= 23) + 4 * int(height >= 32)
+    budget = max(1, min(10, height - fixed - task_rows))
+    for path, folder in snapshot.files:
+        if budget <= 0:
+            break
+        parent, _, name = path.rpartition("/")
+        if parent and parent != previous and budget >= 2:
+            line("▾ " + parent + "/", "class:meta")
+            previous = parent
+            budget -= 1
+        if folder and previous == path:
+            continue
+        if folder:
+            previous = path
+        label = (
+            ("▾ " if folder else "  ") + ("  " if parent else "") + name + ("/" if folder else "")
+        )
+        line(theme.clip(label, width - 2))
+        if path in touched:
+            out.append(("class:accent", " ●"))
+        budget -= 1
+    section(f"ЗАДАЧИ  ({snapshot.count} открыто)")
+    if not snapshot.tasks:
+        line("Нет открытых задач", "class:meta")
+    for task in snapshot.tasks[:task_rows]:
+        high = "  [high" in task
+        label = task.replace("○ ", "[ ] ", 1).split("  [high", 1)[0]
+        line(theme.clip(label, width - (7 if high else 0)))
+        if high:
+            out.append(("class:warning", " [high]"))
+    section("ВОЗМОЖНОСТИ")
+    for i, name in enumerate(snapshot.capabilities):
+        out.extend([("class:positive", "\n● " if i % 2 == 0 else "  ● "), ("", name)])
+    return out
+
+
+class Cockpit(CockpitState):
+    def __init__(
+        self,
+        session: Session,
+        commands: dict[str, str],
+        *,
+        show_thinking: bool = True,
+        history: History | None = None,
+        input: Input | None = None,
+        output: Output | None = None,
+    ) -> None:
+        super().__init__(session, show_thinking)
+        self.modal: Dialog | None = None
+        self._answer = ""
+        self._timer: asyncio.TimerHandle | None = None
+        self.pending: deque[str] = deque()
+        self.busy = False
+        self.exiting = False
+        self.last_interrupt = 0.0
+        self.handler: Callable[[str], int | None] = lambda line: None
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smith-ui")
+        self.feed = Viewport(self)
+        self.preview = Viewport(self, modal=True)
+        self.commands = commands
+        self.commands["/copy"] = "скопировать последний ответ"
+        models = {
+            k: v.model.name
+            for k, v in load_models().items()
+            if v.provider != "demo" and session.profile.provider != "demo"
+        }
+        self.buffer = Buffer(
+            history=history,
+            multiline=True,
+            complete_while_typing=True,
+            completer=ThreadedCompleter(SmithCompleter(commands, self.workspace, models)),
+        )
+        self.editor = Window(
+            BufferControl(buffer=self.buffer),
+            height=Dimension(min=1, max=5),
+            dont_extend_height=True,
+            wrap_lines=True,
+        )
+        self.app: Application[int] = Application(
+            layout=Layout(self._layout(), focused_element=self.editor),
+            key_bindings=self._keys(),
+            full_screen=True,
+            mouse_support=True,
+            style=theme.style(),
+            input=input,
+            output=output,
+            color_depth=ColorDepth.DEPTH_1_BIT if theme.no_color() else None,
+            include_default_pygments_style=False,
+            min_redraw_interval=0.03,
+            refresh_interval=0.4,
+        )
+        self.invalidate = self.app.invalidate
+
+    @property
+    def width(self) -> int:
+        return self.app.output.get_size().columns
+
+    @property
+    def panel_width(self) -> int:
+        return round(self.width * 0.28) if self.panel and self.width >= 96 else 0
+
+    def _header(self) -> FormattedText:
+        width = self.width - self.panel_width - 3
+        info = self.inspector
+        hint = "[Ctrl+B панель]" if self.width >= 96 else ""
+        root = f"  ·  ~/{info.root}" if info.root else ""
+        body = theme.clip(f"Agent Smith  ·  {info.model}{root}", width - len(hint) - 3)
+        gap = " " * max(1, width - get_cwidth(body) - len(hint) - 2)
+        return FormattedText([("class:accent", "◆ "), ("bold", body), ("class:meta", gap + hint)])
+
+    def _footer(self) -> str:
+        if self.modal:
+            return " PgUp/PgDn прокрутка · Esc отмена"
+        if self.cancelled.is_set() and self.busy:
+            return " Отмена…  ·  ожидаю завершения текущего обращения"
+        if self.started:
+            queue = f"  ·  в очереди {len(self.pending)}" if self.pending else ""
+            return (
+                f" ◆ Модель · {time.monotonic() - self.started:.1f} с  ·  "
+                f"получено {self.stream_chars} симв.  ·  Ctrl+C отмена{queue}"
+            )
+        if self.busy:
+            queue = f"  ·  в очереди {len(self.pending)}" if self.pending else ""
+            return " ◆ Выполняю…  ·  Ctrl+C отмена" + queue
+        if self.width < 96:
+            return " Enter отправить · Alt+Enter ↵ · / · @ · Ctrl+C×2 выход"
+        action = "скрыть" if self.panel_width else "показать"
+        if self.width < 125:
+            return " Enter отправить · Alt+Enter ↵ · / · @ · ^B панель · ^O мысли · ^T шаги · ^C×2"
+        return (
+            " Enter отправить · Alt+Enter перенос · / команды · @ файлы · "
+            f"Ctrl+B {action} панель · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
+        )
+
+    def _layout(self) -> HSplit:
+        def rule() -> Window:
+            return Window(height=1, char="─", style="class:rule")
+
+        def inspector() -> FormattedText:
+            return _inspector(
+                self.inspector,
+                self.panel_width - 3,
+                self.app.output.get_size().rows - 2,
+                self.touched,
+            )
+
+        active = Condition(lambda: self.modal is not None)
+        prompt = Frame(
+            VSplit(
+                [Window(FormattedTextControl("❯ "), width=2, style="class:accent"), self.editor]
+            ),
+            style="class:input",
+        )
+        menu = CompletionsMenu(max_height=6, extra_filter=~active)
+        transcript = FloatContainer(
+            content=Window(self.feed, always_hide_cursor=True),
+            floats=[Float(bottom=0, xcursor=True, attach_to_window=self.editor, content=menu)],
+        )
+        left = HSplit(
+            [Window(FormattedTextControl(self._header), height=1), rule(), transcript, prompt]
+        )
+        right = ConditionalContainer(
+            VSplit(
+                [
+                    Window(width=1, char="│", style="class:rule"),
+                    Window(width=1),
+                    Window(
+                        FormattedTextControl(inspector), width=lambda: max(1, self.panel_width - 3)
+                    ),
+                    Window(width=1),
+                ]
+            ),
+            Condition(lambda: bool(self.panel_width)),
+        )
+        center = VSplit([Window(width=1), left, Window(width=1), right])
+        overlay = Frame(
+            HSplit(
+                [
+                    Window(self.preview, always_hide_cursor=True),
+                    rule(),
+                    Window(
+                        FormattedTextControl(lambda: self.modal.warning if self.modal else ""),
+                        height=1,
+                        style="class:warning",
+                    ),
+                    Window(
+                        FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
+                        height=1,
+                        style="class:accent",
+                    ),
+                ]
+            ),
+            title=lambda: self.modal.title if self.modal else "",
+        )
+        body = FloatContainer(
+            content=center,
+            floats=[
+                Float(
+                    content=ConditionalContainer(overlay, active),
+                    width=lambda: max(1, min(96, self.width - 4)),
+                    height=lambda: max(1, min(24, self.app.output.get_size().rows - 5)),
+                    z_index=100,
+                )
+            ],
+        )
+        return HSplit(
+            [body, rule(), Window(FormattedTextControl(self._footer), height=1, style="class:meta")]
+        )
+
+    def ask(self, dialog: Dialog) -> bool | Deny | str | None:
+        self.check_cancel()
+        self.preview.offset = 0
+        self.modal = dialog
+        self.invalidate()
+        while not dialog.done.wait(0.1):
+            self.check_cancel()
+        self.check_cancel()
+        return dialog.result
+
+    def approve(self, call: ToolCall) -> bool | Deny:
+        self.check_cancel()
+        web = call.name in {"web_search", "web_extract"}
+        if web and self.web_approved_session:
+            return True
+        result = self.ask(
+            Dialog("Разрешить веб-вызов?" if web else "Разрешить действие?", call=call)
+        )
+        if web and result == "session":
+            self.web_approved_session = True
+            self.notice("Веб разрешён до /new или /private.")
+            return True
+        return result if isinstance(result, (bool, Deny)) else Deny()
+
+    def _copy(self) -> None:
+        last = self.last_answer
+        if not last:
+            self.notice("Пока нет ответа для копирования.")
+            return
+        self.app.clipboard.set_text(last)
+        clipboard = (
+            ["wl-copy"]
+            if os.environ.get("WAYLAND_DISPLAY")
+            else ["xclip", "-selection", "clipboard"]
+            if os.environ.get("DISPLAY")
+            else ["pbcopy"]
+        )
+        binary = shutil.which(clipboard[0])
+        if binary:
+            try:
+                subprocess.run(
+                    [binary, *clipboard[1:]],
+                    input=last.encode(),
+                    check=True,
+                    timeout=2,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.notice("Последний ответ скопирован.")
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.notice("Системный буфер недоступен. Вставка в Smith — Ctrl+Y.")
+
+    def _work(self, line: str) -> int | None:
+        try:
+            self.check_cancel()
+            self.items = self.items[-200:]
+            command = line.casefold()
+            if command == "/copy":
+                self._copy()
+                return None
+            if command in {"/model", "/resume", "/skills"}:
+                dialog = picker(self.session, command)
+                if dialog:
+                    result = self.ask(dialog)
+                    if not isinstance(result, str):
+                        return None
+                    line = result
+            self.check_cancel()
+            if line:
+                self.append(UserItem(safe(line)))
+            return self.handler(line)
+        except KeyboardInterrupt:
+            self.notice("Отменено.")
+        except (OSError, MemoryErrorLocal):
+            self.notice("Не удалось прочитать локальные данные.")
+        except Exception as exc:
+            LOG.error("cockpit_failed", extra={"exc_type": type(exc).__name__})
+            self.notice("Ошибка интерфейса. Проверьте журнал Smith.")
+        finally:
+            self.clear_wait()
+            self.refresh()
+        return None
+
+    async def _execute(self, line: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            while True:
+                # The previous command might have switched to /private or /new.
+                if line and line.casefold() != "/exit":
+                    self.buffer.history.append_string(line)
+                code = await loop.run_in_executor(self.executor, self._work, line)
+                if self.exiting or code is not None or not self.pending:
+                    break
+                line = self.pending.popleft()
+                if line.casefold() == "/exit":
+                    code = 0
+                    break
+                self.feed.offset = 0
+        finally:
+            self.busy = False
+            self.modal = None
+            self.preview.reset()
+            self.invalidate()
+        if self.exiting or code is not None:
+            self.app.exit(result=code or 0)
+
+    def submit(self, line: str) -> None:
+        if self.busy:
+            if line and not self.cancelled.is_set():
+                self.pending.append(line)
+            return
+        if line.casefold() == "/exit":
+            self.app.exit(result=0)
+            return
+        self.cancelled.clear()
+        self.last_interrupt = 0
+        self.feed.offset = 0
+        self.busy = True
+        self.app.create_background_task(self._execute(line))
+
+    def _interrupt(self, exit_now: bool = False) -> None:
+        now = time.monotonic()
+        quit_requested = exit_now or now - self.last_interrupt <= 3
+        self.last_interrupt = now
+        self.buffer.reset()
+        self.pending.clear()
+        self._answer = ""
+        if self.busy:
+            self.exiting = quit_requested
+            self.cancelled.set()
+            if self.modal:
+                self.modal.done.set()
+                self.modal = None
+        elif quit_requested:
+            self.app.exit(result=0)
+        else:
+            self.notice("Нажмите Ctrl+C ещё раз для выхода.")
+
+    def _choose(self, dialog: Dialog, key: str) -> None:
+        if self.modal is not dialog:
+            return
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if dialog.call:
+            # Don't mistake the leading д in a word or typo such as "дв" for consent.
+            if key == "enter" and self._answer:
+                key = self._answer
+            elif key not in {"escape", "paste"} and (
+                self._answer or key.casefold() in {"д", "y", "с", "s"}
+            ):
+                self._answer = (self._answer + key)[:12]
+                self._timer = asyncio.get_running_loop().call_later(
+                    0.25, self._choose, dialog, "enter"
+                )
+                return
+            self._answer = ""
+        if dialog.key(key):
+            self.modal = None
+            self.preview.reset()
+            dialog.done.set()
+        elif dialog.full:
+            self.preview.offset = 0
+        self.invalidate()
+
+    def _keys(self) -> KeyBindings:
+        keys = KeyBindings()
+        active = Condition(lambda: self.modal is not None)
+
+        @keys.add("c-c")
+        @keys.add("<sigint>")
+        def cancel(event: KeyPressEvent) -> None:
+            self._interrupt()
+
+        @keys.add("c-d")
+        def leave(event: KeyPressEvent) -> None:
+            self._interrupt(True)
+
+        @keys.add("pageup")
+        @keys.add("pagedown")
+        def scroll(event: KeyPressEvent) -> None:
+            target = self.preview if self.modal else self.feed
+            target.scroll(target.page * (-1 if event.key_sequence[0].key == Keys.PageUp else 1))
+
+        @keys.add("c-b", filter=~active)
+        @keys.add("c-o", filter=~active)
+        @keys.add("c-t", filter=~active)
+        def toggle(event: KeyPressEvent) -> None:
+            key = event.key_sequence[0].key
+            if key == Keys.ControlB:
+                self.panel = not self.panel
+            elif key == Keys.ControlO:
+                self.show_thinking = not self.show_thinking
+            else:
+                self.show_steps = not self.show_steps
+
+        @keys.add(Keys.Any, filter=active)
+        @keys.add("enter", filter=active)
+        @keys.add("up", filter=active)
+        @keys.add("down", filter=active)
+        @keys.add("escape", filter=active, eager=True)
+        @keys.add(Keys.BracketedPaste, filter=active)
+        def choose(event: KeyPressEvent) -> None:
+            dialog = self.modal
+            if dialog is None:
+                return
+            key = event.key_sequence[0].key
+            names: dict[Keys | str, str] = {
+                Keys.ControlM: "enter",
+                Keys.Up: "up",
+                Keys.Down: "down",
+                Keys.Escape: "escape",
+                Keys.BracketedPaste: "paste",
+            }
+            self._choose(dialog, names.get(key, event.data or "unknown"))
+
+        @keys.add("escape", "enter", filter=~active)
+        def newline(event: KeyPressEvent) -> None:
+            self.buffer.insert_text("\n")
+
+        @keys.add("escape", filter=~active)
+        def dismiss(event: KeyPressEvent) -> None:
+            self.buffer.cancel_completion()
+
+        @keys.add(
+            "down", filter=~active & Condition(lambda: self.buffer.complete_state is not None)
+        )
+        @keys.add("tab", filter=~active)
+        def complete(event: KeyPressEvent) -> None:
+            if self.buffer.complete_state:
+                self.buffer.complete_next()
+            else:
+                self.buffer.start_completion(select_first=True)
+
+        @keys.add("up", filter=~active & Condition(lambda: self.buffer.complete_state is not None))
+        def previous(event: KeyPressEvent) -> None:
+            self.buffer.complete_previous()
+
+        @keys.add("enter", filter=~active)
+        def enter(event: KeyPressEvent) -> None:
+            completion = self.buffer.complete_state
+            if completion and completion.current_completion:
+                self.buffer.complete_state = None
+                return
+            line = self.buffer.text.strip()
+            self.buffer.reset()
+            self.submit(line)
+
+        return keys
+
+    def run(
+        self,
+        handler: Callable[[str], int | None],
+        *,
+        demo: bool = False,
+        close: Callable[[], None] | None = None,
+    ) -> int:
+        self.handler = handler
+        LOG.info("cockpit_started")
+        try:
+            self.refresh()
+            return self.app.run(pre_run=(lambda: self.submit("")) if demo else None)
+        finally:
+            self.cancelled.set()
+            if self.modal:
+                self.modal.done.set()
+            if self._timer:
+                self._timer.cancel()
+            if close:
+                self.executor.submit(close)
+            self.executor.shutdown(wait=True)
+            LOG.info("cockpit_finished")

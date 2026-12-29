@@ -378,7 +378,7 @@ class ChatTests(unittest.TestCase):
                 ),
                 redirect_stdout(out),
             ):
-                self.assertEqual(chat_loop(session, {}), 0)
+                self.assertEqual(chat_loop(session, {}, classic=True), 0)
             text = out.getvalue()
             self.assertNotIn("Ошибка хука", text)
             self.assertIn("12", text)
@@ -438,7 +438,7 @@ class ChatTests(unittest.TestCase):
                 open_session(load_profile(DEFAULT_PROFILE), chat=True) as session,
                 patch("agent.chat._web_ready", return_value=True),
             ):
-                app = _ChatApp(session, {}, demo=False)
+                app = _ChatApp(session, {}, demo=False, classic=True)
                 out = io.StringIO()
                 with redirect_stdout(out):
                     app._print_banner()

@@ -1,0 +1,292 @@
+"""Exercise the real prompt-toolkit renderer and keyboard processor offline."""
+
+import asyncio
+import os
+import threading
+import unittest
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from prompt_toolkit.completion import CompleteEvent
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.document import Document
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import ColorDepth, DummyOutput
+
+from agent.chat import COMMANDS, Stats, _ChatApp
+from agent.cli import _ERRORS, _is_chat_invocation
+from agent.config import load_profile
+from agent.guard import Deny
+from agent.providers import EmptyCompletion, ModelResponse, Turn
+from agent.runtime import open_session
+from agent.tools import ToolCall
+from agent.ui.completer import SmithCompleter
+from agent.ui.layout import Cockpit
+from agent.ui.state import AssistantItem
+
+
+class Terminal(DummyOutput):
+    width = 140
+
+    def get_size(self) -> Size:
+        return Size(rows=30, columns=self.width)
+
+
+class CockpitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        base = Path(self.enterContext(TemporaryDirectory()))
+        self.root = base / "work"
+        self.root.mkdir()
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {"HOME": str(base), "AGENT_HOME": str(base / "state"), "NO_COLOR": "1"},
+                clear=True,
+            )
+        )
+        profile = replace(load_profile(), workspace=self.root)
+        self.session = self.enterContext(open_session(profile, chat=True))
+        self.pipe = self.enterContext(create_pipe_input())
+        self.term = Terminal()
+        self.ui = Cockpit(self.session, dict(COMMANDS), input=self.pipe, output=self.term)
+        self.addCleanup(self.ui.executor.shutdown)
+        self.lines: list[str] = []
+
+        def process(line: str) -> None:
+            self.lines.append(line)
+
+        self.ui.handler = process
+
+    async def asyncSetUp(self) -> None:
+        self.running = asyncio.create_task(self.ui.app.run_async(set_exception_handler=False))
+        await self.wait_for(lambda: self.ui.app.is_running and "Agent Smith" in self.screen())
+
+    async def asyncTearDown(self) -> None:
+        self.ui.cancelled.set()
+        if self.ui.modal:
+            self.ui.modal.done.set()
+        if self.ui.app.is_running:
+            self.ui.app.exit(result=0)
+        await asyncio.wait_for(self.running, timeout=3)
+
+    def screen(self) -> str:
+        screen = self.ui.app.renderer.last_rendered_screen
+        if not screen:
+            return ""
+        return "\n".join(
+            "".join(row[i].char for i in sorted(row))
+            for _, row in sorted(screen.data_buffer.items())
+        )
+
+    async def wait_for(self, predicate: Callable[[], bool]) -> None:
+        async with asyncio.timeout(4):
+            while not predicate():
+                if self.running.done():
+                    self.fail(f"Unexpected exit: {self.running.result()}")
+                await asyncio.sleep(0.01)
+
+    async def test_responsive_panel_folds_no_color_scroll_and_multiline(self) -> None:
+        self.assertEqual(self.ui.app.color_depth, ColorDepth.DEPTH_1_BIT)
+        self.assertIn("ИНСПЕКТОР", self.screen())
+        for width, expected in ((60, 0), (95, 0), (96, 27), (100, 28), (140, 39)):
+            self.term.width = width
+            self.ui.invalidate()
+            await self.wait_for(lambda: ("ИНСПЕКТОР" in self.screen()) == bool(self.ui.panel_width))
+            self.assertEqual(self.ui.panel_width, expected)
+        self.ui.emit_reasoning("контроль мысли")
+        self.ui.show_tool(ToolCall("calculate", {}), 27, False)
+        await self.wait_for(
+            lambda: "calculate" in self.screen() and "контроль мысли" in self.screen()
+        )
+        self.pipe.send_text("\x02\x0f\x14")
+        await self.wait_for(
+            lambda: all(
+                s not in self.screen() for s in ("ИНСПЕКТОР", "контроль мысли", "calculate")
+            )
+        )
+        self.assertIn("Выполнено шагов", self.screen())
+        self.pipe.send_text("\x02\x0f\x14")
+        await self.wait_for(lambda: "ИНСПЕКТОР" in self.screen() and "calculate" in self.screen())
+        self.ui.notice("\n".join(f"строка-{n}" for n in range(60)))
+        await self.wait_for(lambda: "строка-59" in self.screen())
+        self.pipe.send_text("\x1b[5~")
+        await self.wait_for(lambda: "строка-59" not in self.screen())
+        self.pipe.send_text("строка\x1b\rещё\r")
+        await self.wait_for(lambda: bool(self.lines))
+        self.assertEqual(self.lines, ["строка\nещё"])
+
+    async def test_completions_only_expose_allowed_workspace_metadata(self) -> None:
+        data = self.root / "data"
+        data.mkdir()
+        for name in (".env", ".env.test", "private.key", "file.PEM", "report.csv", "other.txt"):
+            (data / name).write_text("test")
+        (self.root / "link").symlink_to(data)
+        (data / "testlink").symlink_to(data / "report.csv")
+        (data / "second").hardlink_to(data / "other.txt")
+        completer = SmithCompleter(
+            {**COMMANDS, "/task": "задачи"}, self.ui.workspace, {"gemini": "Gemini"}
+        )
+
+        def results(text: str) -> list[str]:
+            return [c.text for c in completer.get_completions(Document(text), CompleteEvent())]
+
+        self.assertEqual(results("/mo"), ["/model"])
+        self.assertEqual(results("привет /mo"), [])
+        self.assertEqual(results("/task do"), ["done"])
+        self.assertEqual(results("/model g"), ["gemini"])
+        self.assertEqual(results("смотри @data/"), ["data/report.csv"])
+        for blocked in ("../", "/", "data/../", "data/.", "link/", "data/private.key"):
+            self.assertEqual(results("@" + blocked), [])
+        self.pipe.send_text("прочти @da")
+        await self.wait_for(lambda: "data/report.csv" in self.screen() and "4 Б" in self.screen())
+        self.pipe.send_text("\x15/mo")
+        await self.wait_for(lambda: "/model" in self.screen())
+        self.pipe.send_text("\t\r")
+        await self.wait_for(lambda: self.ui.buffer.text == "/model")
+        self.assertFalse(self.lines)
+
+    async def test_diff_hotkeys_full_text_reprompt_and_cancel(self) -> None:
+        answers: list[bool | Deny] = []
+        call = ToolCall(
+            "file_patch", dict(path="file.md", old_text="было", new_text="новое\n" * 15 + "конец")
+        )
+
+        def handler(line: str) -> None:
+            answers.append(self.ui.approve(call))
+
+        self.ui.handler = handler
+        for key in ("y", "д", "n", "н", "\r"):
+            self.pipe.send_text("patch\r")
+            await self.wait_for(lambda: self.ui.modal is not None and "sha256:" in self.screen())
+            self.pipe.send_text("s")
+            await self.wait_for(lambda: "Ответ не распознан" in self.screen())
+            self.assertIn("- было", self.screen())
+            self.pipe.send_text("f")
+            await self.wait_for(lambda: "конец" in self.screen())
+            self.pipe.send_text(key)
+            await self.wait_for(lambda: not self.ui.busy and "Подтверждение" not in self.screen())
+        self.assertEqual(answers[:2], [True, True])
+        self.assertEqual(sum(isinstance(v, Deny) for v in answers), 3)
+        self.pipe.send_text("patch\r")
+        await self.wait_for(lambda: self.ui.modal is not None)
+        self.pipe.send_text("\x03")
+        await self.wait_for(lambda: not self.ui.busy)
+        self.assertEqual(len(answers), 5)
+
+    async def test_web_session_approval_and_reset(self) -> None:
+        answers: list[bool | Deny] = []
+
+        def handler(line: str) -> None:
+            for tool in ("web_search", "web_extract"):
+                answers.append(self.ui.approve(ToolCall(tool, {})))
+
+        self.ui.handler = handler
+        self.pipe.send_text("web\r")
+        await self.wait_for(lambda: "сессия" in self.screen())
+        self.pipe.send_text("дв\r")
+        await self.wait_for(lambda: "не распознан" in self.screen())
+        self.assertEqual(answers, [])
+        self.pipe.send_text("s")
+        await self.wait_for(lambda: len(answers) == 2 and not self.ui.busy)
+        self.assertEqual(answers, [True, True])
+        self.assertTrue(self.ui.web_approved_session)
+        self.ui.clear(session=True)
+        self.assertFalse(self.ui.web_approved_session)
+
+    def selected_option_visible(self) -> bool:
+        dialog = self.ui.modal
+        assert dialog is not None
+        return "❯ " + dialog.options[dialog.index][0][:10] in self.screen()
+
+    async def test_pickers_arrows_enter_escape_and_resume_id(self) -> None:
+        archive = self.session.archive
+        assert archive is not None
+        archive.save(Turn("вопрос", "ответ"))
+        for name in ("/model", "/skills", "/resume"):
+            self.pipe.send_text(name + "\r")
+            await self.wait_for(lambda: self.ui.modal is not None)
+            dialog = self.ui.modal
+            assert dialog is not None
+            next_choice = dialog.options[(dialog.index + 1) % len(dialog.options)][1]
+            self.pipe.send_text("\x1b[B")
+            await self.wait_for(self.selected_option_visible)
+            self.pipe.send_text("\r")
+            await self.wait_for(lambda: not self.ui.busy)
+            self.assertEqual(self.lines[-1], next_choice)
+        self.assertEqual(self.lines[-1], "/resume " + archive.id)
+        self.pipe.send_text("/model\r")
+        await self.wait_for(lambda: self.ui.modal is not None)
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: not self.ui.busy)
+        self.assertEqual(len(self.lines), 3)
+
+    async def test_worker_events_inspector_and_copy(self) -> None:
+        (self.root / "seen.csv").write_text("x")
+        self.session.local("/task add отчёт !high")
+        main_thread = threading.get_ident()
+        identities: list[int] = []
+        stats = Stats()
+        events = self.ui.task_events(lambda: stats)
+
+        def handler(line: str) -> None:
+            identities.append(threading.get_ident())
+            assert events.on_model_start and events.on_model_end
+            assert events.on_plan and events.on_plan_done and events.on_tool_done
+            events.on_model_start()
+            events.on_model_end({"prompt_tokens": 200, "completion_tokens": 21}, 0)
+            events.on_plan(("file_read", "task_list"))
+            events.on_tool_done(ToolCall("file_read", {"path": "seen.csv"}), 14, False)
+            events.on_tool_done(ToolCall("task_list", {}), 4, True)
+            events.on_plan_done(("done", "failed"))
+            self.ui.render_answer("**отчёт**")
+
+        self.ui.handler = handler
+        self.pipe.send_text("запуск\r")
+        await self.wait_for(lambda: "[high]" in self.screen() and "seen.csv ●" in self.screen())
+        self.assertNotEqual(identities, [main_thread])
+        self.assertIn("221", self.screen())
+        self.assertIn("✓ file_read", self.screen())
+        self.assertIn("✗ task_list", self.screen())
+        self.assertIn("18 ms", self.screen())
+        self.assertIsInstance(self.ui.items[-1], AssistantItem)
+        with patch("agent.ui.layout.shutil.which", return_value=None):
+            self.pipe.send_text("/copy\r")
+            await self.wait_for(lambda: "Ctrl+Y" in self.screen())
+        self.assertEqual(self.ui.app.clipboard.get_data().text, "**отчёт**")
+        self.assertEqual(len(identities), 1)
+
+    async def test_model_failures_report_zero_tools_and_reasoning_budget(self) -> None:
+        chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)
+        chat.view = self.ui
+        chat.tty = True
+        response = ModelResponse(None, {"completion_tokens": 1024}, "length", 3200)
+        model = Mock()
+        model.complete.side_effect = [
+            EmptyCompletion({"completion_tokens": 44}, 0),
+            response,
+            response,
+        ]
+        chat.provider = model
+        events = self.ui.task_events(lambda: chat.stats)
+        self.ui.handler = lambda line: chat._dispatch(line, events)
+        self.pipe.send_text("первый\r")
+        await self.wait_for(lambda: "Инструменты не запускались" in self.screen())
+        self.assertEqual(model.complete.call_count, 1)
+        self.pipe.send_text("второй\r")
+        await self.wait_for(lambda: "Часть лимита ушла на рассуждение" in self.screen())
+        self.assertEqual(model.complete.call_count, 3)
+        self.assertEqual(chat.stats.tools, 0)
+
+    async def test_tty_and_classic_dispatch(self) -> None:
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+        ):
+            self.assertEqual(_is_chat_invocation(["--classic"]), (True, ["--classic"]))
+            self.assertTrue(_is_chat_invocation([])[0])
+            self.assertFalse(_is_chat_invocation(["--json"])[0])
+        with patch("sys.stdin.isatty", return_value=False):
+            self.assertFalse(_is_chat_invocation([])[0])

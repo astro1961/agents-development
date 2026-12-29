@@ -517,7 +517,8 @@ class V2ChatUXTests(unittest.TestCase):
                 patch("agent.chat._build_provider", side_effect=fake_build),
                 open_session(_agent_profile(work), chat=True) as session,
             ):
-                app = _ChatApp(session, {}, demo=False)
+                app = _ChatApp(session, {}, demo=False, classic=True)
+                assert isinstance(app.view, _ChatView)
                 app.tty = True
                 picker = Mock()
                 picker.prompt.return_value = "2"

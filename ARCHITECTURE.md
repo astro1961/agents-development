@@ -28,8 +28,23 @@ flowchart TD
     Settings["settings.json · модель и /think (0600)"] --> Chat
     Settings --> CLI
     Config --> CLI
-    CLI -->|chat| Chat["chat._ChatApp + _ChatView"]
-    Chat --> Markdown["markdown.render_markdown"]
+    CLI -->|chat| Chat["chat._ChatApp"]
+    Chat -->|TTY| Split["ui.layout.Cockpit · Application"]
+    Chat -->|--classic или поток| Linear["chat._ChatView"]
+    Split --> State["ui.state · лента и инспектор"]
+    Split --> Complete["ui.completer.SmithCompleter"] --> Files
+    Split --> Modal["ui.modals · подтверждения и выбор"]
+    Linear -->|предпросмотр| Modal
+    State --> Tasks
+    State --> Files
+    Split -->|последовательный поток| Dispatch["chat._dispatch"]
+    Linear --> Dispatch
+    Dispatch --> Engine["core.run_task"]
+    Engine -->|TaskEvents| State
+    Split --> Markdown["markdown.render_markdown"]
+    Linear --> Markdown
+    Markdown --> Palette["ui.theme"]
+    Split --> Palette
     CLI --> Runtime["runtime.open_session"]
     Chat --> Runtime
     Runtime --> Session["harness.Session"]
@@ -50,7 +65,6 @@ flowchart TD
     Session -->|chat + sessions| Archive["conversation.Archive"] --> ProfileDir
     Session --> Guard["guard.PermissionGate + build_system_prompt"]
     Session --> Registry["tools.Registry"]
-    Chat --> Engine["core.run_task"]
     CLI --> Engine
     Engine --> Batch["batch.BatchTracker"]
     Batch --> Transcript
@@ -91,7 +105,9 @@ flowchart TD
 | `models.toml`, `agent.toml` | Реестр моделей (только транспорт и параметры генерации) и компактная единая конфигурация агента (инструкции, `toolsets`, `confirm_tools`, `limits`) |
 | `config.py` | Загрузка и строгая валидация `models.toml` и профиля агента (`read_builtin_text` для ресурсов пакета, `read_md` для пользовательских профилей), `apply_model()` с сохранением строгого `max_tokens`, `demo_profile()` |
 | `__main__.py`, `cli.py`, `bin/smith` | Точки входа `smith` (`cli.smith_main`: `agent.toml` + `settings.json`, общие `AGENT_ENV_DIR`/`AGENT_LOG_PATH`, многострочный pipe `read`, TTY-подтверждения, `--demo`) и `agent` (`cli.main`), авто-чат в TTY, `--model`, `--workspace`, `--profile`, `--json` |
-| `chat.py`, `markdown.py` | Терминальный чат (`_ChatView`, `_ChatApp`, `Stats`) — построчная стартовая подсказка, [план и итоги пакета](docs/adr/0018-batch-progress.md), настройки внутри чата (интерактивный `/model` по номеру/имени/подстроке, `/think on\|off`, `/settings` с сохранением в `settings.json`), выход по двойному `Ctrl+C`, автовыбор доступной модели при отсутствии ключа, отделённое поле ввода (`Alt+Enter`, `Tab`, приватная ротируемая `history.jsonl` `0600`), умный `/compact` с индикатором `ctx`, превью/diff при подтверждении (`PromptSession`, `полный`/`п`), живой прогресс ожидания/стриминга, буферизованный рендер Markdown поверх `safe()` (многострочные таблицы с автопереходом в карточки) |
+| `chat.py`, `markdown.py` | Диспетчер команд, провайдер, настройки, `Stats`, приватная история ввода, `/compact`, линейный `_ChatView` и общий рендер Markdown. Единая точка вызова `run_task` в обоих режимах |
+| `ui/layout.py`, `ui/state.py` | [Cockpit Split](docs/adr/0025-cockpit-split.md) на `prompt-toolkit`. Приложение, лента сообщений, группы шагов, снимок инспектора, переключатели, буфер, прокрутка и один фоновый поток с очередью |
+| `ui/completer.py`, `ui/modals.py`, `ui/theme.py` | Контекстные подсказки команд и путей из разрешённых метаданных, выбор стрелками, общий предпросмотр действий с diff и SHA-256, палитра и `NO_COLOR` |
 | `core.py`, `budget.py` | Простой синхронный ReAct-цикл прямо поверх `session.transcript`: атомарная резервация шагов/вызовов/токенов, очистка опциональных аргументов, возврат recoverable-ошибок (`InvalidArguments`, `RejectedArguments`, `ActionError`, неизвестный инструмент, отказ подтверждения, дубль вызова, `ToolFailure`) как `role: "tool"` (`error=True`), гарантия закрытия висящих `tool_calls` при прерывании, проверка схем и резерв пакета с шагом для ответа до мутаций, уникальные ID вызовов, контроль дедлайна после ответа, запрет действий при `final_only`, блок «Невыполненные изменения», автопереход в `final_only` (3 ошибки подряд, последний шаг, `context_limit`, `output_limit`), одна попытка исправления неверных ссылок в режиме без инструментов |
 | `batch.py` | ID вызовов в пределах диалога, ответы инструментов в ленте, статусы плана и завершение прерванного пакета. Прямой `/search` использует тот же порядок записи в ленту |
 | `checkpoint.py` | [Восстановление прерванного хода](docs/adr/0019-interrupted-writes.md). Отпечатки рабочей папки и операций, проверка записанных данных через `Workspace` и `Tasks`, сводка для архива. `Session` проверяет состояние до переключения чата, `run_task` проверяет его при продолжении и пропускает совпадающие записи |
@@ -131,6 +147,9 @@ flowchart TD
 
 #### Интерфейс и модель
 
+- `_ChatApp` выбирает Cockpit только при интерактивном вводе и выводе без `--classic`. Однократные вызовы и JSON обрабатывает CLI. Ввод и выбор в модальных окнах принадлежат `Application`. Фоновый поток передаёт снимки через `app.invalidate()`. На сбросе сессии очищаются метки файлов и веб-разрешение.
+- `ui.state` читает открытые задачи через `Tasks.listing`. Для дерева и `@` используется ограниченный `Workspace._walk_entries` с проверкой путей и ссылок. Отрисовка работает без запросов к диску. Содержимое ленты и параметры подтверждений не журналируются.
+
 - `core` завершает пакет с недоступным подтверждением записи до следующего ответа модели. Выполненные записи остаются в контрольной точке.
 - `guard.approval_answer` разбирает явный ответ, `chat` и `cli` повторяют приглашение при неизвестном вводе.
 - `cli.run_once` проверяет `ActionError` до обработки обычной строки, без обращения к провайдеру.
@@ -142,6 +161,8 @@ flowchart TD
 - `llm._ResponseInfo` собирает метаданные JSON и SSE до декодирования решения. При HTTP 200 с ошибкой `invalid_response` и `model_finished` используют один код.
 
 ## Проверка и сопровождение
+
+- [Тесты Cockpit](tests/test_ui_cockpit.py) выполняются в `make check` с `create_pipe_input` и `DummyOutput`. Ручная проверка в TTY — `smith --demo` и `smith --demo --classic`.
 
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).
 - `make eval` — 20 сквозных сценариев поведения ядра и политик.
