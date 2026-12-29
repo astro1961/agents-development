@@ -307,6 +307,7 @@ def _iter_sse_lines(
 class _ResponseInfo:
     """Only local codes and counters cross the transport logging boundary."""
 
+    stage: str = "send"
     code: str = "response_too_large"
     finish: str = "missing"
     has_content: bool = False
@@ -431,6 +432,7 @@ def read_stream(
     info: _ResponseInfo | None = None,
 ) -> ModelResponse:
     info = info or _ResponseInfo()
+    info.stage = "first_event"
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
     by_id: dict[str, int] = {}
@@ -443,6 +445,7 @@ def read_stream(
         for line in _iter_sse_lines(response, sock, deadline, 1048576):
             if not line.startswith(b"data:"):
                 continue
+            info.stage = "stream"
             raw = line[5:].strip()
             if raw == b"[DONE]":
                 done = True
@@ -635,6 +638,8 @@ class OpenAICompatibleProvider:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
+                status = 0
+                info.stage = "send"
                 cached: HTTPConnection | None = (
                     getattr(self._local, "conn", None) if attempt == 0 else None
                 )
@@ -659,6 +664,7 @@ class OpenAICompatibleProvider:
                 try:
                     try:
                         conn.request("POST", path, encoded, headers)
+                        info.stage = "headers"
                         _set_timeout(conn.sock, deadline)
                         response = conn.getresponse()
                     except (
@@ -673,16 +679,20 @@ class OpenAICompatibleProvider:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError from None
+                        info.stage = "send"
                         conn = transport(self.url.netloc, timeout=remaining)
                         conn.request("POST", path, encoded, headers)
+                        info.stage = "headers"
                         _set_timeout(conn.sock, deadline)
                         response = conn.getresponse()
                     status = response.status
+                    info.stage = "http"
                     if status in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
                         delay = _retry_delay(response, attempt)
                         if deadline - time.monotonic() > delay + 0.5:
                             LOG.warning("model_retry", extra={"status": status})
                             conn.close()
+                            info.stage = "backoff"
                             time.sleep(delay)
                             continue
                     if self.ollama and status == 404:
@@ -712,6 +722,7 @@ class OpenAICompatibleProvider:
                         if isinstance(response, HTTPResponse) and not response.will_close:
                             tail_ok = _drain_stream_tail(response, conn.sock, deadline)
                     else:
+                        info.stage = "body"
                         raw = _read_body(response, conn.sock, deadline)
                         result = decode(raw, workers_ai=workers_ai, info=info)
                     keep_alive = (
@@ -736,6 +747,7 @@ class OpenAICompatibleProvider:
                 LOG.warning("invalid_response", extra=info.fields(outcome))
             raise
         except TimeoutError:
+            outcome = "timeout_" + info.stage
             raise
         except (HTTPException, OSError):
             if self.ollama:

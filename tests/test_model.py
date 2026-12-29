@@ -49,6 +49,43 @@ class ModelTests(unittest.TestCase):
         )
         self.session = self.enterContext(open_session(self.profile))
 
+    def test_timeout_diagnostics_identify_stage_without_request_text(self) -> None:
+        for phase in ("send", "headers", "body", "first_event", "stream"):
+            with (
+                self.subTest(phase=phase),
+                patch("agent.llm.HTTPSConnection") as http,
+                self.assertLogs("agent", level="INFO") as logs,
+            ):
+                connection = http.return_value
+                reply = connection.getresponse.return_value
+                reply.status = 200
+                timeout = TimeoutError("private_marker")
+                if phase == "send":
+                    connection.request.side_effect = timeout
+                elif phase == "headers":
+                    connection.getresponse.side_effect = timeout
+                elif phase == "body":
+                    reply.read.side_effect = timeout
+                elif phase == "first_event":
+                    reply.readline.side_effect = [b": heartbeat\n", timeout]
+                else:
+                    reply.readline.side_effect = [
+                        b'data: {"choices":[{"delta":{"content":"private_marker"}}]}\n',
+                        timeout,
+                    ]
+                provider = NVIDIAProvider(
+                    "synthetic", emit=Mock() if phase in {"first_event", "stream"} else None
+                )
+                result = run_task("private_marker", self.session, provider)
+                self.assertEqual((result.status, result.steps), ("timeout", 1))
+                event = next(
+                    json.loads(EventFormatter().format(r))
+                    for r in logs.records
+                    if r.msg == "model_finished"
+                )
+                self.assertEqual(event["reason_code"], "timeout_" + phase)
+                self.assertNotIn("private_marker", str(event))
+
     def test_empty_retry_respects_budget_and_ignores_malformed_responses(self) -> None:
         for steps, last in [
             (2, response("stop", content=None)),

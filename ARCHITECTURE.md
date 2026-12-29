@@ -135,6 +135,7 @@ flowchart TD
 - `Web.answer` классифицирует ошибки ссылок. `core` даёт единственной повторной генерации причину и допустимые номера, исключая непроверенный черновик из истории.
 - `llm.read_stream` сохраняет дробные фрагменты Workers AI через `_WorkersDecimal` до обработки `delta.content`. Остальные поля ответа проходят прежнюю проверку типов.
 - `llm._decode_data` отличает `EmptyCompletion` от прочих `ProviderFailure`. Если предыдущий результат инструмента успешен, `core` может продолжить на `final_only`. В журнале остаются `invalid_response` с кодом `empty_content` и отдельное событие `empty_completion_retry`.
+- `OpenAICompatibleProvider.complete` и `read_stream` отмечают этап ввода-вывода в `_ResponseInfo.stage` для кода таймаута. При повторном соединении отсчёт этапов начинается с отправки, общий дедлайн остаётся прежним.
 - `llm._ResponseInfo` собирает метаданные JSON и SSE до декодирования решения. При HTTP 200 с ошибкой `invalid_response` и `model_finished` используют один код.
 
 ## Проверка и сопровождение
