@@ -48,6 +48,34 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_independent_patch_failure_survives_success_and_resume(self) -> None:
+        path = self.root / "doc.txt"
+        missing = ToolCall(
+            "file_patch", {"path": path.name, "old_text": "missing", "new_text": "done"}
+        )
+        other = ToolCall("file_patch", {"path": path.name, "old_text": "old", "new_text": "new"})
+        for calls in ((missing, other), (other, missing)):
+            path.write_text("old")
+            session = self.chat()
+            result = run_task(
+                "правки", session, bot(ToolBatch(calls), Answer("готово")), approve=lambda _: True
+            )
+            self.assertEqual(path.read_text(), "new")
+            self.assertIn("file_patch doc.txt", result.answer or "")
+            resumed = self.chat()
+            resumed.local("/resume")
+            self.assertIn("file_patch doc.txt", resumed.transcript.messages[-1].content)
+        path.write_text("old")
+        fix = ToolCall("file_patch", {"path": path.name, "old_text": "old", "new_text": "missing"})
+        result = run_task(
+            "исправь",
+            self.chat(),
+            bot(ToolBatch((missing, fix, missing)), Answer("готово")),
+            approve=lambda _: True,
+        )
+        self.assertEqual(path.read_text(), "done")
+        self.assertEqual(result.answer, "готово")
+
     def test_delete_checks_the_exact_preview_after_confirmation(self) -> None:
         session = self.chat()
         other = self.chat()

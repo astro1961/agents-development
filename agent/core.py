@@ -68,11 +68,24 @@ active: ContextVar[Execution] = ContextVar("active_task")
 _UNRESOLVED_HEADER = "\n\nНевыполненные изменения:\n"
 
 
-def _mutation_target(call: ToolCall) -> tuple[tuple[str, str], str]:
+def _mutation_target(call: ToolCall) -> tuple[tuple[str, ...], str]:
     if call.name in {"file_write", "file_patch", "table_write"} and "path" in call.arguments:
         raw_path = str(call.arguments["path"]).strip()
         norm = Path(raw_path).as_posix() if raw_path else ""
-        return ("file", norm), f"{call.name} {safe(raw_path)[:80]}"
+        # A retry can change the write mode without changing the intended contents.
+        fields = {
+            "file_patch": ("old_text", "new_text"),
+            "file_write": ("content",),
+            "table_write": ("data",),
+        }
+        keys = fields[call.name]
+        intent = (
+            tuple(str(call.arguments[k]) for k in keys)
+            if all(k in call.arguments for k in keys)
+            else ()
+        )
+        target = (call.name, norm, *intent)
+        return target, f"{call.name} {safe(raw_path)[:80]}"
     if call.name in {"task_update", "task_delete"} and "task_id" in call.arguments:
         ident = str(call.arguments["task_id"]).strip().upper()
         return ("task", ident), f"{call.name} {safe(ident)}"
@@ -119,7 +132,7 @@ def run_task(
     mutated_ok_keys: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     declined_tools: set[str] = set()
     declined_labels: list[str] = []
-    unresolved_failures: dict[tuple[str, str], tuple[str, str]] = {}
+    unresolved_failures: dict[tuple[str, ...], tuple[str, str]] = {}
     final_only = False
     output_retried = False
     citation_retry = False
@@ -431,7 +444,10 @@ def run_task(
         output = mask_secrets(raw_out) if spec.domain == "files" else str(raw_out)
         content = _truncate_result(output, limits.max_result_chars)
         if spec.mutating and not is_err:
-            unresolved_failures.pop(_mutation_target(call)[0], None)
+            target, _ = _mutation_target(call)
+            unresolved_failures.pop(target, None)
+            # A successful retry also supplies previously missing required fields.
+            unresolved_failures.pop(target[:2], None)
         session.guard.record(spec, ok=not is_err)
         if not is_err:
             if spec.mutating:
