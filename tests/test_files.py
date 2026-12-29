@@ -386,6 +386,20 @@ class FilesAndTablesTests(unittest.TestCase):
         self.tables.table_write({"path": path.name, "mode": "overwrite", "data": "x,y\n1,2\n"}, 2)
         self.assertEqual(path.read_text(), "x,y\n1,2\n")
 
+    def test_format_must_match_suffix(self) -> None:
+        path = self.root / "data.csv"
+        for mode in ("create", "overwrite", "append"):
+            if mode != "create":
+                path.write_text("id\n1\n")
+            result = self.tables.table_write(
+                {"path": path.name, "data": "id\n2\n", "format": "md", "mode": mode}, 1
+            )
+            self.assertIsInstance(result, ActionError)
+            if mode == "create":
+                self.assertFalse(path.exists())
+            else:
+                self.assertEqual(path.read_text(), "id\n1\n")
+
     def test_table_write_csv_formula_neutralization_and_md_escaping(self) -> None:
         self.assertEqual(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
         self.assertEqual(sanitize_csv_cell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0")

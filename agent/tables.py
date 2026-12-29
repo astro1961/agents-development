@@ -1041,6 +1041,8 @@ class Tables:
             return ActionError("Поддерживается запись таблиц только в форматах csv, tsv и md.")
         if suffix not in {".csv", ".tsv", ".md"}:
             return ActionError("Расширение файла должно быть .csv, .tsv или .md.")
+        if suffix != f".{fmt}":
+            return ActionError("Формат таблицы должен совпадать с расширением файла.")
         try:
             headers, rows, named = _parse_write_payload(raw_data)
         except ValueError as exc:
