@@ -30,6 +30,14 @@ class CliTests(unittest.TestCase):
             code = main(args)
         return code, out.getvalue(), err.getvalue()
 
+    def test_missing_task_reports_command_error(self) -> None:
+        with patch.dict(os.environ, AGENT_HOME=str(Path.cwd() / "profile")):
+            for action in ("done", "reopen", "del"):
+                code, out, err = self.invoke("--json", "--model", "local", f"/task {action} T999")
+                result = json.loads(out)
+                self.assertEqual((code, result["status"], err), (1, "command_error", ""))
+                self.assertIn("T999", result["answer"])
+
     def test_approval_reprompts_and_fails_closed(self) -> None:
         call = ToolCall("web_search", {"query": "topic"})
         for answers, expected in [

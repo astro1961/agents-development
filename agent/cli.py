@@ -28,7 +28,7 @@ from .ollama import diagnose
 from .providers import ProviderFailure
 from .runtime import open_session, provider_for
 from .storage import load_settings
-from .tools import ToolCall
+from .tools import ActionError, ToolCall
 
 _ERRORS = {
     **LOCAL_ERRORS,
@@ -197,6 +197,8 @@ def run_once(args: argparse.Namespace, session: Session) -> Result:
     except MemoryErrorLocal:
         LOG.warning("memory_command_denied")
         return Result("memory_error", None, 0, 0, 0)
+    if isinstance(local, ActionError):
+        return Result("command_error", str(local), 0, 0, 0)
     if local is not None:
         return Result("ok", local, 0, 0, 0)
     if session.rejected_command(task):
