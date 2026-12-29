@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -12,6 +11,7 @@ from ..capabilities import FilesCapability, TasksCapability
 from ..files import Workspace
 from ..guard import StepStatus, TaskEvents
 from ..harness import Session
+from ..llm import RequestCancellation
 from ..observability import LOG, safe
 from ..storage import MemoryErrorLocal
 from ..tools import ToolCall
@@ -91,7 +91,8 @@ class CockpitState:
         self.panel = True
         self.started = 0.0
         self.stream_chars = 0
-        self.cancelled = threading.Event()
+        self.cancellation = RequestCancellation()
+        self.cancelled = self.cancellation.event
         self._group: int | None = None
         self._thinking: int | None = None
         self._stats: Callable[[], Stats] | None = None

@@ -583,7 +583,7 @@ class Cockpit(CockpitState):
         self._answer = ""
         if self.busy:
             self.exiting = quit_requested
-            self.cancelled.set()
+            self.cancellation.cancel()
             if self.modal:
                 self.modal.done.set()
                 self.modal = None
@@ -717,7 +717,7 @@ class Cockpit(CockpitState):
             self.refresh()
             return self.app.run(pre_run=(lambda: self.submit("")) if demo else None)
         finally:
-            self.cancelled.set()
+            self.cancellation.cancel()
             if self.modal:
                 self.modal.done.set()
             if self._timer:

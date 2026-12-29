@@ -6,6 +6,7 @@ import threading
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -20,6 +21,7 @@ from agent.chat import COMMANDS, Stats, _ChatApp
 from agent.cli import _ERRORS, _is_chat_invocation
 from agent.config import load_profile
 from agent.guard import Deny
+from agent.llm import OpenAICompatibleProvider
 from agent.markdown import render_markdown
 from agent.providers import EmptyCompletion, ModelResponse, Turn
 from agent.runtime import open_session
@@ -289,6 +291,48 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: "Восстановлен диалог" in self.screen())
         self.assertIn("строка 59", self.screen())
         self.assertEqual(self.ui.last_answer, answer)
+
+    async def test_cancel_waiting_for_model_headers_or_body(self) -> None:
+        waiting = threading.Event()
+        release = threading.Event()
+        requests: list[int] = []
+
+        class Stall(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append(1)
+                if len(requests) > 1:
+                    self.send_response_only(200)
+                    self.send_header("Content-Length", "512")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                waiting.set()
+                release.wait(10)
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Stall))
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)
+        chat.view = self.ui
+        chat.tty = True
+        remote = OpenAICompatibleProvider(f"http://127.0.0.1:{server.server_port}/v1")
+        chat._set_provider(remote)
+        events = self.ui.task_events(lambda: chat.stats)
+        self.ui.handler = lambda line: chat._dispatch(line, events)
+        try:
+            for i in (1, 2):
+                waiting.clear()
+                self.pipe.send_text("проверка\r")
+                await self.wait_for(waiting.is_set)
+                self.pipe.send_text("\x03")
+                async with asyncio.timeout(1.5):
+                    await self.wait_for(lambda: not self.ui.busy)
+                self.assertEqual(len(requests), i)
+                self.assertIn("Задача отменена.", self.screen())
+            self.pipe.send_text("/context\r")
+            await self.wait_for(lambda: not self.ui.cancelled.is_set() and not self.ui.busy)
+        finally:
+            release.set()
 
     async def test_model_failures_report_zero_tools_and_reasoning_budget(self) -> None:
         chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)

@@ -584,6 +584,34 @@ def _retry_delay(response: HTTPResponse, attempt: int) -> float:
     return default
 
 
+class RequestCancellation:
+    """One Cockpit worker. Only its active request may be interrupted by the UI."""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+
+    def check(self) -> None:
+        if self.event.is_set():
+            raise KeyboardInterrupt
+
+    def track(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            if sock is not None:
+                self.check()
+            self._socket = sock
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.event.set()
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The worker already closed the response.
+
+
 class OpenAICompatibleProvider:
     def __init__(
         self,
@@ -599,6 +627,7 @@ class OpenAICompatibleProvider:
         self.emit = emit
         self.emit_reasoning = emit_reasoning
         self._local = threading.local()
+        self.cancellation: RequestCancellation | None = None
 
     def __copy__(self) -> "OpenAICompatibleProvider":
         copied = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
@@ -608,6 +637,7 @@ class OpenAICompatibleProvider:
         copied.emit = self.emit
         copied.emit_reasoning = self.emit_reasoning
         copied._local = threading.local()
+        copied.cancellation = None
         return copied
 
     def close(self) -> None:
@@ -621,6 +651,9 @@ class OpenAICompatibleProvider:
         if timeout <= 0:
             raise TimeoutError
         deadline = start + timeout
+        cancel = self.cancellation
+        if cancel:
+            cancel.check()
         if self.ollama:
             if request.model.name != self.ollama.model.name:
                 raise ProviderFailure("local_config")
@@ -638,6 +671,18 @@ class OpenAICompatibleProvider:
         status = 0
         info = _ResponseInfo()
         outcome = "request_failed"
+
+        def send(connection: HTTPConnection) -> HTTPResponse:
+            if cancel:
+                cancel.check()
+            connection.request("POST", path, encoded, headers)
+            info.stage = "headers"
+            if cancel:
+                # HTTPConnection may detach the socket after reading Connection: close.
+                cancel.track(connection.sock)
+            _set_timeout(connection.sock, deadline)
+            return connection.getresponse()
+
         LOG.info("model_request")
         try:
             for attempt in range(_MAX_RETRIES + 1):
@@ -669,10 +714,7 @@ class OpenAICompatibleProvider:
                 keep_alive = False
                 try:
                     try:
-                        conn.request("POST", path, encoded, headers)
-                        info.stage = "headers"
-                        _set_timeout(conn.sock, deadline)
-                        response = conn.getresponse()
+                        response = send(conn)
                     except (
                         RemoteDisconnected,
                         ConnectionResetError,
@@ -687,10 +729,7 @@ class OpenAICompatibleProvider:
                             raise TimeoutError from None
                         info.stage = "send"
                         conn = transport(self.url.netloc, timeout=remaining)
-                        conn.request("POST", path, encoded, headers)
-                        info.stage = "headers"
-                        _set_timeout(conn.sock, deadline)
-                        response = conn.getresponse()
+                        response = send(conn)
                     status = response.status
                     info.stage = "http"
                     if status in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
@@ -699,7 +738,12 @@ class OpenAICompatibleProvider:
                             LOG.warning("model_retry", extra={"status": status})
                             conn.close()
                             info.stage = "backoff"
-                            time.sleep(delay)
+                            if cancel:
+                                cancel.track(None)
+                                cancel.event.wait(delay)
+                                cancel.check()
+                            else:
+                                time.sleep(delay)
                             continue
                     if self.ollama and status == 404:
                         raise ProviderFailure("local_model_missing")
@@ -742,11 +786,18 @@ class OpenAICompatibleProvider:
                     outcome = "ok"
                     return result
                 finally:
-                    if keep_alive:
+                    if cancel:
+                        cancel.track(None)
+                    if keep_alive and not (cancel and cancel.event.is_set()):
                         self._local.conn = conn
                     else:
                         conn.close()
+                    if cancel:
+                        cancel.check()
             raise ProviderFailure("provider_error")
+        except KeyboardInterrupt:
+            outcome = "cancelled"
+            raise
         except ProviderFailure as exc:
             if exc.status == "invalid_response":
                 outcome = info.code

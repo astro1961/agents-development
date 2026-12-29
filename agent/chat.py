@@ -773,6 +773,11 @@ class _ChatApp:
         self.steps = walkthrough.walkthrough if demo and walkthrough else ()
         self.step = 0
 
+    def _set_provider(self, provider: Provider) -> None:
+        self.provider = provider
+        if isinstance(provider, OpenAICompatibleProvider) and isinstance(self.view, Cockpit):
+            provider.cancellation = self.view.cancellation
+
     def _collect_commands(self) -> dict[str, str]:
         cmds = COMMANDS.copy()
         if self.cloud:
@@ -945,7 +950,7 @@ class _ChatApp:
             self._say(self.errors.get("missing_key", "Проверьте ключ модели и AGENT_ENV_DIR."))
             return
         _close_provider(self.provider)
-        self.provider = candidate
+        self._set_provider(candidate)
         if self.session.profile.model.ollama or updated.model.ollama:
             self.view.web_approved_session = False
         self.session.set_model(updated.provider, updated.model, updated.model_key)
@@ -1298,7 +1303,7 @@ class _ChatApp:
                 LOG.warning("missing_key")
                 print(self.errors["missing_key"], file=sys.stderr)
                 return 1
-            self.provider = remote
+            self._set_provider(remote)
 
         prompt = (
             _make_prompt(
