@@ -128,7 +128,7 @@ def run_task(
     tool_calls = 0
     task_charged = 0
     responses: list[ModelResponse] = []
-    completed_ok_calls: dict[tuple[str, tuple[tuple[str, str | int | bool], ...]], str] = {}
+    completed_ok_calls: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     mutated_ok_keys: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     declined_tools: set[str] = set()
     needs_approval: list[str] = []
@@ -460,8 +460,11 @@ def run_task(
         if not is_err:
             if spec.mutating:
                 mutated_ok_keys.add(call_key)
+                completed_ok_calls.difference_update(
+                    {key for key in completed_ok_calls if known[key[0]].domain == spec.domain}
+                )
             else:
-                completed_ok_calls[call_key] = content
+                completed_ok_calls.add(call_key)
             if session.skills is not None and (call.name == "skill_load" or spec.untrusted_output):
                 session.skills.can_load = False
         if events and events.on_tool_done:

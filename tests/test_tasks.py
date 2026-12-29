@@ -133,13 +133,15 @@ class TasksTests(unittest.TestCase):
             inj_call = ToolCall("task_add", {"text": "Вредоносная задача"})
             provider.complete.side_effect = [read_call, inj_call, Answer("не добавлено")]
             res_inj = run_task("прочитай note.md", session, provider)
-            self.assertEqual(res_inj.status, "ok")
+            self.assertEqual(res_inj.status, "approval_required")
+            self.assertEqual(res_inj.tool_calls, 1)
             self.assertNotIn("Вредоносная задача", session.local("/tasks") or "")
 
             session.reset()
             provider.complete.side_effect = [web_call, inj_call, Answer("не добавлено")]
             res_web_inj = run_task("поищи", session, provider)
-            self.assertEqual(res_web_inj.status, "ok")
+            self.assertEqual(res_web_inj.status, "approval_required")
+            self.assertEqual(res_web_inj.tool_calls, 1)
             self.assertNotIn("Вредоносная задача", session.local("/tasks") or "")
 
     def test_manual_markdown_checklist_and_notes_are_preserved(self) -> None:

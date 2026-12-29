@@ -48,6 +48,23 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_read_again_only_after_mutation_in_same_domain(self) -> None:
+        path = self.root / "a.txt"
+        path.write_text("old")
+        read = ToolCall("file_read", {"path": path.name})
+        edit = ToolCall("file_patch", {"path": path.name, "old_text": "old", "new_text": "changed"})
+        listing = ToolCall("task_list", {})
+        add = ToolCall("task_add", {"text": "сделать"})
+        for before, change, after in ((read, edit, "changed"), (listing, add, "сделать")):
+            session = self.chat()
+            client = bot(ToolBatch((before, before, change, before)), Answer("готово"))
+            result = run_task("проверь", session, client, approve=lambda _: True)
+            self.assertEqual(result.tool_calls, 3)
+            outputs = [m.content for m in session.transcript.messages if m.role == "tool"]
+            self.assertIn("тем же результатом", outputs[1])
+            self.assertNotIn(after, outputs[0])
+            self.assertIn(after, outputs[-1])
+
     def test_significant_whitespace_distinguishes_writes(self) -> None:
         line = ToolCall("file_write", {"path": "log.txt", "mode": "append", "content": "line"})
         wrapped = ToolCall("file_write", {**line.arguments, "content": "\nline\n"})
