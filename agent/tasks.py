@@ -57,7 +57,10 @@ class TaskItem:
             parts.append(f"[due:{self.due}]")
         if self.tag:
             parts.append(f"[#{self.tag}]")
-        parts.append(self.text)
+        # Optional metadata consumes exactly one space. A second space marks
+        # a literal prefix, including for readers of the original Markdown format.
+        literal = self.text.startswith(("[due:", "[#"))
+        parts.append((" " if literal else "") + self.text)
         return " ".join(parts)
 
     def render_line(self) -> str:

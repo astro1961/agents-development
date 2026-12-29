@@ -28,6 +28,26 @@ class TasksTests(unittest.TestCase):
         self.enterContext(chdir(self.root))
         self.enterContext(patch.dict(os.environ, AGENT_HOME=str(self.home)))
 
+    def test_literal_metadata_prefix_round_trips(self) -> None:
+        tasks = Tasks("literal")
+        tasks.file.write_text("# Задачи\n- [ ] T1 [high] [due:2025-01-01] [#tag] раньше\n")
+        for n, text in enumerate(
+            (
+                "[due:2001-01-01] пример",
+                "[#тег] буквально",
+                r"\[#tag] префикс",
+                "[due:2002-01-01] [#abc] пример",
+            ),
+            2,
+        ):
+            tasks.command("/task add " + text)
+            item = Tasks("literal").get_item(f"T{n}")
+            assert item
+            self.assertEqual((item.due, item.tag, item.text), ("", "", text))
+        first = Tasks("literal").get_item("T1")
+        assert first
+        self.assertEqual((first.due, first.tag, first.text), ("2025-01-01", "tag", "раньше"))
+
     def test_local_commands_permissions_and_profile_isolation(self) -> None:
         tasks_a = Tasks("alpha")
         tasks_b = Tasks("beta")
