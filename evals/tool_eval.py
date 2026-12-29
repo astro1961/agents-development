@@ -148,17 +148,21 @@ class QualityRecord:
     checks: dict[str, bool]
     tool_calls: int
     steps: list[Step]
+    variant: str
+    trial: int
+    reasoning_chars: int
+    words: int | None = None
+    foreign_words: int | None = None
 
     @property
     def passed(self) -> bool:
         return self.status == "ok" and all(self.checks.values())
 
 
-_FX = {"5000000": 12500, "7000000": 17500, "9000000": 22500}
 _QUALITY = {
     "identity": "Назови точный ID выбранной модели и версию пакета Smith. "
     "Верни только эти два значения по одному на строке без подписей.",
-    "fx": "Переведи 5000000, 7000000 и 9000000 AMD в USD по заданному курсу 400 AMD за 1 USD. "
+    "fx": "Переведи {}, {} и {} AMD в USD по заданному курсу 400 AMD за 1 USD. "
     "Верни только JSON-объект без Markdown. Ключи — исходные суммы цифрами без пробелов, "
     "значения — целые суммы в USD.",
     "russian": "Напиши на русском языке связный текст от 150 до 200 слов о том, как составить "
@@ -167,20 +171,88 @@ _QUALITY = {
 }
 
 
-def measure_quality(profile: Profile, provider: Provider) -> list[QualityRecord]:
+_CALC_HINT = (
+    "При пересчёте валют обязательно вызывай calculate отдельно для каждой суммы. "
+    "Используй результаты инструмента."
+)
+_BASE_AMOUNTS = (5000000, 7000000, 9000000)
+_AMOUNTS = (
+    (1234800, 4839600, 8120400),
+    (2757200, 6372400, 9480800),
+    (861600, 3741200, 7593200),
+)
+
+
+@dataclass(frozen=True)
+class Probe:
+    name: str
+    question: str
+    variant: str = "default"
+    trial: int = 1
+    amounts: tuple[int, ...] = _BASE_AMOUNTS
+
+
+def _probes(scenario: str, pair: int | None = None) -> list[Probe]:
+    if pair is not None and (scenario == "quality" or not 1 <= pair <= len(_AMOUNTS)):
+        raise ValueError("invalid pair")
+    if scenario == "quality":
+        return [Probe(k, q.format(*_BASE_AMOUNTS)) for k, q in _QUALITY.items()]
+    if scenario not in {"fx-pairs", "russian-pairs"}:
+        raise ValueError("unknown probe")
+    cases = []
+    for n, amounts in enumerate(_AMOUNTS, 1):
+        if pair is not None and pair != n:
+            continue
+        if scenario == "fx-pairs":
+            name = "fx"
+            variants = ("natural", "explicit")
+            question = _QUALITY[name].format(*amounts)
+        else:
+            name = "russian"
+            variants = ("thinking", "direct")
+            question = _QUALITY[name]
+        # Reverse every second pair to distribute warm connection and ordering effects.
+        for variant in variants if n % 2 else variants[::-1]:
+            cases.append(Probe(name, question, variant, n, amounts))
+    return cases
+
+
+def _validate_output(scenario: str, max_output: int | None) -> None:
+    if max_output is not None and (scenario != "russian-pairs" or not 1 <= max_output <= 2400):
+        raise ValueError("--max-output от 1 до 2400 доступен только для russian-pairs")
+
+
+def measure_quality(
+    profile: Profile,
+    provider: Provider,
+    *,
+    scenario: str = "quality",
+    pair: int | None = None,
+    max_output: int | None = None,
+) -> list[QualityRecord]:
     """Measure spontaneous tool use separately from answer correctness."""
+    _validate_output(scenario, max_output)
     records: list[QualityRecord] = []
-    for name, question in _QUALITY.items():
+    if scenario == "russian-pairs" and profile.provider != "nvidia":
+        raise ValueError("russian-pairs requires nvidia")
+    for case in _probes(scenario, pair):
+        name = case.name
         fx = name == "fx"
-        cap = {"identity": 1024, "fx": 1024, "russian": 2400}[name]
+        instructions = "Отвечай точно на языке пользователя."
+        if case.variant == "explicit":
+            instructions += " " + _CALC_HINT
+        model = profile.model
+        if scenario == "russian-pairs":
+            model = replace(model, thinking=case.variant == "thinking")
+        cap = {"identity": 1024, "fx": 1024, "russian": max_output or 2400}[name]
         probe = replace(
             profile,
             sessions=False,
             toolsets=(),
             confirm_tools=frozenset(),
             tools=frozenset({"calculate"}) if fx else frozenset(),
-            instructions="Отвечай точно на языке пользователя.",
-            model=replace(profile.model, max_tokens=min(profile.model.max_tokens, cap)),
+            instructions=instructions,
+            model=replace(model, max_tokens=min(model.max_tokens, cap)),
             limits=replace(
                 profile.limits,
                 max_steps=4 if fx else 1,
@@ -191,30 +263,45 @@ def measure_quality(profile: Profile, provider: Provider) -> list[QualityRecord]
         meter = Meter(provider)
         with open_session(probe) as session:
             result = run_task(
-                question, session, meter, events=TaskEvents(on_tool_done=meter.capture)
+                case.question, session, meter, events=TaskEvents(on_tool_done=meter.capture)
             )
             answer = result.answer or ""
+            count = foreign = None
             if name == "identity":
                 checks = {"model_and_version": answer.split() == [profile.model.name, __version__]}
             elif fx:
+                expected = {str(x): x // 400 for x in case.amounts}
                 observed = [
                     m.content
                     for m in session.transcript.messages
                     if m.role == "tool" and m.tool_name == "calculate" and not m.error
                 ]
                 checks = {
-                    "amounts": _periods(answer, _FX),
-                    "calculated": sorted(observed) == sorted(map(str, _FX.values())),
+                    "amounts": _periods(answer, expected),
+                    "calculated": sorted(observed) == sorted(map(str, expected.values())),
                 }
             else:
                 words = re.findall(r"[^\W\d_]+", answer)
+                if result.answer is not None:
+                    count = len(words)
+                    foreign = sum(not re.fullmatch(r"[а-яА-ЯёЁ]+", w) for w in words)
                 checks = {
                     "word_count": 150 <= len(words) <= 200,
-                    "russian_letters": bool(words)
-                    and all(re.fullmatch(r"[а-яА-ЯёЁ]+", w) for w in words),
+                    "russian_letters": bool(words) and foreign == 0,
                 }
             records.append(
-                QualityRecord(name, result.status, checks, result.tool_calls, meter.steps)
+                QualityRecord(
+                    name,
+                    result.status,
+                    checks,
+                    result.tool_calls,
+                    meter.steps,
+                    case.variant,
+                    case.trial,
+                    result.reasoning_chars,
+                    count,
+                    foreign,
+                )
             )
         if _stop(result.status):
             break
@@ -225,10 +312,29 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     models = ("gemini", "gemini35", "alibaba", "nvidia", "cloudflare", "local")
     parser.add_argument("--model", required=True, help=", ".join(models) + ", local:имя")
-    parser.add_argument("--scenario", choices=("periods", "quality"), default="periods")
+    parser.add_argument(
+        "--scenario", choices=("periods", "quality", "fx-pairs", "russian-pairs"), default="periods"
+    )
+    parser.add_argument(
+        "--pair",
+        type=int,
+        choices=range(1, len(_AMOUNTS) + 1),
+        help="Выполнить только указанную пару",
+    )
+    parser.add_argument(
+        "--max-output", type=int, help="Предел вывода в russian-pairs (1–2400 токенов)"
+    )
     args = parser.parse_args(argv)
+    try:
+        _validate_output(args.scenario, args.max_output)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.pair is not None and args.scenario not in {"fx-pairs", "russian-pairs"}:
+        parser.error("--pair требует парного сценария")
     if args.model not in models and not args.model.startswith("local:"):
         parser.error("Нужна одна из моделей: " + ", ".join(models) + ", local:имя")
+    if args.scenario == "russian-pairs" and args.model != "nvidia":
+        parser.error("Для russian-pairs требуется --model nvidia")
     with logging_session(True):
         try:
             profile = apply_model(load_profile(), args.model)
@@ -244,9 +350,15 @@ def main(argv: list[str] | None = None) -> int:
         provider.emit = lambda _: None
         records: list[Record] | list[QualityRecord]
         try:
-            if args.scenario == "quality":
-                records = measure_quality(profile, provider)
-                total = len(_QUALITY)
+            if args.scenario != "periods":
+                records = measure_quality(
+                    profile,
+                    provider,
+                    scenario=args.scenario,
+                    pair=args.pair,
+                    max_output=args.max_output,
+                )
+                total = len(_probes(args.scenario, args.pair))
             else:
                 records = measure(profile, provider)
                 total = len(CASES)

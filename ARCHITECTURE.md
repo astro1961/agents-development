@@ -63,7 +63,7 @@ flowchart TD
     Eval["evals.live_eval · context"] --> Scenario["evals.context_eval · 7 временных файлов"]
     Scenario --> Session
     Scenario --> Engine
-    SSE["evals.tool_eval · periods и quality"] --> Engine
+    SSE["evals.tool_eval · periods, quality и парные проверки"] --> Engine
     SSE -->|явный пресет и SSE| Provider
     Engine --> Budget["budget.Budget"]
     Engine --> Provider["providers.Provider"]
@@ -147,5 +147,6 @@ flowchart TD
 - [Проверки внешних хуков и Herdr](docs/archive/2026-12-29-hooks/README.md) выполняются отдельно от приложения и CI. Проверка патча работает с временными копиями скриптов.
 - `make local-check` — [диагностика Ollama](docs/PROVIDERS.md#как-проверить-доступ) и три синтетических задания с калькулятором на установленной локальной модели. Запускается отдельно от CI.
 - `make retrieval-benchmark` — сравнение качества поиска FTS5 в памяти.
+- `python -m evals.tool_eval --model gemini --scenario fx-pairs` — по три пары запросов о пересчёте валют с подсказкой и без неё. В `russian-pairs` для NVIDIA меняется режим рассуждения. Каждый вариант начинает отдельный сеанс. [Результаты и повтор одной пары](docs/PROVIDERS.md#парные-проверки-29–30-декабря-2026-года).
 - `make live-eval [MODEL=alibaba|nvidia]` — ручной прогон 7 синтетических сценариев с проверкой успешного вызова и аргументов через `TaskEvents` на реальной облачной модели (`evals/live_eval.py`).
 - Документы: [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), [docs/HOOKS.md](docs/HOOKS.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/TODO.md](docs/TODO.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/adr/README.md](docs/adr/README.md).

@@ -15,6 +15,76 @@ from evals.tool_eval import CASES, _periods, main, measure, measure_quality
 
 
 class ToolEvalTests(unittest.TestCase):
+    def test_smaller_russian_cap_applies_to_both_variants_only(self) -> None:
+        profile = load_profile(model="nvidia")
+        provider = Mock()
+        provider.complete.return_value = Answer("Слово " * 160)
+        rows = measure_quality(profile, provider, scenario="russian-pairs", pair=1, max_output=1024)
+        self.assertEqual([row.steps[0].reserved_tokens for row in rows], [1024, 1024])
+        self.assertTrue(all(row.passed for row in rows))
+        for scenario, cap in (("fx-pairs", 512), ("russian-pairs", 0), ("russian-pairs", 2401)):
+            with self.assertRaises(ValueError):
+                measure_quality(profile, provider, scenario=scenario, max_output=cap)
+        self.assertEqual(provider.complete.call_count, 2)
+
+    def test_pair_selection_preserves_original_order_and_avoids_other_queries(self) -> None:
+        profile = load_profile(model="gemini35")
+        provider = Mock()
+        provider.complete.return_value = Answer("{}")
+        rows = measure_quality(profile, provider, scenario="fx-pairs", pair=2)
+        self.assertEqual([row.trial for row in rows], [2, 2])
+        self.assertEqual([row.variant for row in rows], ["explicit", "natural"])
+        self.assertIn("2757200", provider.complete.call_args.args[0].messages[0].content)
+        for pair in (0, 4):
+            with self.assertRaises(ValueError):
+                measure_quality(profile, provider, scenario="fx-pairs", pair=pair)
+        self.assertEqual(provider.complete.call_count, 2)
+
+    def test_nvidia_pairs_measure_length_script_and_truncation_without_text(self) -> None:
+        provider = Mock()
+        profile = load_profile(model="nvidia")
+        provider.complete.side_effect = [
+            ModelResponse(None, {"completion_tokens": 2400}, "length", 511),
+            ModelResponse(
+                Answer("Слово " * 151 + "пpимер marker"), {"completion_tokens": 200}, "stop", 0
+            ),
+            ProviderFailure("rate_limit"),
+        ]
+        rows = measure_quality(profile, provider, scenario="russian-pairs")
+        self.assertEqual([row.status for row in rows], ["output_limit", "ok", "rate_limit"])
+        self.assertEqual(
+            [c.args[0].model.thinking for c in provider.complete.call_args_list],
+            [True, False, False],
+        )
+        self.assertIsNone(rows[0].words)
+        self.assertEqual(rows[0].reasoning_chars, 511)
+        self.assertEqual((rows[1].words, rows[1].foreign_words), (153, 2))
+        self.assertFalse(rows[1].passed)
+        self.assertNotIn("marker", repr(rows))
+        with self.assertRaises(ValueError):
+            measure_quality(load_profile(model="gemini"), provider, scenario="russian-pairs")
+
+    def test_fx_pairs_match_questions_isolate_history_and_alternate_order(self) -> None:
+        provider = Mock()
+        provider.complete.return_value = Answer("{}")
+        rows = measure_quality(load_profile(model="gemini"), provider, scenario="fx-pairs")
+        self.assertEqual(
+            [row.variant for row in rows],
+            ["natural", "explicit", "explicit", "natural", "natural", "explicit"],
+        )
+        requests = [c.args[0] for c in provider.complete.call_args_list]
+        self.assertEqual(len({req.messages[0].content for req in requests}), 3)
+        for i in (0, 2, 4):
+            left, right = requests[i : i + 2]
+            self.assertEqual(left.messages, right.messages)
+            self.assertEqual(len(left.messages), 1)
+            self.assertNotIn("calculate", left.messages[0].content)
+            self.assertEqual([spec.name for spec in left.tools], ["calculate"])
+            self.assertEqual(left.tools, right.tools)
+            self.assertNotEqual(left.instructions, right.instructions)
+        for row, req in zip(rows, requests, strict=True):
+            self.assertEqual("calculate" in req.instructions, row.variant == "explicit")
+
     def test_quality_checks_use_fresh_sessions_and_only_synthetic_questions(self) -> None:
         profile = load_profile(model="gemini")
         provider = Mock()
