@@ -48,6 +48,19 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_significant_whitespace_distinguishes_writes(self) -> None:
+        line = ToolCall("file_write", {"path": "log.txt", "mode": "append", "content": "line"})
+        wrapped = ToolCall("file_write", {**line.arguments, "content": "\nline\n"})
+        approve = Mock(return_value=True)
+        result = run_task(
+            "запиши",
+            self.chat(),
+            bot(ToolBatch((line, wrapped, line)), Answer("готово")),
+            approve=approve,
+        )
+        self.assertEqual((result.tool_calls, approve.call_count), (2, 2))
+        self.assertEqual((self.root / "log.txt").read_text(), "line\nline\n")
+
     def test_independent_patch_failure_survives_success_and_resume(self) -> None:
         path = self.root / "doc.txt"
         missing = ToolCall(

@@ -131,8 +131,12 @@ class ToolCall:
 
 
 def canonical_call(call: ToolCall) -> tuple[str, tuple[tuple[str, Value], ...]]:
-    """Normalize string whitespace and argument ordering for duplicate-call guards."""
-    items = sorted((k, v.strip() if isinstance(v, str) else v) for k, v in call.arguments.items())
+    """Normalize selectors, preserving every character of write payloads."""
+    exact = {"content", "old_text", "new_text", "data"}
+    items = sorted(
+        (k, v.strip() if isinstance(v, str) and k not in exact else v)
+        for k, v in call.arguments.items()
+    )
     return (call.name, tuple(items))
 
 
