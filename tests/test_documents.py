@@ -1,11 +1,13 @@
 import io
+import os
 import shutil
 import unittest
 import zipfile
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from typing import Any
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 from agent.chat import format_approval_preview
@@ -59,6 +61,31 @@ class DocumentTests(unittest.TestCase):
         missing = self.ws.file_search({"query": "Маяк", "folders": "docs;missing"}, 2)
         self.assertIsInstance(missing, ActionError)
         self.assertNotIn("Маяк 21", missing)
+
+    def test_blank_model_filters_never_expand_to_all_files(self) -> None:
+        for key, value in (("folders", "  "), ("path", ""), ("folders", None), ("ext", "")):
+            with self.subTest(key=key), open_session(self.profile, chat=True) as chat:
+                args: dict[str, Any] = {"query": "Маяк", key: value}
+                model = Mock()
+                model.complete.side_effect = [ToolCall("file_search", args), Answer("уточните")]
+                with patch.object(Workspace, "_walk_entries", return_value=([], False)) as walk:
+                    run_task("найди только в выбранных документах", chat, model)
+                    walk.assert_not_called()
+                self.assertIn(key, model.complete.call_args.args[0].messages[-1].content)
+
+    def test_subfolder_removed_during_traversal_reports_partial_results(self) -> None:
+        (self.root / "docs/removed").mkdir()
+        real_open = os.open
+
+        def disappear(path: str, *args: Any, **kwargs: Any) -> int:
+            if path == "removed":
+                raise FileNotFoundError
+            return real_open(path, *args, **kwargs)
+
+        with patch("agent.files.os.open", side_effect=disappear):
+            result = self.ws.file_search({"query": "Маяк", "folders": "docs"}, 3)
+        self.assertIn("Маяк 21", result)
+        self.assertIn("ограничены", result)
 
     def test_search_docx_reports_the_same_line_as_read_and_skips_broken_files(self) -> None:
         buf = io.BytesIO()

@@ -17,7 +17,7 @@ import time
 import zipfile
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -931,23 +931,19 @@ class Workspace:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError
             cur_parts, depth = queue.popleft()
-            try:
-                dir_ctx = self._open_dir(cur_parts)
-            except FileNotFoundError:
-                if depth == 0:
-                    raise
-                continue
-            except OSError:
-                if depth == 0:
-                    raise
-                continue
-            with dir_ctx as dir_fd:
+            with ExitStack() as stack:
                 try:
+                    dir_fd = stack.enter_context(self._open_dir(cur_parts))
                     names = sorted(os.listdir(dir_fd))
-                except OSError:
+                except (OSError, RejectedArguments):
+                    if depth == 0:
+                        raise
+                    truncated = True
                     continue
                 subdirs: list[tuple[str, ...]] = []
                 for name in names:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError
                     if _is_blocked_segment(name):
                         continue
                     try:
@@ -1048,7 +1044,7 @@ class Workspace:
             for rel, is_dir, size in entries
         ]
         if truncated:
-            lines.append("… список обрезан по лимиту записей")
+            lines.append("… показана часть списка")
         return self.wrap_data(
             f"Каталог: {'/'.join(parts) or '.'} · найдено: {len(entries)}", "\n".join(lines)
         )
@@ -1231,11 +1227,13 @@ class Workspace:
             raise InvalidArguments
         if "folders" in args:
             folders = text_arg(args, "folders").split(";")
-            if "path" in args or len(folders) > 8 or any(not s.strip() for s in folders):
+            if "path" in args:
                 raise InvalidArguments
         else:
             folders = [text_arg(args, "path", ".")]
         ext = text_arg(args, "ext", "").strip().casefold()
+        if len(folders) > 8 or any(not s.strip() for s in folders) or ("ext" in args and not ext):
+            raise InvalidArguments
         if ext and not ext.startswith("."):
             ext = "." + ext
         if ext and not re.fullmatch(r"\.[a-z0-9_-]{1,12}", ext):
@@ -1244,13 +1242,14 @@ class Workspace:
         deadline = time.monotonic() + timeout
         try:
             for parts in roots:
-                with self._open_dir(parts):
-                    pass
+                try:
+                    with self._open_dir(parts):
+                        pass
+                except FileNotFoundError:
+                    return ActionError(f"Каталог «{'/'.join(parts) or '.'}» не найден.")
             entries, truncated = self._walk_entries(
                 roots[0], more_roots=roots[1:], max_entries=MAX_SEARCH_FILES, deadline=deadline
             )
-        except FileNotFoundError:
-            return ActionError(f"Каталог «{'/'.join(parts) or '.'}» не найден.")
         except OSError:
             return ActionError("Не удалось прочитать выбранные папки.")
         words = [w.casefold() for w in re.findall(r"[^\W_]+", query) if len(w) >= 2]
@@ -1446,12 +1445,15 @@ class Workspace:
                     "Поиск в тексте, DOCX и PDF. Файл:строка соответствует file_read.",
                     {
                         "query": Parameter(description="Искомый текст"),
-                        "path": Parameter(description="Подпапка", required=False),
+                        "path": Parameter(description="Подпапка", required=False, omit_blank=False),
                         "folders": Parameter(
                             description="Вместо path до 8 папок через ; например docs;reports",
                             required=False,
+                            omit_blank=False,
                         ),
-                        "ext": Parameter(description="Расширение (md, py, csv)", required=False),
+                        "ext": Parameter(
+                            description="Расширение (md, py, csv)", required=False, omit_blank=False
+                        ),
                     },
                     reads_private=True,
                     untrusted_output=True,

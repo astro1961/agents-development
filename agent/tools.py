@@ -23,12 +23,14 @@ class Parameter:
     required: bool = True
     choices: tuple[str, ...] = ()
     allow_empty: bool = False
+    omit_blank: bool = True
 
     def __post_init__(self) -> None:
         if (
             self.kind not in ("str", "int", "bool", "enum")
             or type(self.required) is not bool
             or type(self.allow_empty) is not bool
+            or type(self.omit_blank) is not bool
             or (self.allow_empty and self.kind != "str")
             or not isinstance(self.description, str)
             or (self.kind == "enum") != bool(self.choices)
@@ -138,7 +140,7 @@ def clean_optional_args(spec: ToolSpec, args: Mapping[str, object]) -> dict[str,
     cleaned: dict[str, object] = {}
     for key, value in args.items():
         param = spec.parameters.get(key)
-        if param is not None and not param.required:
+        if param is not None and not param.required and param.omit_blank:
             if value is None:
                 continue
             if isinstance(value, str) and not value.strip() and not param.allow_empty:
