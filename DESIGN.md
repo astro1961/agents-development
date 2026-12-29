@@ -3,7 +3,7 @@
 ## 1. Разделение моделей, конфигурации и настроек внутри чата
 
 Агент строится вокруг двух независимых файлов в `agent/` и локальных настроек пользователя:
-- **`agent/models.toml`** — чистый реестр моделей (`nvidia`, `alibaba`, `cloudflare`, `gemini`, `local`, `demo`). Содержит только `provider`, `name`, `base_url`, `api_key_env`, `max_tokens`, `temperature`, `thinking`/`final_thinking`. В реестре моделей запрещены инструкции, инструменты и лимиты.
+- **`agent/models.toml`** — чистый реестр моделей (`nvidia`, `alibaba`, `cloudflare`, `gemini`, `gemini35`, `local`, `demo`). Содержит только `provider`, `name`, `base_url`, `api_key_env`, `max_tokens`, `temperature`, `thinking`/`final_thinking`. В реестре моделей запрещены инструкции, инструменты и лимиты.
 - **`agent/agent.toml`** — компактная единая конфигурация личного агента: базовые инструкции (~2.3 КБ), модель по умолчанию (`model = "nvidia"`), `sessions = true`, активные `toolsets` (`web`, `memory`, `skills`, `files`, `tasks`), `tools` (`calculate`), `confirm_tools` (`file_write`, `file_patch`, `table_write`, `task_delete`) и `[limits]`.
 - **`profiles/<id>/settings.json`** (`0600`, `O_NOFOLLOW`, `locked()`) — личные настройки чата (`model`, `show_thinking`). Основной рабочий поток — запуск `smith` без флагов и настройка внутри чата (`/model <имя>`, `/think on|off`, `/settings`): выбор сохраняется между запусками. При отсутствии ключа у выбранной модели `smith` (без явного `--model`) автоматически выбирает первый доступный пресет. CLI-флаг `--model <имя>` служит одноразовым переопределением без изменения `settings.json`; `--demo` запускает изолированный офлайн-режим `demo_profile()`.
 
