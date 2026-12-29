@@ -33,6 +33,16 @@ class ConversationTests(unittest.TestCase):
     def chat(self) -> Session:
         return self.enterContext(open_session(self.profile, chat=True))
 
+    def test_oversize_compaction_keeps_whole_turns(self) -> None:
+        session = self.chat()
+        for q in ("a" * 6401, "b" * 6301, "third_marker", "latest"):
+            session.transcript.add_pair(q, "ok")
+        self.assertEqual(session.history_size, 4)
+        self.assertEqual(session.compact_source(), "")
+        session.local("/compact")
+        self.assertIn("third_marker", "\n".join(session.transcript.notes))
+        self.assertEqual(session.transcript.messages[0].content, "latest")
+
     def test_complete_pairs_round_trip_no_tool_replay(self) -> None:
         session = self.chat()
         question = "Тема\n\n## Ответ\n\nПример"

@@ -142,7 +142,9 @@ class Transcript:
             tools = [m.tool_name for m in group if m.role == "tool" and m.tool_name]
             t_note = f" [инструменты: {', '.join(dict.fromkeys(tools))}]" if tools else ""
             parts.append(f"Ход {idx}{t_note}\nПользователь: {q}\nАссистент: {a or '(прервано)'}")
-        return "\n\n".join(parts)[:12_000]
+        # A partial source must never replace the complete history with its summary.
+        source = "\n\n".join(parts)
+        return source if len(source) <= 12_000 else ""
 
     def compact_with_summary(self, summary: str) -> None:
         groups = group_turns(self.messages)
