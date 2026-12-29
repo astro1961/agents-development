@@ -266,6 +266,8 @@ def _parse_docx(raw: bytes) -> str:
                     rows.append([c.replace("|", "\\|").replace("\n", " ") for c in cells])
             if rows:
                 width = max(len(r) for r in rows)
+                if width * len(rows) > MAX_DOCX_XML_BYTES // 32:
+                    raise RejectedArguments
                 norm = [r + [""] * (width - len(r)) for r in rows]
                 table_lines = [
                     "| " + " | ".join(norm[0]) + " |",
@@ -523,7 +525,7 @@ class Workspace:
 
     @contextmanager
     def _open_dir(self, parts: tuple[str, ...], *, create: bool = False) -> Iterator[int]:
-        cur = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        cur = os.open(self.root, _OPEN_DIR_FLAGS)
         try:
             for part in parts:
                 if _is_blocked_segment(part):
@@ -839,6 +841,7 @@ class Workspace:
         self,
         start_parts: tuple[str, ...],
         *,
+        more_roots: tuple[tuple[str, ...], ...] = (),
         pattern: str = "*",
         max_entries: int = 100,
         max_depth: int = MAX_LIST_DEPTH,
@@ -848,7 +851,9 @@ class Workspace:
         truncated = False
         has_glob = any(ch in pattern for ch in "*?[")
         pat_cf = pattern.casefold()
-        queue: deque[tuple[tuple[str, ...], int]] = deque([(start_parts, 0)])
+        roots = dict.fromkeys((start_parts, *more_roots))
+        queue: deque[tuple[tuple[str, ...], int]] = deque((root, 0) for root in roots)
+        queued = set(roots)
         while queue:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError
@@ -900,8 +905,12 @@ class Workspace:
                             truncated = True
                             return entries, truncated
                         entries.append((rel, is_dir, info.st_size))
-                    if is_dir and depth < max_depth:
-                        subdirs.append(rel_parts)
+                    if is_dir and rel_parts not in queued:
+                        if depth < max_depth:
+                            subdirs.append(rel_parts)
+                            queued.add(rel_parts)
+                        else:
+                            truncated = True
                 for child_parts in subdirs:
                     queue.append((child_parts, depth + 1))
         return entries, truncated
@@ -971,6 +980,19 @@ class Workspace:
             f"Каталог: {'/'.join(parts) or '.'} · найдено: {len(entries)}", "\n".join(lines)
         )
 
+    def _document_text(self, rel: str, timeout: float) -> tuple[str, str]:
+        suffix = Path(rel).suffix.casefold()
+        if suffix == ".docx":
+            rel, data = self.open_read_bytes(rel, max_bytes=MAX_DOCX_BYTES)
+            try:
+                return rel, _parse_docx(data)
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
+                raise ValueError("invalid_docx") from exc
+        if suffix == ".pdf":
+            rel, data = self.open_read_bytes(rel, max_bytes=MAX_PDF_BYTES)
+            return rel, _parse_pdf(data, timeout)
+        return self.read_text(rel)
+
     def file_read(self, args: Arguments, timeout: float) -> str:
         raw_path = text_arg(args, "path")
         start_line = _int_arg(args, "start_line", 1, minimum=1, maximum=100_000) or 1
@@ -984,14 +1006,7 @@ class Workspace:
         is_docx = suffix == ".docx"
         is_pdf = suffix == ".pdf"
         try:
-            if is_docx:
-                rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_DOCX_BYTES)
-                text = _parse_docx(raw_bytes)
-            elif is_pdf:
-                rel, raw_bytes = self.open_read_bytes(norm_rel, max_bytes=MAX_PDF_BYTES)
-                text = _parse_pdf(raw_bytes, timeout)
-            else:
-                rel, text = self.read_text(norm_rel, max_bytes=MAX_READ_BYTES)
+            rel, text = self._document_text(norm_rel, timeout)
         except InvalidArguments:
             raise
         except IsADirectoryError:
@@ -1124,41 +1139,71 @@ class Workspace:
         LOG.info("file_read", extra={"rows": len(kept)})
         return self.wrap_data(header, body)
 
+    def find_local(self, arg: str) -> str:
+        folders, sep, query = arg.partition(" -- ")
+        if not sep:
+            return "Используйте /find docs;reports -- текст или /find . -- текст"
+        try:
+            return self.file_search({"folders": folders, "query": query}, 15)
+        except RejectedArguments:
+            return "Путь запрещён политикой рабочей папки."
+        except InvalidArguments:
+            return "Укажите от 1 до 8 папок через ; и запрос до 200 символов."
+        except TimeoutError:
+            return "Время поиска истекло. Уточните папку или запрос."
+
     def file_search(self, args: Arguments, timeout: float) -> str:
         query = text_arg(args, "query").strip()
-        if len(query) > 200 or not query.isprintable():
+        if not query or len(query) > 200 or not query.isprintable():
             raise InvalidArguments
-        raw_path = text_arg(args, "path", ".")
+        if "folders" in args:
+            folders = text_arg(args, "folders").split(";")
+            if "path" in args or len(folders) > 8 or any(not s.strip() for s in folders):
+                raise InvalidArguments
+        else:
+            folders = [text_arg(args, "path", ".")]
         ext = text_arg(args, "ext", "").strip().casefold()
         if ext and not ext.startswith("."):
             ext = "." + ext
         if ext and not re.fullmatch(r"\.[a-z0-9_-]{1,12}", ext):
             raise InvalidArguments
-        parts = self._norm(raw_path, allow_root=True)
+        roots = tuple(self._norm(folder, allow_root=True) for folder in folders)
         deadline = time.monotonic() + timeout
         try:
-            entries, _ = self._walk_entries(parts, max_entries=MAX_SEARCH_FILES, deadline=deadline)
+            for parts in roots:
+                with self._open_dir(parts):
+                    pass
+            entries, truncated = self._walk_entries(
+                roots[0], more_roots=roots[1:], max_entries=MAX_SEARCH_FILES, deadline=deadline
+            )
         except FileNotFoundError:
-            hint = self._suggest_missing(parts)
-            return ActionError(f"Каталог «{'/'.join(parts) or '.'}» не найден.{hint}")
+            return ActionError(f"Каталог «{'/'.join(parts) or '.'}» не найден.")
+        except OSError:
+            return ActionError("Не удалось прочитать выбранные папки.")
         words = [w.casefold() for w in re.findall(r"[^\W_]+", query) if len(w) >= 2]
         needle = query.casefold()
         hits: list[str] = []
-        scanned = 0
+        scanned = skipped = 0
         vocab: dict[str, str] = {}
-        for rel, is_dir, size in entries:
+        for rel, is_dir, _size in entries:
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            if is_dir or size > MAX_READ_BYTES:
-                continue
             suffix = Path(rel.casefold()).suffix
-            if suffix in _BINARY_SKIP_SUFFIXES:
+            if is_dir or (ext and suffix != ext):
                 continue
-            if ext and suffix != ext:
+            if suffix in _BINARY_SKIP_SUFFIXES and suffix not in {".docx", ".pdf"}:
                 continue
             try:
-                _, content = self.read_text(rel, max_bytes=MAX_READ_BYTES)
-            except (FileNotFoundError, OSError, ValueError, RejectedArguments):
+                _, content = self._document_text(rel, deadline - time.monotonic())
+            except TimeoutError:
+                raise
+            except (OSError, ValueError):
+                skipped += 1
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if suffix == ".pdf" and not content.strip():
+                skipped += 1
                 continue
             content = mask_secrets(content)
             scanned += 1
@@ -1166,9 +1211,15 @@ class Workspace:
             for idx, line in enumerate(content.splitlines(), start=1):
                 folded = line.casefold()
                 if needle in folded or (len(words) >= 2 and all(w in folded for w in words)):
-                    hits.append(f"{rel}:{idx}: {line.strip()[:220]}")
+                    pos = folded.find(needle)
+                    if pos < 0:
+                        pos = min(folded.find(w) for w in words)
+                    start = max(0, pos - 30)
+                    sample = ("…" if start else "") + line[start : start + 240].strip()
+                    hits.append(f"{rel}:{idx}: {sample}")
                     file_hits += 1
                     if file_hits >= 5 or len(hits) >= 25:
+                        truncated = True
                         break
             if not hits and len(vocab) < 4000:
                 for tok in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9_]{4,48}", content):
@@ -1180,6 +1231,11 @@ class Workspace:
             if len(hits) >= 25:
                 break
         LOG.info("file_searched", extra={"rows": len(hits)})
+        header = f"Поиск по файлам (проверено: {scanned} · совпадений: {len(hits)})"
+        if skipped:
+            header += f" · пропущено: {skipped}"
+        if truncated:
+            header += " · результаты ограничены"
         if not hits:
             suggestions: list[str] = []
             probes = (
@@ -1195,16 +1251,14 @@ class Workspace:
                         suggestions.append(orig)
             if suggestions:
                 return self.wrap_data(
-                    f"Поиск по файлам (проверено: {scanned})",
+                    header,
                     "Точных совпадений не найдено. Похожие слова в файлах: "
                     + ", ".join(suggestions[:5])
                     + ".",
                 )
-            return self.wrap_data(
-                f"Поиск по файлам (проверено: {scanned})", "Совпадений не найдено."
-            )
+            return self.wrap_data(header, "Совпадений не найдено.")
         return self.wrap_data(
-            f"Поиск по файлам (проверено: {scanned} · совпадений: {len(hits)})",
+            header,
             "\n".join(hits),
         )
 
@@ -1301,10 +1355,14 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_search",
-                    "Поиск текста по файлам рабочей папки.",
+                    "Поиск в тексте, DOCX и PDF. Файл:строка соответствует file_read.",
                     {
                         "query": Parameter(description="Искомый текст"),
                         "path": Parameter(description="Подпапка", required=False),
+                        "folders": Parameter(
+                            description="Вместо path до 8 папок через ; например docs;reports",
+                            required=False,
+                        ),
                         "ext": Parameter(description="Расширение (md, py, csv)", required=False),
                     },
                     reads_private=True,

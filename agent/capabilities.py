@@ -158,7 +158,10 @@ class SkillCapability(Capability):
 
 
 class FilesCapability(Capability):
-    commands = {"/files": "список файлов в рабочей папке или /files подпапка"}
+    commands = {
+        "/files": "список файлов в рабочей папке или /files подпапка",
+        "/find": "локальный поиск · /find docs;reports -- текст",
+    }
     hints: tuple[str, ...] = ()
 
     def __init__(self, profile: Profile, stack: ExitStack) -> None:
@@ -175,6 +178,8 @@ class FilesCapability(Capability):
         parts = line.strip().split(None, 1)
         cmd = parts[0] if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd.casefold() == "/find":
+            return self.workspace.find_local(arg)
         if cmd.casefold() == "/files":
             return self.workspace.list_local(arg or ".")
         return None
