@@ -1,7 +1,9 @@
 """Only explicitly registered, permitted tools can run."""
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from types import MappingProxyType
 from typing import Literal
 
@@ -111,6 +113,15 @@ class ToolSpec:
         object.__setattr__(self, "sends_external", sends_external)
         object.__setattr__(self, "untrusted_output", untrusted_output)
         object.__setattr__(self, "domain", domain)
+
+    @cached_property
+    def context_chars(self) -> int:
+        """Only count the frozen definition once. The active set changes each step."""
+        return (
+            len(self.name)
+            + len(self.description)
+            + len(json.dumps(self.schema(), ensure_ascii=False))
+        )
 
     def schema(self) -> dict[str, object]:
         return {

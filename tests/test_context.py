@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent.budget import Budget
 from agent.config import Limits, demo_profile
@@ -15,6 +15,22 @@ from agent.tools import ToolCall, ToolSpec
 
 
 class ContextTests(unittest.TestCase):
+    def test_context_cost_reuses_only_immutable_tool_schema(self) -> None:
+        first = ToolSpec("test", "описание", ("arg",))
+        other = ToolSpec("test", "новое описание", ("arg", "extra"))
+        req = Request("i", (Message("user", "q"),), (first,))
+        original = ToolSpec.schema
+        with patch.object(ToolSpec, "schema", autospec=True, side_effect=original) as schema:
+            _, base = req.fit_context(5000)
+            _, expanded = replace(req, messages=(Message("user", "question"),)).fit_context(5000)
+            self.assertEqual(expanded - base, 7)
+            self.assertEqual(schema.call_count, 1)
+            _, different = replace(req, tools=(other,)).fit_context(5000)
+            self.assertGreater(different, base)
+            self.assertEqual(schema.call_count, 2)
+            _, empty = replace(req, tools=()).fit_context(5000)
+            self.assertEqual(empty, 2)
+
     def test_fold_only_successful_file_results_before_the_next_model_step(self) -> None:
         value = "повторяемая строка " * 6
         text = f"data\n<file_data>\n1: {value}\n2: {value}\n3: конец\n</file_data>"

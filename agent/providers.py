@@ -173,10 +173,7 @@ class Request:
 
     def fit_context(self, limit: int) -> tuple["Request", int]:
         """Fold repeated file lines before shortening results or dropping whole turns."""
-        base_size = len(self.instructions)
-        for tool in self.tools:
-            base_size += len(tool.name) + len(tool.description)
-            base_size += len(json.dumps(tool.schema(), ensure_ascii=False))
+        base_size = len(self.instructions) + sum(tool.context_chars for tool in self.tools)
 
         msgs = list(self.messages)
         size = base_size + sum(message_cost(m) for m in msgs)
