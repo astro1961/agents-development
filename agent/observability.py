@@ -120,6 +120,9 @@ class EventFormatter(logging.Formatter):
             "reasoning_tokens",
             "rows",
             "reason_code",
+            "finish_reason",
+            "has_content",
+            "proposed_calls",
             "exc_type",
         ):
             if key in record.__dict__:

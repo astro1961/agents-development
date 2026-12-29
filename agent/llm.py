@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from http.client import (
     BadStatusLine,
     HTTPConnection,
@@ -303,26 +303,62 @@ def _iter_sse_lines(
             yield line
 
 
+@dataclass
+class _ResponseInfo:
+    """Only local codes and counters cross the transport logging boundary."""
+
+    code: str = "response_too_large"
+    finish: str = "missing"
+    has_content: bool = False
+    proposed_calls: int = 0
+
+    def observe_finish(self, value: object) -> None:
+        if value is not None:
+            self.finish = (
+                value
+                if isinstance(value, str)
+                and value in {"stop", "tool_calls", "length", "content_filter", "function_call"}
+                else "other"
+            )
+
+    def fields(self, code: str) -> dict[str, object]:
+        return {
+            "reason_code": code,
+            "finish_reason": self.finish,
+            "has_content": self.has_content,
+            "proposed_calls": self.proposed_calls,
+        }
+
+
 def _decode_data(
-    data: object, *, reasoning_chars: int = 0, workers_ai: bool = False
+    data: object, *, info: _ResponseInfo, reasoning_chars: int = 0, workers_ai: bool = False
 ) -> ModelResponse:
     counts: dict[str, int] = {}
+    info.code = "invalid_structure"
     try:
         if not isinstance(data, dict):
             raise ValueError
         counts = _parse_usage(data.get("usage"))
         choice = data["choices"][0]
         message = choice.get("message") or {}
-        reason = choice["finish_reason"]
+        reason = choice.get("finish_reason")
+        info.observe_finish(reason)
+        calls = message.get("tool_calls")
+        content = message.get("content")
+        info.has_content = isinstance(content, str) and bool(content.strip())
+        info.proposed_calls = len(calls) if isinstance(calls, list) else 0
         reasoning_chars += _reasoning_size(message)
         if counts:
             LOG.info("model_usage", extra=counts)
         if reason == "length":
             return ModelResponse(None, counts, reason, reasoning_chars)
-        calls = message.get("tool_calls")
-        content = message.get("content")
+        if reason not in ("stop", "tool_calls"):
+            info.code = "unknown_finish" if reason is not None else "missing_finish"
+            raise ValueError
+        info.code = "invalid_tool_call"
         empty_text = content is None or (isinstance(content, str) and not content.strip())
         if not calls and reason == "stop":
+            info.code = "empty_content" if empty_text else "invalid_content"
             if isinstance(content, str) and content.strip():
                 return ModelResponse(Answer(content), counts, reason, reasoning_chars)
         if (
@@ -333,6 +369,7 @@ def _decode_data(
             batch = tuple(_call(call) for call in calls)
             normalized = _normalize_batch(batch, workers_ai=workers_ai)
             if normalized is None:
+                info.code = "duplicate_call_id"
                 raise ProviderFailure(
                     "invalid_response", usage=counts, reasoning_chars=reasoning_chars
                 )
@@ -353,12 +390,20 @@ def _decode_data(
     raise ProviderFailure("invalid_response", usage=counts, reasoning_chars=reasoning_chars)
 
 
-def decode(raw: bytes, *, reasoning_chars: int = 0, workers_ai: bool = False) -> ModelResponse:
+def decode(
+    raw: bytes,
+    *,
+    reasoning_chars: int = 0,
+    workers_ai: bool = False,
+    info: _ResponseInfo | None = None,
+) -> ModelResponse:
+    info = info or _ResponseInfo()
+    info.code = "invalid_json"
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise ProviderFailure("invalid_response", reasoning_chars=reasoning_chars) from None
-    return _decode_data(data, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
+    return _decode_data(data, info=info, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
 
 
 def read_stream(
@@ -369,7 +414,9 @@ def read_stream(
     workers_ai: bool = False,
     sock: object = None,
     emit_reasoning: Callable[[str], None] | None = None,
+    info: _ResponseInfo | None = None,
 ) -> ModelResponse:
+    info = info or _ResponseInfo()
     content: list[str] = []
     fragments: dict[int, dict[str, Any]] = {}
     by_id: dict[str, int] = {}
@@ -386,6 +433,7 @@ def read_stream(
             if raw == b"[DONE]":
                 done = True
                 break
+            info.code = "invalid_sse"
             event = json.loads(raw)
             if not isinstance(event, dict):
                 raise ProviderFailure(
@@ -401,6 +449,7 @@ def read_stream(
                 continue
             choice = event["choices"][0]
             finish = choice.get("finish_reason") or finish
+            info.observe_finish(finish)
             delta = choice.get("delta") or {}
             if reasoning := _reasoning_text(delta):
                 reasoning_chars += len(reasoning)
@@ -414,11 +463,13 @@ def read_stream(
                     raise ProviderFailure(
                         "invalid_response", usage=counts, reasoning_chars=reasoning_chars
                     )
+                info.has_content |= bool(text.strip())
                 content.append(text)
                 if emit is not None:
                     emit(text)
             delta_calls = delta.get("tool_calls") or ()
             for pos, call in enumerate(delta_calls):
+                info.code = "invalid_sse_tool_call"
                 # Gemini can send parallel calls as separate events, each without index.
                 # An explicit index still identifies argument fragments in OpenAI streams.
                 cid = call.get("id") or ""
@@ -442,6 +493,7 @@ def read_stream(
                 entry = fragments.setdefault(
                     index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
+                info.proposed_calls = len(fragments)
                 if cid:
                     by_id[cid] = index
                     if entry["id"] != cid:
@@ -451,7 +503,9 @@ def read_stream(
                 function = call.get("function") or {}
                 for key in ("name", "arguments"):
                     entry["function"][key] += function.get(key) or ""
+            info.code = "response_too_large"
         if not done:
+            info.code = "incomplete_sse"
             raise ProviderFailure("invalid_response", usage=counts, reasoning_chars=reasoning_chars)
         message: dict[str, Any] = {"content": "".join(content)}
         if fragments:
@@ -461,7 +515,9 @@ def read_stream(
                     fragment["id"] = None
             message["tool_calls"] = calls
         result = {"choices": [{"message": message, "finish_reason": finish}], "usage": counts}
-        return _decode_data(result, reasoning_chars=reasoning_chars, workers_ai=workers_ai)
+        return _decode_data(
+            result, info=info, reasoning_chars=reasoning_chars, workers_ai=workers_ai
+        )
     except ProviderFailure as exc:
         if (counts and not exc.usage) or (reasoning_chars and not exc.reasoning_chars):
             raise ProviderFailure(
@@ -548,6 +604,8 @@ class OpenAICompatibleProvider:
             body.update(stream=True, stream_options={"include_usage": True})
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         status = 0
+        info = _ResponseInfo()
+        outcome = "request_failed"
         LOG.info("model_request")
         try:
             for attempt in range(_MAX_RETRIES + 1):
@@ -626,12 +684,13 @@ class OpenAICompatibleProvider:
                             workers_ai=workers_ai,
                             sock=conn.sock,
                             emit_reasoning=self.emit_reasoning,
+                            info=info,
                         )
                         if isinstance(response, HTTPResponse) and not response.will_close:
                             tail_ok = _drain_stream_tail(response, conn.sock, deadline)
                     else:
                         raw = _read_body(response, conn.sock, deadline)
-                        result = decode(raw, workers_ai=workers_ai)
+                        result = decode(raw, workers_ai=workers_ai, info=info)
                     keep_alive = (
                         tail_ok
                         and isinstance(conn, HTTPConnection)
@@ -640,6 +699,7 @@ class OpenAICompatibleProvider:
                         and not response.will_close
                         and conn.sock is not None
                     )
+                    outcome = "ok"
                     return result
                 finally:
                     if keep_alive:
@@ -647,6 +707,11 @@ class OpenAICompatibleProvider:
                     else:
                         conn.close()
             raise ProviderFailure("provider_error")
+        except ProviderFailure as exc:
+            if exc.status == "invalid_response":
+                outcome = info.code
+                LOG.warning("invalid_response", extra=info.fields(outcome))
+            raise
         except TimeoutError:
             raise
         except (HTTPException, OSError):
@@ -656,7 +721,11 @@ class OpenAICompatibleProvider:
         finally:
             LOG.info(
                 "model_finished",
-                extra={"status": status, "duration_ms": int((time.monotonic() - start) * 1000)},
+                extra={
+                    "status": status,
+                    "duration_ms": int((time.monotonic() - start) * 1000),
+                    **info.fields(outcome),
+                },
             )
 
 

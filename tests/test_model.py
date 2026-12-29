@@ -10,6 +10,7 @@ from agent.config import Limits, Profile, load_profile
 from agent.core import run_task
 from agent.demo import calculate
 from agent.llm import NVIDIAProvider, decode, payload, read_stream
+from agent.observability import EventFormatter
 from agent.providers import Answer, Message, ModelResponse, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import InvalidArguments, ToolCall
@@ -46,6 +47,71 @@ class ModelTests(unittest.TestCase):
             provider="nvidia",
         )
         self.session = self.enterContext(open_session(self.profile))
+
+    def test_http_200_diagnostics_are_fixed_and_private(self) -> None:
+        for raw, code, finish, has_text, calls, stream in (
+            (response("stop", content=" "), "empty_content", "stop", False, 0, False),
+            (
+                response("private_marker", content="private_marker"),
+                "unknown_finish",
+                "other",
+                True,
+                0,
+                False,
+            ),
+            (
+                response("tool_calls", tool_calls=[{"function": {"name": "private_marker"}}]),
+                "invalid_tool_call",
+                "tool_calls",
+                False,
+                1,
+                False,
+            ),
+            (b"private_marker", "invalid_json", "missing", False, 0, False),
+            (b"data: private_marker\n", "invalid_sse", "missing", False, 0, True),
+            (
+                b'data: {"choices":[{"delta":{"content":"private_marker"}}]}\n',
+                "incomplete_sse",
+                "missing",
+                True,
+                0,
+                True,
+            ),
+            (response("stop", content="private_marker"), "ok", "stop", True, 0, False),
+        ):
+            with (
+                self.subTest(code=code),
+                patch("agent.llm.HTTPSConnection") as http,
+                self.assertLogs("agent", level="INFO") as log,
+            ):
+                reply = http.return_value.getresponse.return_value
+                reply.status = 200
+                reply.read.return_value = raw
+                reply.readline.side_effect = io.BytesIO(raw).readline
+                result = run_task(
+                    "q",
+                    self.session,
+                    NVIDIAProvider("placeholder", emit=Mock() if stream else None),
+                )
+            self.assertEqual(result.status, "ok" if code == "ok" else "invalid_response")
+            formatter = EventFormatter()
+            events = [json.loads(formatter.format(record)) for record in log.records]
+            self.assertNotIn("private_marker", str(events))
+            for event in events:
+                if event["event"] in {"model_finished", "invalid_response"}:
+                    self.assertEqual(
+                        (
+                            event["reason_code"],
+                            event["finish_reason"],
+                            event["has_content"],
+                            event["proposed_calls"],
+                        ),
+                        (code, finish, has_text, calls),
+                    )
+            self.assertEqual(
+                sum(ev["event"] == "invalid_response" for ev in events), int(code != "ok")
+            )
+            self.assertEqual(sum(ev["event"] == "model_finished" for ev in events), 1)
 
     def test_model_settings_and_validation(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))

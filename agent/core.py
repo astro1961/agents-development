@@ -598,7 +598,12 @@ def run_task(
                 answer = session.web.answer(decision.text) if session.web else decision.text
                 if answer is None:
                     assert session.web is not None
-                    diagnostic = {"reason_code": session.web.citation_issue}
+                    diagnostic = {
+                        "reason_code": session.web.citation_issue,
+                        "finish_reason": "stop" if response.finish_reason == "stop" else "other",
+                        "has_content": True,
+                        "proposed_calls": 0,
+                    }
                     if citation_retry or steps >= limits.max_steps or not budget.has_step():
                         LOG.warning("invalid_citations", extra=diagnostic)
                         return finish("invalid_citations")
