@@ -371,7 +371,7 @@ class Tasks:
         state = "выполнена" if updated.done else "открыта"
         return f"Обновлена задача {updated.ident} ({state}): {updated.text}"
 
-    def delete_item(self, raw_id: str, *, for_tool: bool) -> str:
+    def delete_item(self, raw_id: str, *, for_tool: bool, expected: TaskItem | None = None) -> str:
         ident = _normalize_id(raw_id, for_tool=for_tool)
         with locked(self.path):
             items, extra, next_id, duplicates = self._load_unlocked()
@@ -379,6 +379,10 @@ class Tasks:
                 raise MemoryErrorLocal(
                     f"В tasks.md есть дублирующиеся ID ({', '.join(sorted(set(duplicates)))}). "
                     "Исправьте файл вручную."
+                )
+            if expected is not None and expected not in items:
+                return ActionError(
+                    f"Задача {ident} изменилась или удалена. Нужно новое подтверждение."
                 )
             kept = [it for it in items if it.ident != ident]
             if len(kept) == len(items):
@@ -565,9 +569,11 @@ class Tasks:
             return ActionError(str(exc))
         return msg
 
-    def tool_delete(self, args: Arguments, timeout: float) -> str:
+    def tool_delete(
+        self, args: Arguments, timeout: float, *, expected: TaskItem | None = None
+    ) -> str:
         try:
-            msg = self.delete_item(text_arg(args, "task_id"), for_tool=True)
+            msg = self.delete_item(text_arg(args, "task_id"), for_tool=True, expected=expected)
         except MemoryErrorLocal as exc:
             return ActionError(str(exc))
         return msg

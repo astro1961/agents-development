@@ -4,11 +4,20 @@ import time
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 
 from .budget import Budget
-from .checkpoint import FILE_TOOLS, TASK_TOOLS, Checkpoint, Receipt, operation_key, workspace_id
+from .checkpoint import (
+    FILE_TOOLS,
+    TASK_TOOLS,
+    Checkpoint,
+    Receipt,
+    operation_key,
+    session_tasks,
+    workspace_id,
+)
 from .guard import Approval, Deny, StepStatus, TaskEvents
 from .harness import Session
 from .observability import LOG, public_status, safe
@@ -339,7 +348,14 @@ def run_task(
             declined_tools.add(call.name)
             return "Ошибка: вызов запрещён политикой изоляции в этом ходе.", True
         if verdict == "ask":
-            decision = confirm(call)
+            preview = call
+            if call.name == "task_delete" and (tasks := session_tasks(session)) is not None:
+                item = tasks.get_item(str(call.arguments["task_id"]))
+                if item is None:
+                    return failure(call, "Задача не найдена.")
+                preview = replace(call, approval_detail=item.render_line())
+                tool = replace(tool, execute=partial(tasks.tool_delete, expected=item))
+            decision = confirm(preview)
             if decision is not True:
                 reason = (
                     decision.reason if isinstance(decision, Deny) else "Отклонено пользователем."

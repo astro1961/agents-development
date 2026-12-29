@@ -48,6 +48,25 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_delete_checks_the_exact_preview_after_confirmation(self) -> None:
+        session = self.chat()
+        other = self.chat()
+        session.local("/task add первый")
+        call = ToolCall("task_delete", {"task_id": "T1"})
+
+        def confirm(preview: ToolCall) -> bool:
+            other.local("/task done T1")
+            return True
+
+        result = run_task("удали", session, bot(call, Answer("готово")), approve=confirm)
+        self.assertIn("изменилась", result.answer or "")
+        self.assertIn("первый", other.local("/tasks all") or "")
+        approved = Mock(return_value=True)
+        result = run_task("удали", session, bot(call, Answer("готово")), approve=approved)
+        self.assertIn("первый", approved.call_args.args[0].approval_detail)
+        self.assertEqual(result.answer, "готово")
+        self.assertNotIn("первый", other.local("/tasks all") or "")
+
     def test_resume_verifies_before_retry_and_only_executes_missing_step(self) -> None:
         session = self.chat()
         approve = Mock(side_effect=[True, KeyboardInterrupt()])

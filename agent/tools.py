@@ -127,6 +127,7 @@ class ToolCall:
     arguments: Arguments
     call_id: str | None = field(default=None, compare=False)
     google_thought_signature: str | None = field(default=None, compare=False, repr=False)
+    approval_detail: str = field(default="", compare=False, repr=False)
 
 
 def canonical_call(call: ToolCall) -> tuple[str, tuple[tuple[str, Value], ...]]:

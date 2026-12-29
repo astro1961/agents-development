@@ -26,7 +26,7 @@ def _workspace(session: "Session") -> Workspace | None:
     return getattr(session.capabilities.get("files"), "workspace", None)
 
 
-def _tasks(session: "Session") -> Tasks | None:
+def session_tasks(session: "Session") -> Tasks | None:
     return getattr(session.capabilities.get("tasks"), "tasks", None)
 
 
@@ -85,7 +85,7 @@ class Receipt:
                 raise MemoryErrorLocal(_CONFLICT)
             digest = ws.last_write[1]
         else:
-            tasks = _tasks(session)
+            tasks = session_tasks(session)
             if not tasks or not tasks.last_write:
                 raise MemoryErrorLocal(_CONFLICT)
             target, digest = tasks.last_write
@@ -104,7 +104,7 @@ class Receipt:
             _, raw = ws.open_read_bytes(self.target)
             actual = sha256(raw).hexdigest()
         else:
-            tasks = _tasks(session)
+            tasks = session_tasks(session)
             if not tasks or not re.fullmatch(r"T[0-9]+", self.target):
                 raise MemoryErrorLocal(_CONFLICT)
             actual = tasks.revision()
@@ -124,7 +124,7 @@ class Checkpoint:
     def prepare(self, session: "Session", call: ToolCall) -> None:
         """A previous successful write cannot serve as evidence for a new call."""
         self.verify(session)
-        ws, tasks = _workspace(session), _tasks(session)
+        ws, tasks = _workspace(session), session_tasks(session)
         if call.name in FILE_TOOLS and ws:
             ws.last_write = None
         elif call.name in TASK_TOOLS and tasks:

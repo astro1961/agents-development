@@ -426,6 +426,7 @@ def format_approval_preview(
     if name == "task_delete":
         task_id = safe(str(args.get("task_id", "")))
         frags.append(("bold", f"  {task_id}"))
+        detail = call.approval_detail or detail
         if detail:
             frags.append(("", f"  «{safe(detail)}»"))
         return FormattedText(frags)
@@ -721,17 +722,6 @@ class _ChatView:
         is_web = call.name in {"web_search", "web_extract"}
         if is_web and self.web_approved_session:
             return True
-        detail = ""
-        if call.name == "task_delete":
-            tasks_cap = self.session.capabilities.get("tasks")
-            tasks_obj = getattr(tasks_cap, "tasks", None)
-            if tasks_obj is not None and "task_id" in call.arguments:
-                try:
-                    item = tasks_obj.get_item(str(call.arguments["task_id"]))
-                    if item is not None:
-                        detail = item.text
-                except (OSError, MemoryErrorLocal):
-                    pass
         full = False
         ask_label = (
             "  Разрешить веб-вызов? [да/сессия/Нет] "
@@ -739,7 +729,7 @@ class _ChatView:
             else "  Разрешить этот вызов? [да/Нет] "
         )
         while True:
-            preview = format_approval_preview(call, detail=detail, full=full)
+            preview = format_approval_preview(call, full=full)
             if self.tty:
                 print_formatted_text(preview)
                 if is_web:
