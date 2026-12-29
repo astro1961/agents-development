@@ -218,6 +218,79 @@ def _docx_para_text(para: ET.Element) -> str:
     return "".join(parts).strip()
 
 
+def _make_docx(content: str) -> bytes:
+    """Produce a self-contained Word file from text and Markdown-style headings."""
+    if not content.strip() or re.search(
+        r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", content
+    ):
+        raise RejectedArguments
+    if has_secret(content):
+        raise RejectedArguments
+    lines = content.splitlines()
+    if len(content.encode()) > MAX_WRITE_BYTES or len(lines) > 5000:
+        raise ValueError("write_too_large")
+    doc = ET.Element("w:document", {"xmlns:w": _DOCX_NS})
+    body = ET.SubElement(doc, "w:body")
+    for line in lines:
+        paragraph = ET.SubElement(body, "w:p")
+        if heading := _HEADING.fullmatch(line):
+            level = len(heading[1])
+            props = ET.SubElement(paragraph, "w:pPr")
+            ET.SubElement(props, "w:pStyle", {"w:val": f"Heading{level}"})
+            line = heading[2]
+        run = ET.SubElement(paragraph, "w:r")
+        for i, part in enumerate(line.split("\t")):
+            if i:
+                ET.SubElement(run, "w:tab")
+            ET.SubElement(run, "w:t", {"xml:space": "preserve"}).text = part
+
+    styles = ET.Element("w:styles", {"xmlns:w": _DOCX_NS})
+    for level, size in enumerate((22, 36, 30, 26, 24, 22, 22)):
+        name = f"Heading{level}" if level else "Normal"
+        attrs = {"w:type": "paragraph", "w:styleId": name}
+        if not level:
+            attrs["w:default"] = "1"
+        style = ET.SubElement(styles, "w:style", attrs)
+        ET.SubElement(style, "w:name", {"w:val": f"heading {level}" if level else name})
+        if level:
+            ET.SubElement(style, "w:basedOn", {"w:val": "Normal"})
+            p = ET.SubElement(style, "w:pPr")
+            ET.SubElement(p, "w:keepNext")
+            ET.SubElement(p, "w:spacing", {"w:before": "240", "w:after": "100"})
+            ET.SubElement(p, "w:outlineLvl", {"w:val": str(level - 1)})
+        r = ET.SubElement(style, "w:rPr")
+        if level:
+            ET.SubElement(r, "w:b")
+        ET.SubElement(r, "w:sz", {"w:val": str(size)})
+
+    package_ns = "http://schemas.openxmlformats.org/package/2006"
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            f'<Types xmlns="{package_ns}/content-types">'
+            '<Default Extension="rels" '
+            'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            f'<Override PartName="/word/document.xml" ContentType="{mime}.document.main+xml"/>'
+            f'<Override PartName="/word/styles.xml" ContentType="{mime}.styles+xml"/></Types>',
+        )
+        for path, kind, target in (
+            ("_rels/.rels", "officeDocument", "word/document.xml"),
+            ("word/_rels/document.xml.rels", "styles", "styles.xml"),
+        ):
+            archive.writestr(
+                path,
+                f'<Relationships xmlns="{package_ns}/relationships">'
+                f'<Relationship Id="rId1" Type="{rel_ns}/{kind}" Target="{target}"/>'
+                "</Relationships>",
+            )
+        archive.writestr("word/document.xml", ET.tostring(doc, encoding="utf-8"))
+        archive.writestr("word/styles.xml", ET.tostring(styles, encoding="utf-8"))
+    return output.getvalue()
+
+
 def _parse_docx(raw: bytes) -> str:
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw), "r")
@@ -1266,16 +1339,31 @@ class Workspace:
         raw_path = text_arg(args, "path")
         content = text_arg(args, "content")
         mode = text_arg(args, "mode", "create")
+        docx = raw_path.strip().casefold().endswith(".docx")
         try:
-            rel, size = self.write_text(raw_path, content, mode=mode)
+            if docx:
+                if mode != "create":
+                    return ActionError("Для DOCX доступно только создание нового файла.")
+                parts = normalize_rel(raw_path)
+                data = _make_docx(content)
+                with self._open_dir(parts[:-1], create=True) as fd, self._lock_dir(fd):
+                    self._publish_bytes(fd, parts[-1], data, create_only=True, target_mode=None)
+                    rel, size = "/".join(parts), len(data)
+                    self.last_write = (rel, sha256(data).hexdigest())
+            else:
+                rel, size = self.write_text(raw_path, content, mode=mode)
         except InvalidArguments:
             raise
         except FileExistsError:
+            if docx:
+                return ActionError("Документ уже существует. Выберите новое имя DOCX.")
             return ActionError(
                 "Файл уже существует. Используйте mode='overwrite' или mode='append', "
                 "либо file_patch для точечной правки."
             )
         except ValueError as exc:
+            if docx and str(exc) == "write_too_large":
+                return ActionError("Предел DOCX — 128 КБ исходного текста и 5000 строк.")
             if str(exc) == "write_too_large":
                 return ActionError(f"Содержимое превышает лимит {MAX_WRITE_BYTES // 1024} КБ.")
             return ActionError("Не удалось записать файл.")
@@ -1374,7 +1462,7 @@ class Workspace:
             Tool(
                 ToolSpec(
                     "file_write",
-                    "Создать, перезаписать или дополнить текстовый файл.",
+                    "Записать текст. Для .docx только create, заголовки # и обычный текст.",
                     {
                         "path": Parameter(description="Путь к файлу"),
                         "content": Parameter(description="Содержимое"),

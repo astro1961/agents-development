@@ -365,6 +365,8 @@ def format_approval_preview(
         lines = content.splitlines()
         size = len(content.encode("utf-8"))
         frags.append(("bold", f"  {path}"))
+        if path.strip().casefold().endswith(".docx"):
+            frags.append(("bold", "  DOCX · только создание · # заголовки · исходный текст"))
         frags.append(("#6f8b99", f"  ({mode_ru} · {size} B · строк: {len(lines)})"))
         shown_lines = lines if full else lines[:8]
         for line in shown_lines:

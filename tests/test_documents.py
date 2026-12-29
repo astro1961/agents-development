@@ -5,12 +5,17 @@ import zipfile
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
+from xml.etree import ElementTree as ET
 
+from agent.chat import format_approval_preview
 from agent.config import load_profile
+from agent.core import run_task
 from agent.files import Workspace
+from agent.providers import Answer, ProviderFailure
 from agent.runtime import open_session
 from agent.storage import isolated_home
-from agent.tools import ActionError, InvalidArguments
+from agent.tools import ActionError, InvalidArguments, RejectedArguments, ToolCall
 from evals.live_eval import make_minimal_pdf
 
 
@@ -78,3 +83,52 @@ class DocumentTests(unittest.TestCase):
         (self.root / "docs/file.pdf").write_bytes(make_minimal_pdf("Revenue 1250"))
         result = self.ws.file_search({"query": "Revenue", "ext": ".pdf"}, 3)
         self.assertIn("docs/file.pdf:1: Revenue 1250", result)
+
+    def test_docx_creation_preview_confirmation_and_recovery(self) -> None:
+        content = "# Отчёт\n\n## Вывод\nКурс < 3 & Маяк"
+        call = ToolCall("file_write", {"path": "docs/out.docx", "content": content})
+        preview = "".join(item[1] for item in format_approval_preview(call, full=True))
+        self.assertIn("DOCX", preview)
+        self.assertIn("Курс < 3 & Маяк", preview)
+        profile = replace(self.profile, confirm_tools=frozenset())
+        target = self.root / "docs/out.docx"
+        with open_session(profile, chat=True) as chat:
+            approve = Mock(return_value=False)
+            model = Mock()
+            model.complete.side_effect = [call, Answer("стоп")]
+            run_task("создай", chat, model, approve=approve)
+            approve.assert_called_once()
+            self.assertFalse(target.exists())
+            model.complete.side_effect = [call, ProviderFailure("timeout")]
+            result = run_task("создай документ", chat, model, approve=lambda _: True)
+            self.assertEqual(result.status, "timeout")
+            self.assertTrue(target.exists())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            with zipfile.ZipFile(target) as package:
+                self.assertIsNone(package.testzip())
+                for part in package.namelist():
+                    ET.fromstring(package.read(part))
+                self.assertIn("word/styles.xml", package.namelist())
+            self.assertIn("## Вывод", self.ws.file_read({"path": "docs/out.docx"}, 3))
+            self.assertIn(
+                "Курс < 3 & Маяк", self.ws.file_search({"query": "курс", "ext": "docx"}, 3)
+            )
+        with open_session(profile, chat=True) as fresh:
+            self.assertIn("out.docx", fresh.local("/resume") or "")
+            model.complete.side_effect = [call, Answer("готово")]
+            self.assertEqual(run_task("дальше", fresh, model, approve=approve).tool_calls, 0)
+            approve.assert_called_once()
+
+    def test_docx_never_overwrites_or_encodes_invalid_data(self) -> None:
+        path = self.root / "docs/out.docx"
+        for bad in ("bad\x01text", "token=synthetic_marker"):
+            with self.assertRaises(RejectedArguments):
+                self.ws.file_write({"path": "docs/out.docx", "content": bad}, 1)
+        self.assertFalse(path.exists())
+        path.write_bytes(b"original")
+        for mode in ("create", "append", "overwrite"):
+            response = self.ws.file_write(
+                {"path": "docs/out.docx", "mode": mode, "content": "hello"}, 1
+            )
+            self.assertIsInstance(response, ActionError)
+            self.assertEqual(path.read_bytes(), b"original")

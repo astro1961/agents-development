@@ -88,6 +88,10 @@ class PermissionGate:
             return "deny"
         if spec.sends_external and not direct and (self.session_private or has_user_memory):
             return "ask"
+        if call.name == "file_write" and str(
+            call.arguments.get("path", "")
+        ).strip().casefold().endswith(".docx"):
+            return "ask"
         if call.name in self._confirm:
             return "ask"
         if spec.mutating and self.web_used_in_task:
