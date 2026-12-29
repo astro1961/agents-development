@@ -613,7 +613,8 @@ def _parse_write_payload(raw_data: str) -> tuple[list[str], list[list[str]], boo
     stripped = raw_data.strip()
     if stripped.startswith("["):
         try:
-            parsed = json.loads(stripped)
+            # Cells are written as text. Keep all decimal digits, including trailing zeros.
+            parsed = json.loads(stripped, parse_float=str)
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, list) and parsed:

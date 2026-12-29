@@ -37,6 +37,12 @@ def workspace_id(session: "Session") -> str:
     return sha256(f"{root}\0{info.st_dev}\0{info.st_ino}".encode()).hexdigest()
 
 
+def _receipt_number(token: str) -> float | str:
+    # Preserve existing receipt keys only when the JSON number round-trips exactly.
+    value = float(token)
+    return value if str(value) == token else token
+
+
 def operation_key(call: ToolCall) -> str:
     args = dict(call.arguments)
     if call.name in FILE_TOOLS:
@@ -49,7 +55,9 @@ def operation_key(call: ToolCall) -> str:
             data = str(args["data"]).strip()
             if data.startswith("["):
                 try:
-                    data = json.dumps(json.loads(data), ensure_ascii=False)
+                    data = json.dumps(
+                        json.loads(data, parse_float=_receipt_number), ensure_ascii=False
+                    )
                 except (ValueError, RecursionError):
                     pass
             args["data"] = data

@@ -237,6 +237,32 @@ with open_session(replace(load_profile(), workspace=Path(sys.argv[1])),chat=True
         approve.assert_not_called()
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
 
+    def test_table_decimal_lexemes_survive_interruption_and_json_spacing(self) -> None:
+        def entry(amount: str, space: str = "") -> ToolCall:
+            return ToolCall(
+                "table_write",
+                {"path": "s.csv", "data": '[{"sum":' + space + amount + "}]", "mode": "append"},
+            )
+
+        one, two = "999999999999999.99", "999999999999999.98"
+        interrupted = run_task(
+            "two amounts",
+            self.chat(),
+            bot(ToolBatch((entry(one), entry(two)))),
+            approve=Mock(side_effect=[True, KeyboardInterrupt()]),
+        )
+        self.assertEqual(interrupted.status, "cancelled")
+        fresh = self.chat()
+        fresh.local("/resume")
+        retry = run_task(
+            "continue",
+            fresh,
+            bot(ToolBatch((entry(one, " "), entry(two))), Answer("ok")),
+            approve=lambda _: True,
+        )
+        self.assertEqual((retry.status, retry.tool_calls), ("ok", 1))
+        self.assertEqual((self.root / "s.csv").read_text(), f"sum\n{one}\n{two}\n")
+
     def test_table_append_and_patch_avoid_replay(self) -> None:
         (self.root / "a.md").write_text("one")
         table = ToolCall(
