@@ -131,6 +131,7 @@ def run_task(
     completed_ok_calls: dict[tuple[str, tuple[tuple[str, str | int | bool], ...]], str] = {}
     mutated_ok_keys: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     declined_tools: set[str] = set()
+    needs_approval: list[str] = []
     declined_labels: list[str] = []
     unresolved_failures: dict[tuple[str, ...], tuple[str, str]] = {}
     final_only = False
@@ -361,6 +362,13 @@ def run_task(
             declined_tools.add(call.name)
             return "Ошибка: вызов запрещён политикой изоляции в этом ходе.", True
         if verdict == "ask":
+            if approve is None:
+                reason = "Подтверждение недоступно в этом режиме."
+                if spec.mutating:
+                    needs_approval.append(_mutation_target(call)[1])
+                    return failure(call, reason)
+                declined_tools.add(call.name)
+                return reason, True
             preview = call
             if call.name == "task_delete" and (tasks := session_tasks(session)) is not None:
                 item = tasks.get_item(str(call.arguments["task_id"]))
@@ -686,6 +694,13 @@ def run_task(
             close_plan()
             budget.refund_tools(reserved_calls)
             reserved_calls = 0
+            if needs_approval:
+                return finish(
+                    "approval_required",
+                    "Без подтверждения не выполнены изменения: "
+                    + ", ".join(needs_approval)
+                    + ". Запустите Smith в терминале без --json.",
+                )
             if consecutive_errors >= 3:
                 final_only = True
 

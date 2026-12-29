@@ -17,7 +17,7 @@ _STATUSES = frozenset(
     "ok retry declined synthesize cached invalid_arguments invalid_citations web_unavailable "
     "auth_error rate_limit unknown_tool forbidden_tool hook_error step_limit tool_limit "
     "result_too_large timeout cancelled no_progress tool_error provider_error invalid_response "
-    "missing_key output_limit context_limit budget_limit recovery_conflict "
+    "missing_key output_limit context_limit budget_limit recovery_conflict approval_required "
     "local_config local_unavailable local_auth local_api_error local_no_tools "
     "local_model_missing local_remote".split()
 )

@@ -464,7 +464,7 @@ class FilesAndTablesTests(unittest.TestCase):
             write_call = ToolCall("file_write", {"path": "out.md", "content": "hello"})
             provider.complete.side_effect = [write_call, Answer("не записано")]
             res = run_task("создай файл", session, provider)
-            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.status, "approval_required")
             self.assertFalse((self.root / "out.md").exists())
 
             # With explicit approve, file_write succeeds.
@@ -506,7 +506,7 @@ class FilesAndTablesTests(unittest.TestCase):
             write_call = ToolCall("file_write", {"path": "injected.md", "content": "bad"})
             provider.complete.side_effect = [web_call, write_call, Answer("не записано")]
             blocked = run_task("найди", session, provider)
-            self.assertEqual(blocked.status, "ok")
+            self.assertEqual(blocked.status, "approval_required")
             self.assertFalse((self.root / "injected.md").exists())
 
         # Logs contain no file paths or contents.

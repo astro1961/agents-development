@@ -12,6 +12,8 @@ from unittest.mock import patch
 from agent.cli import main
 from agent.config import load_profile
 from agent.observability import LOG_PATH, PrivateLog
+from agent.providers import Answer
+from agent.tools import ToolCall
 
 
 class CliTests(unittest.TestCase):
@@ -25,6 +27,21 @@ class CliTests(unittest.TestCase):
         with redirect_stderr(err), redirect_stdout(out), patch("sys.stdin", io.StringIO(stdin)):
             code = main(args)
         return code, out.getvalue(), err.getvalue()
+
+    def test_json_cannot_claim_unapproved_write(self) -> None:
+        with patch("agent.cli.provider_for") as factory:
+            factory.return_value.complete.side_effect = [
+                ToolCall("file_write", {"path": "unsaved.txt", "content": "data"}),
+                Answer("Готово, файл сохранён"),
+            ]
+            code, out, err = self.invoke("--json", "--model", "local", "--workspace", ".", "запиши")
+        result = json.loads(out)
+        self.assertEqual(
+            (code, err, result["status"], result["tool_calls"]), (1, "", "approval_required", 0)
+        )
+        self.assertIn("подтвержден", result["answer"])
+        self.assertNotIn("Готово", result["answer"])
+        self.assertFalse(Path("unsaved.txt").exists())
 
     def test_json_only_and_log_privacy(self) -> None:
         code, out, err = self.invoke("--json", stdin="вакансии synthetic_marker\n")
