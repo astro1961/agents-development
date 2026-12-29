@@ -61,6 +61,8 @@
 
 ## 5. Наблюдаемость и логирование
 
+Журнал разработки `docs/agent-log.jsonl` обслуживается внешними хуками. [Патч и тесты](docs/archive/2026-12-29-hooks/README.md) хранятся для отдельной проверки. Установка или изменение системных хуков при запуске Smith исключены.
+
 - Локальный структурированный JSONL-журнал `.logs/agent.jsonl` или `AGENT_LOG_PATH` (`0600`, создаваемый каталог `0700` без изменения прав существующего, ротация 1 МиБ × 3, уровень `AGENT_LOG_LEVEL=debug|info|warn|error`).
 - В режиме `--json` логи пишутся только в файл. В чате и обычном CLI (при уровне по умолчанию `info`) в `stderr` выводятся только `ERROR`; при `AGENT_LOG_LEVEL=debug` отладочные события дублируются в `stderr`.
 - Для восстановления журнал фиксирует `checkpoint_recorded`, `checkpoint_verified` с числом проверенных операций, `checkpoint_duplicate_skipped`, `checkpoint_update_failed` и `checkpoint_conflict`. Отпечатки в журнал не попадают.
