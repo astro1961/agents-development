@@ -1,3 +1,4 @@
+import json
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -5,16 +6,85 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.budget import Budget
-from agent.config import Limits, demo_profile
+from agent.config import Limits, demo_profile, load_profile
 from agent.conversation import Transcript
 from agent.core import run_task
 from agent.files import Workspace
+from agent.llm import payload, payload_size
 from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall, ToolSpec
 
 
 class ContextTests(unittest.TestCase):
+    def test_payload_size_matches_utf8_for_provider_options_and_tool_batches(self) -> None:
+        calls = (
+            ToolCall("op", {"arg": 'значение "\n'}, "c1", "opaque"),
+            ToolCall("other", {"x": 42}, "c2"),
+        )
+        tools = (ToolSpec("op", 'описание "а"\n', ("arg",)), ToolSpec("other", "🔍", ("x",)))
+        history = (
+            Message("user", "тест"),
+            Message("assistant", tool_calls=calls),
+            Message("tool", "результат", tool_call_id="c1", tool_name="op"),
+            Message("tool", "42", tool_call_id="c2", tool_name="other"),
+        )
+        for model in ("gemini", "cloudflare", "nvidia"):
+            config = replace(load_profile(model=model).model, thinking=True, temperature=0.5)
+            for subset in (tools, tools[:1], ()):
+                req = Request("инструкция", history, subset, final_only=not subset, model=config)
+                expected = len(json.dumps(payload(req), ensure_ascii=False).encode("utf-8"))
+                self.assertEqual(payload_size(req), expected)
+        with patch.object(ToolSpec, "schema", side_effect=AssertionError):
+            self.assertGreater(payload_size(replace(req, tools=tools)), expected)
+
+    def test_budget_skips_unlimited_requests_and_bounds_serialization_passes(self) -> None:
+        req = Request("роль", tuple(Message("user", str(i)) for i in range(32)))
+        cap = payload_size(replace(req, messages=req.messages[-1:])) + 1
+        with patch("agent.budget.payload_size", wraps=payload_size) as size:
+            self.assertEqual(Budget(1, 0).model(req), (req, 0))
+            size.assert_not_called()
+            fitted, _ = Budget(1, 0, tokens=cap).model(req)
+            self.assertEqual(fitted.messages, req.messages[-1:])
+            self.assertLessEqual(size.call_count, 6)
+            size.reset_mock()
+            fitted, _ = Budget(1, 0, tokens=payload_size(req)).model(req)
+            self.assertEqual(fitted.messages, req.messages[1:])
+            self.assertEqual(size.call_count, 2)
+
+    def test_budget_keeps_longest_complete_suffix_and_reserves_one_token(self) -> None:
+        history = tuple(
+            m
+            for i in range(20)
+            for m in (
+                Message("user", f"вопрос {i}"),
+                Message("assistant", tool_calls=(ToolCall("op", {"x": i}, f"c{i}"),)),
+                Message(
+                    "tool",
+                    "результат" * (500 if i == 7 else i + 1),
+                    tool_call_id=f"c{i}",
+                    tool_name="op",
+                ),
+            )
+        )
+        req = Request("роль", history, (ToolSpec("op", "счёт", ("x",)),))
+
+        for start in range(0, len(history), 3):
+            target = replace(req, messages=history[start:])
+            size = len(json.dumps(payload(target), ensure_ascii=False).encode())
+            budget = Budget(1, 0, tokens=100_000)
+            fitted, reserved = budget.model(req, limit=size + 11, task_charged=10)
+            self.assertEqual(fitted.messages, target.messages)
+            self.assertEqual((reserved, fitted.model.max_tokens), (size + 1, 1))
+            self.assertEqual((budget.steps, budget.charged), (0, reserved))
+
+        # With no room for output on the latest turn the reservation is atomic.
+        budget = Budget(1, 0, tokens=size)
+        with self.assertRaises(ProviderFailure) as err:
+            budget.model(req)
+        self.assertEqual(err.exception.status, "budget_limit")
+        self.assertEqual((budget.steps, budget.charged), (1, 0))
+
     def test_context_cost_reuses_only_immutable_tool_schema(self) -> None:
         first = ToolSpec("test", "описание", ("arg",))
         other = ToolSpec("test", "новое описание", ("arg", "extra"))

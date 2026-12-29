@@ -66,6 +66,8 @@ flowchart TD
     SSE["evals.tool_eval · periods, quality и парные проверки"] --> Engine
     SSE -->|явный пресет и SSE| Provider
     Engine --> Budget["budget.Budget"]
+    Budget -->|при лимите токенов| PayloadSize["llm.payload_size"]
+    PayloadSize --> DefinitionSize["tools.ToolSpec.function_bytes"]
     Engine --> Provider["providers.Provider"]
     Provider -.-> Measure["context_eval._Measured · размер JSON и usage"]
     Measure --> Replay["context_eval._Replay · без сети"]
@@ -124,6 +126,7 @@ flowchart TD
 - `checkpoint.TurnCheckpoint` координирует подготовку, проверку ранее выполненных операций и запись в архив. `core` отвечает за порядок вызовов и разрешения, `batch` ведёт план.
 - `CheckpointConflict` наследует `MemoryErrorLocal`. `core` обрабатывает его отдельно от сбоев профиля и не пишет текст исключения в журнал.
 - `Request.fit_context` суммирует `ToolSpec.context_chars` по активному набору. Новый объект спецификации получает независимую оценку. Готовый JSON запроса и тексты диалога в кэш не попадают.
+- `Budget.model` использует `llm.payload_size` для оценки байтов JSON. `_base_payload` собирает общие поля, `ToolSpec.function_definition` задаёт схему на отправку, `function_bytes` кэширует её размер. `_trim_history` на границах `group_turns` выбирает первый срез пропорционально превышению лимита, затем уточняет границу двоичным поиском. Исходная лента остаётся целой.
 - `Transcript.compact_source` передаёт модели только полный материал. Пустой результат выбирает уже существующее локальное сжатие в чате.
 
 #### Интерфейс и модель
@@ -147,6 +150,6 @@ flowchart TD
 - [Проверки внешних хуков и Herdr](docs/archive/2026-12-29-hooks/README.md) выполняются отдельно от приложения и CI. Проверка патча работает с временными копиями скриптов.
 - `make local-check` — [диагностика Ollama](docs/PROVIDERS.md#как-проверить-доступ) и три синтетических задания с калькулятором на установленной локальной модели. Запускается отдельно от CI.
 - `make retrieval-benchmark` — сравнение качества поиска FTS5 в памяти.
-- `python -m evals.tool_eval --model gemini --scenario fx-pairs` — по три пары запросов о пересчёте валют с подсказкой и без неё. В `russian-pairs` для NVIDIA меняется режим рассуждения. Каждый вариант начинает отдельный сеанс. [Результаты и повтор одной пары](docs/PROVIDERS.md#парные-проверки-29–30-декабря-2026-года).
+- `python -m evals.tool_eval --model gemini --scenario fx-pairs` — по три пары запросов о пересчёте валют с подсказкой и без неё. В `russian-pairs` для NVIDIA меняется режим рассуждения. Каждый вариант начинает отдельный сеанс. [Результаты и повтор одной пары](docs/PROVIDERS.md#парные-проверки-облачных-моделей).
 - `make live-eval [MODEL=alibaba|nvidia]` — ручной прогон 7 синтетических сценариев с проверкой успешного вызова и аргументов через `TaskEvents` на реальной облачной модели (`evals/live_eval.py`).
 - Документы: [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), [docs/HOOKS.md](docs/HOOKS.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/TODO.md](docs/TODO.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/adr/README.md](docs/adr/README.md).

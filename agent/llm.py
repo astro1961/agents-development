@@ -114,7 +114,7 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
     return messages
 
 
-def payload(request: Request) -> dict[str, Any]:
+def _base_payload(request: Request) -> dict[str, Any]:
     messages = _serialize_messages(request)
     model = request.model
     body: dict[str, Any] = {
@@ -136,19 +136,25 @@ def payload(request: Request) -> dict[str, Any]:
             body["reasoning_effort"] = (
                 "none" if thinking in (False, "off") else "medium" if thinking is True else thinking
             )
-    if request.tools:
-        body["tools"] = [
-            {
-                "type": "function",
-                "function": {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.schema(),
-                },
-            }
-            for spec in request.tools
-        ]
     return body
+
+
+def payload(request: Request) -> dict[str, Any]:
+    body = _base_payload(request)
+    if request.tools:
+        body["tools"] = [tool.function_definition() for tool in request.tools]
+    return body
+
+
+def payload_size(request: Request) -> int:
+    """UTF-8 size of payload(request) before adding transport-specific fields."""
+    body = _base_payload(request)
+    extra = 0
+    if request.tools:
+        # Let JSON encode all separators. Each zero stands for one byte of its definition.
+        body["tools"] = [0] * len(request.tools)
+        extra = sum(tool.function_bytes - 1 for tool in request.tools)
+    return len(json.dumps(body, ensure_ascii=False).encode("utf-8")) + extra
 
 
 def _call(call: dict[str, Any]) -> ToolCall:

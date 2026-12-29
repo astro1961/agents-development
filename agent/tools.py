@@ -123,6 +123,21 @@ class ToolSpec:
             + len(json.dumps(self.schema(), ensure_ascii=False))
         )
 
+    def function_definition(self) -> dict[str, object]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.schema(),
+            },
+        }
+
+    @cached_property
+    def function_bytes(self) -> int:
+        """Cache the byte count, never a mutable payload shared between requests."""
+        return len(json.dumps(self.function_definition(), ensure_ascii=False).encode("utf-8"))
+
     def schema(self) -> dict[str, object]:
         return {
             "type": "object",

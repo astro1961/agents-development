@@ -1,11 +1,35 @@
 """Atomic reservations shared by parallel runs and their children."""
 
-import json
 from dataclasses import replace
 from threading import Lock
 
-from .llm import payload
+from .llm import payload_size
 from .providers import ProviderFailure, Request, group_turns
+
+
+def _trim_history(request: Request, remaining: int, full_size: int) -> tuple[Request, int]:
+    """Find the longest suffix of whole turns leaving at least one output token."""
+    if remaining <= 0:
+        raise ProviderFailure("budget_limit")
+    groups = group_turns(request.messages)
+    low, high = 1, len(groups)
+    # Start with a proportional cut (one turn for small overflows). Turn sizes vary,
+    # so use binary search on exact byte counts for the rest.
+    mid = max(1, len(groups) * (full_size - remaining) // full_size)
+    best = None
+    while low < high:
+        messages = tuple(m for group in groups[mid:] for m in group)
+        candidate = replace(request, messages=messages)
+        estimate = payload_size(candidate)
+        if estimate < remaining:
+            best = candidate, estimate
+            high = mid
+        else:
+            low = mid + 1
+        mid = (low + high) // 2
+    if best is None:
+        raise ProviderFailure("budget_limit")
+    return best
 
 
 class Budget:
@@ -39,8 +63,7 @@ class Budget:
         task_charged: int | None = None,
     ) -> tuple[Request, int]:
         # Pre-compute payload byte estimate outside the shared lock to avoid blocking peers.
-        body = payload(request) if (self.token_cap or limit) else None
-        initial_estimate = len(json.dumps(body, ensure_ascii=False).encode()) if body else 0
+        initial_estimate = payload_size(request) if self.token_cap or limit else 0
         with self._lock:
             if self._stopped:
                 raise ProviderFailure(self._stopped)
@@ -54,21 +77,15 @@ class Budget:
                 remaining_caps.append(limit - spent)
             reserved = 0
             if remaining_caps:
-                # shortcut: conservative byte estimate, use the model tokenizer when available.
-                assert body is not None
+                # Conservative byte estimate until the provider reports actual token usage.
                 estimate = initial_estimate
                 remaining = min(remaining_caps)
-                if estimate >= remaining and request.messages:
-                    groups = group_turns(request.messages)
-                    while len(groups) > 1 and estimate >= remaining:
-                        groups.pop(0)
-                        request = replace(request, messages=tuple(m for g in groups for m in g))
-                        estimate = len(json.dumps(payload(request), ensure_ascii=False).encode())
+                if estimate >= remaining:
+                    request, estimate = _trim_history(request, remaining, estimate)
                 available = remaining - estimate
-                if available < 1:
-                    raise ProviderFailure("budget_limit")
                 output = min(available, request.model.max_tokens)
-                request = replace(request, model=replace(request.model, max_tokens=output))
+                if output != request.model.max_tokens:
+                    request = replace(request, model=replace(request.model, max_tokens=output))
                 reserved = estimate + output
                 self.charged += reserved
             if not step_reserved:
