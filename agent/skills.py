@@ -270,9 +270,11 @@ class Skills:
         self.can_load = False
         LOG.info("skill_selected")
         if skill.references:
+            refs = ", ".join(skill.references)
             return (
                 "Навык подключён к инструкциям текущего запроса. "
-                "Доступные файлы справки: " + ", ".join(skill.references)
+                f'Файлы справки (читай только через skill_load(name="{name}", file="..."), '
+                f"не через file_read): {refs}"
             )
         return "Навык подключён к инструкциям текущего запроса."
 

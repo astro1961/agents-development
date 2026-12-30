@@ -62,6 +62,11 @@ class SkillTests(unittest.TestCase):
         self.assertIn("skill_load", {t.name for t in request.tools})
         skills = self.session.skills
         assert skills is not None
+        skills.mode = "auto"
+        skills.begin()
+        selected_msg = skills._load({"name": name}, 1)
+        self.assertIn(f'skill_load(name="{name}", file="...")', selected_msg)
+        self.assertIn("не через file_read", selected_msg)
         reference = skills._load({"name": name, "file": "layers.md"}, 1)
         chart, card, composition = re.findall(r"```json\n(.*?)\n```", reference, re.S)
         chart_svg(chart)

@@ -193,11 +193,13 @@ class Graphics:
         descriptions = {
             "image_compose": "Собрать PNG из местного фото и подписей. spec пример: "
             '{"width":800,"height":600,"layers":[{"type":"image","path":"a.png","x":0,'
-            '"y":0,"width":800,"height":600,"fit":"cover"},{"type":"text","text":"Итог",'
-            '"x":40,"y":80,"size":40,"fill":"#FFFFFF"}]}. Укажи размеры фото и холста. '
-            "y текста задаёт базовую линию.",
+            '"y":0,"width":800,"height":600,"fit":"cover"},{"type":"rect","x":24,"y":28,'
+            '"width":220,"height":72,"radius":12,"fill":"#102B39"},{"type":"text","text":"Итог",'
+            '"x":44,"y":78,"size":40,"fill":"#FFFFFF"}]}. Под текст поверх фото ставь '
+            "контрастную подложку rect. y текста задаёт базовую линию.",
             "chart_image": 'График PNG, spec — JSON {"type":"line","title":"Рост","x":["А","Б"],'
-            '"series":[{"name":"Ряд","values":[2,5]}]}. Для bar один ряд.',
+            '"series":[{"name":"Ряд","values":[2,5]}]}. Для bar один ряд. '
+            "Сохраняй язык и подписи запроса.",
             "image_render": 'Нарисовать PNG. spec — объект {"width":900,"height":600,'
             '"background":"#FFFFFF","layers":[{"type":"text","x":40,"y":80,"text":"Итог"}]}. '
             "Слои rect, circle (x,y,radius), line, polygon, polyline, "
