@@ -88,7 +88,37 @@ class Transcript:
         return sum(message_cost(m) for m in self.to_messages())
 
     def append(self, message: Message) -> None:
-        self.messages.append(fold_file_repeats(message))
+        message = fold_file_repeats(message)
+        if (
+            message.role == "tool"
+            and message.tool_name in {"file_read", "table_read"}
+            and not message.error
+            and message.tool_call_id
+            and len(message.content) >= 512
+        ):
+            self._fold_previous_read(message)
+        self.messages.append(message)
+
+    def _fold_previous_read(self, latest: Message) -> None:
+        """Keep the full, freshly checked output and both original protocol pairs."""
+        calls = {c.call_id: c for m in self.messages for c in m.tool_calls if c.call_id}
+        current = calls.get(latest.tool_call_id)
+        if current is None or current.name != latest.tool_name:
+            return
+        for index in range(len(self.messages) - 1, -1, -1):
+            old = self.messages[index]
+            if old.role != "tool" or old.tool_name != latest.tool_name:
+                continue
+            # ToolCall equality includes exact arguments but excludes IDs and signatures.
+            if calls.get(old.tool_call_id) != current:
+                continue
+            if not old.error and old.content == latest.content:
+                self.messages[index] = replace(
+                    old,
+                    content="[Та же выдача при повторном чтении ниже. Если нужно, перечитай.]",
+                )
+            # Do not skip over a different version or failed read of this slice.
+            return
 
     def add_pair(self, question: str, answer: str) -> None:
         self.messages.append(Message("user", question))

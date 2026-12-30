@@ -254,6 +254,48 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(session.last_context_chars, sent.fit_context(64000)[1])
             self.assertIn("17 токенов", session.local("/context") or "")
 
+    def test_only_identical_successful_reads_share_the_latest_output(self) -> None:
+        content = "строка " * 800
+        for name in ("file_read", "table_read", "web_search"):
+            with self.subTest(name=name):
+                history = Transcript(Limits(history_chars=48000, history_turns=20))
+
+                def add(
+                    path: str,
+                    output: str,
+                    *,
+                    error: bool = False,
+                    name: str = name,
+                    history: Transcript = history,
+                ) -> None:
+                    cid = str(history.turn_count)
+                    call = ToolCall(name, {"path": path}, cid, "opaque")
+                    history.append(Message("user", "прочитай"))
+                    history.append(Message("assistant", tool_calls=(call,)))
+                    history.append(Message("tool", output, (), cid, name, error))
+                    history.append(Message("assistant", "готово"))
+                    history.trim_to_limits()
+
+                add("a", content)
+                add("b", content)
+                add("b", content, error=True)
+                add("a", content + "!")
+                add("a", content)
+                self.assertEqual(history.messages[2].content, content)
+                add("a", content)
+                outputs = [m for m in history.messages if m.role == "tool"]
+                self.assertEqual([m.tool_call_id for m in outputs], list("012345"))
+                self.assertEqual([m.content for m in outputs[:4]], [content] * 3 + [content + "!"])
+                self.assertEqual(outputs[-1].content, content)
+                if name == "web_search":
+                    self.assertEqual(outputs[-2].content, content)
+                else:
+                    self.assertIn("повторном чтении", outputs[-2].content)
+                    self.assertLess(len(outputs[-2].content), 150)
+                self.assertEqual(
+                    history.messages[-7].tool_calls[0].google_thought_signature, "opaque"
+                )
+
     def test_trim_oldest_complete_turns_without_mutating_transcript(self) -> None:
         profile = replace(
             demo_profile(), tools=frozenset(), instructions="role", limits=Limits(context_chars=12)
