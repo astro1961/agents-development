@@ -5,6 +5,7 @@ import unicodedata
 
 from prompt_toolkit.formatted_text import FormattedText
 
+from .charts import render_chart
 from .observability import safe
 from .ui.theme import ACCENT, AMBER
 
@@ -538,6 +539,12 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
             if i < len(lines):
                 i += 1
             ensure_gap()
+            if lang.casefold() == "chart":
+                chart_lines = render_chart("\n".join(code_lines), wrap_width)
+                if chart_lines is not None:
+                    for chart_row in chart_lines:
+                        emit_line(chart_row, "chart")
+                    continue
             header_label = f"  ── {lang} " if lang else "  ── "
             rail_width = min(wrap_width, 76)
             rule_tail = "─" * max(2, rail_width - _display_width(header_label))

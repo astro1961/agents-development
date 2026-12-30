@@ -221,7 +221,13 @@ class Viewport(UIControl):
         for item in items:
             cached = self._rows.get(item)
             if cached is None:
-                cached = _lines(_render_item(self.state, item, width), max(1, width))
+                rendered = _render_item(self.state, item, width)
+                wrapper = (
+                    _wrap_modal_lines
+                    if isinstance(item, (UserItem, NoticeItem, ThinkingItem))
+                    else _lines
+                )
+                cached = wrapper(rendered, max(1, width))
             current[item] = cached
             if rows:
                 rows.append(FormattedText())
@@ -287,28 +293,37 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
             out.append(("", "\n"))
         out.append((style, theme.clip(text, width)))
 
+    def wrapped(text: str, style: str = "class:inspector", *, indent: int = 0) -> None:
+        wrapped_rows = _wrap_modal_lines(
+            FormattedText([(style, " " * indent + text)]), max(4, width)
+        )
+        for row in wrapped_rows:
+            if out:
+                out.append(("", "\n"))
+            out.extend(row)
+
     def section(label: str) -> None:
         if height >= 23:
             line(rule, "class:rule")
         if height >= 32:
             line()
-        line(label, "class:accent")
+        wrapped(label, "class:inspector.heading")
 
-    line("ИНСПЕКТОР", "class:accent")
+    line("ИНСПЕКТОР", "class:inspector.heading")
     section("СЕССИЯ")
-    line("Модель  " + snapshot.model)
+    wrapped("Модель  " + snapshot.model)
     percent = int(snapshot.ratio * 100)
     filled = min(10, percent // 10)
     line(f"ctx {percent:>3}%  ", "class:meta")
     out.extend(
         [
-            ("class:warning" if percent >= 75 else "class:accent", "█" * filled),
+            ("class:warning" if percent >= 75 else "class:inspector.heading", "█" * filled),
             ("class:rule", "░" * (10 - filled)),
         ]
     )
     total = f"{snapshot.tokens:,}".replace(",", " ") if snapshot.tokens is not None else "—"
-    line(f"Токены  {total}")
-    line("Режим   " + snapshot.mode)
+    line(f"Токены  {total}", "class:inspector")
+    line("Режим   " + snapshot.mode, "class:inspector")
     section("РАБОЧАЯ ПАПКА" + (f"  ({snapshot.root})" if snapshot.root else ""))
     if not snapshot.files:
         line("Пусто" if snapshot.root else "Отключено", "class:meta")
@@ -322,7 +337,7 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
             break
         parent, _, name = path.rpartition("/")
         if parent and parent != previous and budget >= 2:
-            line("▾ " + parent + "/", "class:meta")
+            wrapped("▾ " + parent + "/", "class:meta")
             previous = parent
             budget -= 1
         if folder and previous == path:
@@ -332,9 +347,7 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
         label = (
             ("▾ " if folder else "  ") + ("  " if parent else "") + name + ("/" if folder else "")
         )
-        line(theme.clip(label, width - 2))
-        if path in touched:
-            out.append(("class:accent", " ●"))
+        wrapped(label + (" ●" if path in touched else ""))
         budget -= 1
     section(f"ЗАДАЧИ  ({snapshot.count} открыто)")
     if not snapshot.tasks:
@@ -342,12 +355,12 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
     for task in snapshot.tasks[:task_rows]:
         high = "  [high" in task
         label = task.replace("○ ", "[ ] ", 1).split("  [high", 1)[0]
-        line(theme.clip(label, width - (7 if high else 0)))
-        if high:
-            out.append(("class:warning", " [high]"))
+        wrapped(label + (" [high]" if high else ""))
     section("ВОЗМОЖНОСТИ")
     for i, name in enumerate(snapshot.capabilities):
-        out.extend([("class:positive", "\n● " if i % 2 == 0 else "  ● "), ("", name)])
+        out.extend(
+            [("class:positive", "\n● " if i % 2 == 0 else "  ● "), ("class:inspector", name)]
+        )
     return out
 
 

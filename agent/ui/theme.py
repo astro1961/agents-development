@@ -14,6 +14,8 @@ RED = "#f7768e"
 TOKENS = {
     "": "bg:#13171e #e6edf3",
     "accent": "bold " + ACCENT,
+    "inspector": "#b8c4d0",
+    "inspector.heading": ACCENT,
     "meta": META,
     "rule": RULE,
     "positive": GREEN,

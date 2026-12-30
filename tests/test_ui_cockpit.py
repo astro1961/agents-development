@@ -385,3 +385,20 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("n")
         await self.wait_for(lambda: self.ui.modal is None)
         worker.join(timeout=2)
+
+    async def test_inspector_wraps_long_model_and_task_without_ellipsis(self) -> None:
+        from agent.ui.layout import _inspector
+        from agent.ui.state import Inspector
+
+        snap = Inspector(
+            model="nvidia/nemotron-3.5-lightning-30b-a3b",
+            root="agents-development",
+            mode="обычный",
+            capabilities=("Файлы", "Таблицы", "Веб", "Память"),
+            tasks=("○ T1 Find statistical data on historical population trends",),
+            count=1,
+        )
+        rendered = "".join(v for _, v, *_ in _inspector(snap, width=28, height=34, touched=set()))
+        self.assertNotIn("…", rendered)
+        self.assertIn("g-30b-a3b", rendered)
+        self.assertIn("trends", rendered)
