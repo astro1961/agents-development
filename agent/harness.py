@@ -73,6 +73,7 @@ class Session:
         if self.web is not None:
             self.web.begin(question)
         if self.memory is not None:
+            self.memory.refresh()
             self.memory.question = question
             self.memory.pending = None
         if self.skills is not None:

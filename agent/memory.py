@@ -130,6 +130,14 @@ class Memory:
         files = {key: read_md(self.path / name, 4000) for key, name in _FILES.items()}
         self.soul, self.files = soul, files
 
+    def refresh(self) -> None:
+        """Take one consistent profile snapshot for the guard and the whole turn."""
+        try:
+            with locked(self.path):
+                self.reload()
+        except (OSError, UnicodeError) as exc:
+            raise MemoryErrorLocal("Не удалось прочитать память профиля.") from exc
+
     def context(self) -> str:
         return "\n".join([self.soul, self.data_context()])
 

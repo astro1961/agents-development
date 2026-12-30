@@ -2,8 +2,10 @@ import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 from agent.config import load_profile
+from agent.core import run_task
 from agent.runtime import open_session
 from agent.search import _CACHE, search_files
 from agent.storage import isolated_home
@@ -18,6 +20,25 @@ class MemoryCleanupTests(unittest.TestCase):
         self.chat.local("/remember fact " + self.marker)
         self.chat.remember("Название", self.marker)
         self.assertIn(self.marker, self.chat.local("/recall Орион") or "")
+
+    def test_another_session_refreshes_prompt_before_guard_and_next_turn(self) -> None:
+        with open_session(load_profile(), chat=True) as other:
+            self.assertIn(self.marker, other.request().instructions)
+            self.chat.local("/forget M1")
+            other.begin_task("первый ход")
+            self.assertNotIn(self.marker, other.request().instructions)
+            self.chat.local("/remember fact Новая запись")
+            other.begin_task("второй ход")
+            self.assertIn("Новая запись", other.request().instructions)
+            self.assertTrue(other.guard.session_private)
+
+    def test_unreadable_profile_stops_turn_before_model(self) -> None:
+        assert self.chat.memory
+        (self.chat.memory.path / "MEMORY.md").write_bytes(b"\xff")
+        provider = Mock()
+        result = run_task("проверка", self.chat, provider)
+        self.assertEqual(result.status, "memory_error")
+        provider.complete.assert_not_called()
 
     def test_approved_forget_cleans_active_archive_prompt_and_cached_index(self) -> None:
         chat = self.chat
