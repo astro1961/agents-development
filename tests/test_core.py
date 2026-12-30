@@ -429,6 +429,35 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(res.status, "ok")
         self.assertLess(res.duration_ms, 5000)
 
+    def test_approval_cannot_extend_external_deadline(self) -> None:
+        now = 100.0
+
+        def approve(_: ToolCall) -> bool:
+            nonlocal now
+            now += 6
+            return True
+
+        write = Mock(return_value="ok")
+        tool = Tool(ToolSpec("write", "write", ("id",), mutating=True), write)
+        profile = Profile(
+            "test",
+            frozenset({"write"}),
+            Limits(timeout_seconds=10),
+            confirm_tools=frozenset({"write"}),
+        )
+        budget = Budget(3, 2, deadline=105)
+        with patch("agent.core.time.monotonic", side_effect=lambda: now):
+            result = run_task(
+                "запиши",
+                Session(profile, Registry(tool)),
+                Script(ToolCall("write", {"id": "1"}), Answer("готово")),
+                approve=approve,
+                budget=budget,
+            )
+        self.assertEqual(result.status, "timeout")
+        write.assert_not_called()
+        self.assertEqual(result.tool_calls, 0)
+
     def test_script_drift_retries_once_and_allows_legitimate_scripts(self) -> None:
         # 1. Spontaneous CJK/Hangul/Arabic leak in Russian answer triggers a single retry.
         model = Script(

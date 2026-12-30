@@ -132,10 +132,9 @@ def run_task(
     budget = budget or Budget(
         limits.max_steps, limits.max_tool_calls, tokens=limits.max_total_tokens
     )
-    deadline = min(started + limits.timeout_seconds, budget.deadline)
     parent = active.get(None)
-    if parent:
-        deadline = min(deadline, parent.deadline)
+    hard_deadline = min(budget.deadline, parent.deadline) if parent else budget.deadline
+    deadline = min(started + limits.timeout_seconds, hard_deadline)
 
     steps = 0
     tool_calls = 0
@@ -254,7 +253,7 @@ def run_task(
         finally:
             waited = max(0.0, time.monotonic() - wait_start)
             approval_wait += waited
-            deadline += waited
+            deadline = min(deadline + waited, hard_deadline)
 
     def execute_call(call: ToolCall, tool: Tool, *, direct: bool = False) -> tuple[str, bool]:
         nonlocal tool_calls, final_only, reserved_calls
@@ -315,6 +314,7 @@ def run_task(
                 preview = replace(call, approval_detail=item.render_line())
                 tool = replace(tool, execute=partial(tasks.tool_delete, expected=item))
             decision = confirm(preview)
+            remaining()  # Do not start a write checkpoint after an external deadline.
             if decision is not True:
                 reason = (
                     decision.reason if isinstance(decision, Deny) else "Отклонено пользователем."
