@@ -212,6 +212,39 @@ class AuditRegressionTests(unittest.TestCase):
             )
             self.net.assert_not_called()
 
+    def test_report_guard_avoids_retries_when_unasked_or_without_capacity(self) -> None:
+        claim = "Отчёт сохранён в report.md."
+        for prompt, answer, callback, steps, expected in (
+            ("Прочитай report.md", claim, True, 5, claim),
+            ("Не записывай report.md", claim, True, 5, claim),
+            ("Сохрани report.md", "Файл не сохранён.", True, 5, "Файл не сохранён."),
+            ("Сохрани report.md", claim, False, 5, "Файл не записан."),
+            ("Сохрани report.md", claim, True, 2, "Файл не записан."),
+        ):
+            with self.subTest(prompt=prompt, steps=steps):
+                profile = replace(
+                    self.profile, limits=replace(self.profile.limits, max_steps=steps)
+                )
+                model = _stub(Answer(answer))
+                approve = Mock(return_value=True)
+                with open_session(profile) as session:
+                    result = run_task(prompt, session, model, approve=approve if callback else None)
+                self.assertEqual(result.answer, expected)
+                self.assertEqual(model.complete.call_count, 1)
+                approve.assert_not_called()
+                self.assertFalse(Path("report.md").exists())
+
+    def test_unverified_numeric_answer_after_explicit_reread_is_withheld(self) -> None:
+        stale = Answer("По старым данным 12345.")
+        for first in (stale, ToolCall("table_read", {"path": "other.csv"})):
+            Path("other.csv").write_text("team,n\nB,3\n", encoding="utf-8")
+            model = _stub(first, stale, stale)
+            with open_session(self.profile) as session:
+                result = run_task("Перечитай data.csv и дай сумму.", session, model)
+            self.assertNotIn("12345", result.answer or "")
+            self.assertIn("перечитать", result.answer or "")
+            self.assertLessEqual(model.complete.call_count, 3)
+
     def test_average_includes_total_of_same_numeric_rows_only(self) -> None:
         Path("data.csv").write_text("team,n\nA,0.1\nA,0.2\nA,invalid\nA,\nB,42\n", encoding="utf-8")
         args = {"path": "data.csv", "agg_op": "avg", "agg_col": "n"}

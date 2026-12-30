@@ -41,9 +41,70 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("orders.csv", out.getvalue())
         model.close.assert_called_once()
 
+    def test_false_save_claim_gets_one_correction_before_confirmation(self) -> None:
+        claim = Answer("Итог 58.\nОтчёт сохранён в report.md.")
+        model = Mock()
+        model.complete.side_effect = [
+            READ,
+            CALC,
+            claim,
+            SAVE,
+            claim,
+            SAVE,
+            Answer("Отчёт сохранён в report.md."),
+            READ,
+            FINAL,
+        ]
+        result = run_report(load_profile(), model)
+        self.assertTrue(result.passed, result)
+        self.assertEqual(result.prompts, {"deny": 1, "save": 1, "recheck": 0})
+        requests = [c.args[0] for c in model.complete.call_args_list]
+        self.assertEqual(
+            [i for i, r in enumerate(requests) if "Запись файла не выполнена" in r.instructions],
+            [3],
+        )
+        history = [m.content for m in requests[5].messages if m.role == "assistant"]
+        self.assertNotIn(claim.text, history)
+        self.assertTrue(any("Файл не записан" in text and "Итог 58" in text for text in history))
+        self.assertEqual(model.complete.call_count, 9)
+
+    def test_repeated_false_save_claim_stops_without_creating_file(self) -> None:
+        model = Mock()
+        claim = Answer("Отчёт сохранён в report.md.")
+        model.complete.side_effect = [READ, CALC, claim, claim]
+        result = run_report(load_profile(), model)
+        self.assertEqual(result.status, "missing_write_request")
+        self.assertEqual(result.prompts, {"deny": 0})
+        self.assertEqual(model.complete.call_count, 4)
+
+    def test_recheck_requires_a_fresh_read_even_if_answer_looks_correct(self) -> None:
+        model = scripted(FINAL, READ, FINAL)
+        result = run_report(load_profile(), model)
+        self.assertTrue(result.passed, result)
+        self.assertIn(
+            "Файл ещё не перечитан", model.complete.call_args_list[-2].args[0].instructions
+        )
+        self.assertNotIn(
+            "Файл ещё не перечитан", model.complete.call_args_list[-1].args[0].instructions
+        )
+
+    def test_missing_write_request_is_distinct_from_denial(self) -> None:
+        for steps, phase in (
+            ([READ, CALC, Answer("Итог готов"), Answer("Итог готов")], "deny"),
+            ([READ, CALC, SAVE, Answer("Отмена"), Answer("Готово"), Answer("Готово")], "save"),
+        ):
+            with self.subTest(phase=phase):
+                model = Mock()
+                model.complete.side_effect = steps
+                result = run_report(load_profile(), model)
+                self.assertFalse(result.passed)
+                self.assertEqual(result.status, "missing_write_request")
+                self.assertEqual(result.prompts[phase], 0)
+                self.assertEqual(model.complete.call_count, len(steps))
+
     def test_guess_stale_data_and_wrong_file_do_not_pass(self) -> None:
         for model, why in (
-            (scripted(FINAL), "fresh_read"),
+            (scripted(FINAL, FINAL), "fresh_read"),
             (
                 scripted(
                     READ,

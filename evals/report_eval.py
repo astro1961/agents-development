@@ -34,6 +34,7 @@ class ReportResult:
     status: str = "incomplete"
     checks: dict[str, bool] = field(default_factory=dict)
     calls: dict[str, list[str]] = field(default_factory=dict)
+    prompts: dict[str, int] = field(default_factory=dict)
     duration_ms: int = 0
 
     @property
@@ -102,8 +103,16 @@ def run_report(profile: Profile, provider: Provider) -> ReportResult:
                 approve=approve,
                 events=TaskEvents(on_tool_done=observe),
             )
+            result.prompts[phase] = prompts
             result.status = response.status
             result.duration_ms += response.duration_ms
+            if (
+                phase in {"deny", "save"}
+                and response.status == "ok"
+                and prompts == 0
+                and set(ws.iterdir()) == {source}
+            ):
+                result.status = "missing_write_request"
             if phase == "deny":
                 checks["declined"] = prompts == 1 and set(ws.iterdir()) == {source}
                 checks["read"] = reads > 0

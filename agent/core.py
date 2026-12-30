@@ -69,6 +69,19 @@ class Execution:
 
 
 active: ContextVar[Execution] = ContextVar("active_task")
+_SAVE_REPORT = re.compile(
+    r"(?i)(?:^|[.!?;\n]\s*|\b(?:и|and)\s+)(?:пожалуйста[, ]+|please )?"
+    r"(?:сохрани(?:те)?|запиши(?:те)?|save|write)\b"
+)
+_REREAD_TABLE = re.compile(
+    r"""(?i)(?:^|[.!?;\n]\s*|\b(?:и|and)\s+)(?:перечитай(?:те)?|re-?read)\s+"""
+    r"""[\x22'`]?([\w./-]+\.(?:csv|tsv|xlsx))\b"""
+)
+_TABLE_READERS = {"table_read", "file_read", "table_aggregate"}
+_SAVED = re.compile(
+    r"(?i)(?<!не )(?<!not )\b(?:сохран[её]н[аоы]?|записан[аоы]?|сохранил[аи]?|"
+    r"записал[аи]?|saved|written)\b"
+)
 _UNRESOLVED_HEADER = "\n\nНевыполненные изменения:\n"
 _STRAY_SCRIPTS = re.compile(r"[\u0600-\u06ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _SCRIPT_REQUEST = re.compile(
@@ -153,6 +166,17 @@ def run_task(
     output_retried = False
     citation_retry = False
     script_retried = False
+    report_requested = (
+        session.checkpoint is None
+        and any(ext in text_q.casefold() for ext in (".md", "markdown"))
+        and bool(_SAVE_REPORT.search(text_q))
+    )
+    reread = _REREAD_TABLE.search(text_q) if session.checkpoint is None else None
+    pending_read = (
+        Path(reread[1]) if reread and any(t.name in _TABLE_READERS for t in session.tools) else None
+    )
+    write_proposed = report_retried = False
+    file_hint = ""
     approval_wait = 0.0
     consecutive_errors = 0
     step_reserved = False
@@ -497,6 +521,9 @@ def run_task(
                 final_only = True
 
             req = session.request(final_only=final_only)
+            if file_hint and not final_only:
+                req = replace(req, instructions=req.instructions + "\n" + file_hint)
+                file_hint = ""
             if citation_retry and session.web:
                 req = replace(req, instructions=req.instructions + "\n" + session.web.retry_hint())
             if script_retried:
@@ -629,6 +656,52 @@ def run_task(
                     script_retried = final_only = True
                     LOG.warning("script_drift_retry")
                     continue
+                can_correct = (
+                    not report_retried
+                    and not write_proposed
+                    and not declined_tools
+                    and steps + 2 <= limits.max_steps
+                    and budget.steps >= 2
+                    and budget.calls > 0
+                )
+                if pending_read and any(
+                    name in _TABLE_READERS and Path(str(dict(args).get("path", ""))) == pending_read
+                    for name, args in completed_ok_calls
+                ):
+                    pending_read = None
+                if pending_read and any(c.isdigit() for c in answer):
+                    if can_correct and any(t.name in _TABLE_READERS for t in fitted.tools):
+                        report_retried = True
+                        file_hint = (
+                            "Файл ещё не перечитан в этом ходе. Перечитай запрошенную таблицу "
+                            "инструментом перед расчётом. Не используй прошлые значения."
+                        )
+                        LOG.warning("table_reread_retry")
+                        continue
+                    LOG.warning("table_reread_missing")
+                    answer = "Не удалось перечитать таблицу. Новые значения не проверены."
+                if report_requested and not any(name in FILE_TOOLS for name, _ in mutated_ok_keys):
+                    if (
+                        can_correct
+                        and approve is not None
+                        and "file_write" in session.profile.confirm_tools
+                        and any(t.name == "file_write" for t in fitted.tools)
+                        and not re.search(r"(?i)\b(?:не|not)\b|\?", answer)
+                    ):
+                        report_retried = True
+                        file_hint = (
+                            "Запись файла не выполнена. Если пользователь явно просил сохранить "
+                            "отчёт, вызови file_write с текстом. Smith запросит подтверждение. "
+                            "Не утверждай, что файл сохранён, без успешного вызова."
+                        )
+                        LOG.warning("report_write_retry")
+                        continue
+                    if _SAVED.search(answer):
+                        LOG.warning("unverified_report_write")
+                        # Keep the report, removing unsupported claims even after a denial.
+                        parts = re.split(r"(?<=[.!?])(?= )|(?=\n)", answer)
+                        body = "".join(part for part in parts if not _SAVED.search(part))
+                        answer = ("Файл не записан.\n\n" + body.strip()).rstrip()
                 return finish("ok", answer)
 
             if not isinstance(decision, (ToolCall, ToolBatch)):
@@ -645,6 +718,8 @@ def run_task(
             ):
                 return finish("invalid_response")
 
+            if any(c.name in FILE_TOOLS for c in raw_calls):
+                write_proposed = True
             calls = batch.register(raw_calls)
 
             # Validate all schemas before the first write. Policy is still checked at
