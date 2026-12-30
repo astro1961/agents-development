@@ -177,7 +177,7 @@ def _web_ready() -> bool:
 
 
 _SENSITIVE_HISTORY_CMDS = frozenset(
-    {"/remember", "/edit", "/cite", "/verify", "/find", "/private", "/agenda"}
+    {"/remember", "/edit", "/cite", "/verify", "/find", "/private", "/agenda", "/tasks", "/task"}
 )
 
 
@@ -706,7 +706,17 @@ def _make_prompt(
         completions.extend(f"/model {name}" for name in presets)
         completions.extend(("/think on", "/think off"))
     if "/task" in commands:
-        completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
+        completions.extend(
+            (
+                "/task add ",
+                "/task done ",
+                "/task reopen ",
+                "/task del ",
+                "/task due ",
+                "/task repeat ",
+                "/task remind ",
+            )
+        )
     if "/tasks" in commands:
         completions.extend(
             ("/tasks all", "/tasks done", "/tasks today", "/tasks overdue", "/tasks week")
@@ -821,12 +831,20 @@ class _ChatApp:
             self._say(self.session.archive.warning)
             self.session.archive.warning = ""
 
+    def _show_reminders(self) -> None:
+        if not self.tty or self.demo:
+            return
+        tasks = self.session.capabilities.get("tasks")
+        if isinstance(tasks, TasksCapability) and (notice := tasks.tasks.claim_reminders()):
+            self._say(notice)
+
     def _print_banner(self) -> None:
         if self.demo:
             LOG.info("walkthrough_started")
             self.view.heading(self.walkthrough.title if self.walkthrough else "Демо")
             self._say("  Локальный показ без сети и LLM")
             return
+        self._show_reminders()
         if isinstance(self.view, Cockpit):
             tasks = self.session.capabilities.get("tasks")
             if isinstance(tasks, TasksCapability) and (agenda := tasks.tasks.startup_agenda()):
@@ -1368,6 +1386,7 @@ class _ChatApp:
                 last_ctrl_c = 0.0
                 if (done := self._dispatch(line, events)) is not None:
                     return done
+                self._show_reminders()
         finally:
             self.view.clear_wait()
             _close_provider(self.provider)

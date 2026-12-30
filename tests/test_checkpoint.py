@@ -15,6 +15,7 @@ from agent.harness import Session
 from agent.providers import Answer, EmptyCompletion, ProviderFailure, ToolBatch
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
+from agent.tasks import Tasks
 from agent.tools import ToolCall
 
 
@@ -437,6 +438,26 @@ with open_session(replace(load_profile(), workspace=Path(sys.argv[1])),chat=True
         self.assertEqual(run_task("продолжи", session, model).status, "recovery_conflict")
         model.complete.assert_not_called()
         self.assertEqual((self.root / "log.txt").read_text(), "marker\n")
+
+    def test_repeating_task_survives_claim_and_recovery_without_duplicate(self) -> None:
+        session = self.chat()
+        session.local("/task add отчёт @2000-01-31")
+        session.local("/task repeat T1 monthly")
+        session.local("/task remind T1 09:00")
+        session.local("/task add вторая @2000-01-01")
+        session.local("/task remind T2 00:00")
+        change = ToolCall("task_update", {"task_id": "T1", "status": "done"})
+        result = run_task("закрой", session, bot(change, ProviderFailure("timeout")))
+        self.assertEqual((result.status, result.tool_calls), ("timeout", 1))
+        tasks = Tasks(self.profile.profile_id)
+        self.assertIn("T2", tasks.claim_reminders() or "")
+        after = tasks.revision()
+        fresh = self.chat()
+        self.assertIn("✓ task_update T1", fresh.local("/resume") or "")
+        retry = run_task("продолжи", fresh, bot(change, Answer("готово")))
+        self.assertEqual((retry.status, retry.tool_calls), ("ok", 0))
+        self.assertEqual(tasks.revision(), after)
+        self.assertEqual(tasks.count_open(), (2, 3))
 
     def test_task_changes_use_the_last_confirmed_revision(self) -> None:
         calls = ToolBatch(

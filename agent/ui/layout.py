@@ -40,6 +40,7 @@ from prompt_toolkit.output import ColorDepth, Output
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Frame
 
+from ..capabilities import TasksCapability
 from ..config import load_models
 from ..guard import Deny
 from ..harness import Session
@@ -945,6 +946,19 @@ class Cockpit(CockpitState):
         else:
             self.images.reset_terminal()
 
+    async def _reminders(self, interval: float = 30) -> None:
+        capability = self.session.capabilities.get("tasks")
+        if not isinstance(capability, TasksCapability):
+            return
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(interval)
+            if self.busy or self.exiting:
+                continue
+            notice = await loop.run_in_executor(self.executor, capability.tasks.claim_reminders)
+            if notice:
+                self.notice(notice)
+
     def run(
         self,
         handler: Callable[[str], int | None],
@@ -956,7 +970,14 @@ class Cockpit(CockpitState):
         LOG.info("cockpit_started")
         try:
             self.refresh()
-            return self.app.run(pre_run=(lambda: self.submit("")) if demo else None)
+
+            def startup() -> None:
+                if demo:
+                    self.submit("")
+                else:
+                    self.app.create_background_task(self._reminders())
+
+            return self.app.run(pre_run=startup)
         finally:
             self.images.reset()
             self.cancellation.cancel()

@@ -193,7 +193,7 @@ class TasksCapability(Capability):
     commands = {
         "/agenda": "сводка по срокам · /agenda on ЧЧ:ММ · /agenda off",
         "/tasks": "показать задачи (/tasks all|done, /tasks overdue|today|week, /tasks #тег)",
-        "/task": "добавить/закрыть/удалить задачу (/task add|done|reopen|del)",
+        "/task": "задачи · /task add|done|reopen|del|due|repeat|remind",
     }
     hints = ("Задачи · /tasks   /agenda   /task add текст   /task done T1",)
 

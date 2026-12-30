@@ -7,6 +7,7 @@ from datetime import date, datetime
 from hashlib import sha256
 
 from .observability import LOG, safe
+from .schedule import CLOCK, PREFIX, TICKET, Schedule
 from .storage import MemoryErrorLocal, has_secret, locked, profile_path, read_md, write_md
 from .tools import (
     ActionError,
@@ -25,7 +26,6 @@ _MAX_TASKS = 200
 _DUE_FILTERS = ("overdue", "today", "week")
 _PRIORITIES = ("high", "normal", "low")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
-_CLOCK_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _TAG_RE = re.compile(r"^[a-zA-Zа-яА-ЯёЁ0-9_-]{1,32}$")
 _ID_RE = re.compile(r"^T(\d+)$", re.IGNORECASE)
 _LINE_RE = re.compile(
@@ -46,6 +46,7 @@ class TaskItem:
     due: str
     tag: str
     text: str
+    schedule: Schedule = Schedule()
 
     @property
     def num(self) -> int:
@@ -62,7 +63,7 @@ class TaskItem:
         # a literal prefix, including for readers of the original Markdown format.
         literal = self.text.startswith(("[due:", "[#"))
         parts.append((" " if literal else "") + self.text)
-        return " ".join(parts)
+        return " ".join(parts) + self.schedule.comment(self.ident)
 
     def render_line(self) -> str:
         mark = "✓" if self.done else "○"
@@ -73,6 +74,8 @@ class TaskItem:
             meta.append(f"до {self.due}")
         if self.tag:
             meta.append(f"#{self.tag}")
+        if label := self.schedule.label():
+            meta.append(label)
         extra = f"  [{', '.join(meta)}]" if meta else ""
         return f"  {mark} {self.ident:<4} {self.text}{extra}"
 
@@ -202,6 +205,7 @@ class Tasks:
     def __init__(self, profile_id: str, max_result_chars: int = 5500) -> None:
         self.path = profile_path(profile_id)
         self.file = self.path / "tasks.md"
+        self.claims_file = self.path / "reminders.json"
         self.agenda_file = self.path / "agenda.json"
         self.last_write: tuple[str, str] | None = None
         self.max_result_chars = max(512, max_result_chars)
@@ -217,12 +221,19 @@ class Tasks:
         items: list[TaskItem] = []
         plain: list[tuple[bool, str]] = []
         extra: list[str] = []
+        schedules: dict[str, Schedule] = {}
         stored_next = 1
         seen_ids: set[str] = set()
         duplicates: list[str] = []
         for raw_line in raw.splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped == _HEADER:
+                continue
+            if stripped.startswith(PREFIX):
+                ident, schedule = Schedule.parse(stripped)
+                if ident in schedules:
+                    raise MemoryErrorLocal("Повтор расписания в tasks.md.")
+                schedules[ident] = schedule
                 continue
             if nmatch := _NEXT_ID_RE.match(stripped):
                 if len(nmatch.group(1)) > 18:
@@ -248,6 +259,15 @@ class Tasks:
                 plain.append((pmatch.group(1).lower() == "x", pmatch.group(2).strip()))
             else:
                 extra.append(raw_line)
+        if schedules:
+            if schedules.keys() - seen_ids or duplicates:
+                raise MemoryErrorLocal("Проверьте номера задач с расписаниями в tasks.md.")
+            for i, item in enumerate(items):
+                if active := schedules.get(item.ident):
+                    if item.done or not item.due:
+                        raise MemoryErrorLocal("Расписание требует открытой задачи со сроком.")
+                    _validate_due(item.due, for_tool=False)
+                    items[i] = replace(item, schedule=active)
         next_id = max(stored_next, max((it.num for it in items), default=0) + 1)
         if plain:
             for done, text in plain:
@@ -364,6 +384,8 @@ class Tasks:
         priority: str = "",
         due: str = "",
         tag: str = "",
+        period: str = "",
+        clock: str = "",
         for_tool: bool,
     ) -> str:
         ident = _normalize_id(raw_id, for_tool=for_tool)
@@ -399,10 +421,46 @@ class Tasks:
                 due="" if clear_due else (clean_due or cur.due),
                 tag="" if clear_tag else (clean_tag or cur.tag),
             )
+            following = ""
+            if period or clock or cur.schedule != Schedule():
+                if cur.done:
+                    raise MemoryErrorLocal("Сначала откройте задачу через /task reopen.")
+                if not updated.due:
+                    raise MemoryErrorLocal(
+                        "Нужен срок. Укажите /task due или отключите расписание."
+                    )
+                due_date = date.fromisoformat(_validate_due(updated.due, for_tool=False))
+                configured = cur.schedule.configure(
+                    due_date, period=period, clock=clock, moved=cur.due != updated.due
+                )
+                updated = replace(updated, schedule=configured)
+                if updated.done:
+                    if configured.period:
+                        if any(
+                            it.ident != ident
+                            and not it.done
+                            and it.text.casefold() == updated.text.casefold()
+                            for it in items
+                        ):
+                            raise MemoryErrorLocal(
+                                "Другая открытая задача с таким текстом уже есть."
+                            )
+                        next_due, future = configured.next(due_date, date.today())
+                        successor = replace(
+                            updated, ident=f"T{next_id}", done=False, due=next_due, schedule=future
+                        )
+                        items.append(successor)
+                        following = f"\nСледующая задача {successor.ident} до {next_due}."
+                    updated = replace(updated, schedule=Schedule())
             items[idx] = updated
             self._save_unlocked(items, extra, next_id=next_id, changed_id=ident)
+            if following:
+                LOG.info("task_repeated")
+            if period or clock or (due and not for_tool):
+                return updated.render_line()
+
         state = "выполнена" if updated.done else "открыта"
-        return f"Обновлена задача {updated.ident} ({state}): {updated.text}"
+        return f"Обновлена задача {updated.ident} ({state}): {updated.text}{following}"
 
     def delete_item(self, raw_id: str, *, for_tool: bool, expected: TaskItem | None = None) -> str:
         ident = _normalize_id(raw_id, for_tool=for_tool)
@@ -462,7 +520,7 @@ class Tasks:
                 clock, last = data.get("time"), data.get("last_shown")
                 if (
                     isinstance(clock, str)
-                    and (not clock or _CLOCK_RE.fullmatch(clock))
+                    and (not clock or CLOCK.fullmatch(clock))
                     and isinstance(last, str)
                     and (not last or date.fromisoformat(last).isoformat() == last)
                 ):
@@ -490,7 +548,7 @@ class Tasks:
         parts = arg.casefold().split()
         if parts == ["off"]:
             clock = ""
-        elif len(parts) == 2 and parts[0] == "on" and _CLOCK_RE.fullmatch(parts[1]):
+        elif len(parts) == 2 and parts[0] == "on" and CLOCK.fullmatch(parts[1]):
             clock = parts[1]
         else:
             raise MemoryErrorLocal("Используйте /agenda, /agenda on ЧЧ:ММ или /agenda off.")
@@ -519,6 +577,42 @@ class Tasks:
             return None
         LOG.info("agenda_claimed")
         return notice
+
+    def claim_reminders(self, now: datetime | None = None) -> str | None:
+        """Record delivery under the profile lock without changing task checkpoint hashes."""
+        try:
+            with locked(self.path):
+                items, _, _, _ = self._load_unlocked()
+                scheduled = [it for it in items if it.schedule.ticket]
+                if not scheduled:
+                    return None
+                moment = now or datetime.now()
+                current = (moment.date().isoformat(), moment.strftime("%H:%M"))
+                raw = read_md(self.claims_file, 8192)
+                data = json.loads(raw) if raw or self.claims_file.exists() else []
+                if not isinstance(data, list) or any(
+                    not isinstance(k, str) or not TICKET.fullmatch(k) for k in data
+                ):
+                    raise ValueError
+                active = {it.schedule.ticket for it in scheduled}
+                if len(active) != len(scheduled):
+                    raise ValueError
+                seen = active.intersection(data)
+                ready = [
+                    it
+                    for it in scheduled
+                    if it.schedule.ticket not in seen and (it.due, it.schedule.clock) <= current
+                ]
+                if not ready:
+                    return None
+                seen.update(it.schedule.ticket for it in ready)
+                write_md(self.claims_file, json.dumps(sorted(seen)) + "\n")
+        except (OSError, ValueError, RecursionError):
+            LOG.warning("reminders_unavailable")
+            return None
+        LOG.info("reminders_claimed", extra={"rows": len(ready)})
+        lines = [f"  {it.ident} · {it.due} {it.schedule.clock}" for it in ready]
+        return "Напоминания · подробнее /tasks\n" + "\n".join(lines)
 
     def command(self, line: str) -> str | None:
         parts = line.strip().split(None, 1)
@@ -554,6 +648,21 @@ class Tasks:
                 text, priority, due, tag = _parse_inline_add(arg)
                 _, msg = self.add_item(text, priority=priority, due=due, tag=tag, for_tool=False)
                 return msg
+            if action in {"due", "repeat", "remind"}:
+                params = arg.split()
+                if len(params) != 2:
+                    raise MemoryErrorLocal(
+                        "/task due T1 ГГГГ-ММ-ДД · repeat T1 daily|weekly|monthly|off "
+                        "· remind T1 ЧЧ:ММ|off"
+                    )
+                target, value = params[0], params[1].casefold()
+                return self.update_item(
+                    target,
+                    due=value if action == "due" else "",
+                    period=value if action == "repeat" else "",
+                    clock=value if action == "remind" else "",
+                    for_tool=False,
+                )
             if action == "done" and arg:
                 return self.update_item(arg, status="done", for_tool=False)
             if action == "reopen" and arg:
@@ -562,7 +671,7 @@ class Tasks:
                 return self.delete_item(arg, for_tool=False)
             raise MemoryErrorLocal(
                 "Команды: /task add <текст> [!high|!low] [@ГГГГ-ММ-ДД] [#тег] · "
-                "/task done T1 · /task reopen T1 · /task del T1"
+                "/task done T1 · /task reopen T1 · /task del T1 · /task due|repeat|remind T1 …"
             )
         return None
 

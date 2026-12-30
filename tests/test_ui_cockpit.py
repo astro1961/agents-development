@@ -239,6 +239,25 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: not self.ui.busy)
         self.assertEqual(len(self.lines), 3)
 
+    async def test_idle_reminders_use_worker_without_chat_or_replay(self) -> None:
+        self.session.local("/task add личное @2000-01-01")
+        self.session.local("/task remind T1 00:00")
+        self.ui.busy = True
+        timer = asyncio.create_task(self.ui._reminders(0.02))
+        try:
+            await asyncio.sleep(0.08)
+            self.assertNotIn("Напоминания", self.screen())
+            self.ui.busy = False
+            await self.wait_for(lambda: "Напоминания" in self.screen())
+            await asyncio.sleep(0.08)
+            self.assertEqual(self.screen().count("Напоминания"), 1)
+            self.assertNotIn("личное", self.screen())
+            self.assertEqual(self.session.history_size, 0)
+            self.assertEqual(self.lines, [])
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+
     async def test_worker_events_inspector_and_copy(self) -> None:
         (self.root / "seen.csv").write_text("x")
         self.session.local("/task add отчёт !high")
