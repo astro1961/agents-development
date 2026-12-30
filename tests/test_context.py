@@ -11,7 +11,7 @@ from agent.conversation import Transcript
 from agent.core import run_task
 from agent.files import Workspace
 from agent.llm import payload, payload_size
-from agent.providers import Answer, Message, ProviderFailure, Request
+from agent.providers import Answer, Message, ModelResponse, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.tools import ToolCall, ToolSpec
 
@@ -214,6 +214,45 @@ class ContextTests(unittest.TestCase):
             ):
                 self.assertIn(part, excerpt)
             self.assertNotIn(rows[76], excerpt)
+
+    def test_request_and_history_have_independent_meters(self) -> None:
+        p = replace(demo_profile(), limits=Limits(history_chars=1000, context_chars=20_000))
+        provider = Mock()
+        provider.complete.return_value = Answer("готово")
+        with open_session(p) as session:
+            session.remember("а" * 400, "б" * 400)
+            self.assertEqual(run_task("привет", session, provider).status, "ok")
+            actual = provider.complete.call_args.args[0]
+            _, size = actual.fit_context(20_000)
+            self.assertAlmostEqual(session.context_fill_ratio(), size / 20_000)
+            self.assertGreater(session.history_fill_ratio() or 0, 0.8)
+            info = session.local("/context") or ""
+            self.assertIn(f"Инструкции {len(actual.instructions)}", info)
+            self.assertIn(f"схемы {sum(t.context_chars for t in actual.tools)}", info)
+            self.assertIn("результаты инструментов 0", info)
+            session.local("/compact")
+            self.assertLess(session.history_fill_ratio() or 0, 0.7)
+            self.assertEqual(session.last_context_chars, size)
+            session.reset()
+            self.assertNotIn("схемы", session.local("/context") or "")
+            self.assertEqual(session.context_fill_ratio(), 0)
+        with open_session(demo_profile()) as session:
+            self.assertIsNone(session.history_fill_ratio())
+
+    def test_context_counts_only_messages_after_token_budget(self) -> None:
+        provider = Mock()
+        provider.complete.return_value = ModelResponse(
+            Answer("готово"), {"prompt_tokens": 17, "completion_tokens": 2}
+        )
+        with open_session(demo_profile()) as session:
+            latest = session.request("вопрос")
+            budget = Budget(1, 1, tokens=payload_size(latest) + 100)
+            session.remember("old" * 200, "old" * 200)
+            self.assertEqual(run_task("вопрос", session, provider, budget=budget).status, "ok")
+            sent = provider.complete.call_args.args[0]
+            self.assertEqual(sent.messages, latest.messages)
+            self.assertEqual(session.last_context_chars, sent.fit_context(64000)[1])
+            self.assertIn("17 токенов", session.local("/context") or "")
 
     def test_trim_oldest_complete_turns_without_mutating_transcript(self) -> None:
         profile = replace(

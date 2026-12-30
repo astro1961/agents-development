@@ -515,7 +515,7 @@ def run_task(
                     fitted, ctx_chars = req.fit_context(limits.context_chars)
                 else:
                     raise
-            session.last_context_chars = ctx_chars
+            before_budget = fitted.messages
 
             timeout = remaining()
             fitted, reserved = budget.model(
@@ -524,6 +524,10 @@ def run_task(
                 task_charged=task_charged,
                 step_reserved=step_reserved,
             )
+            if fitted.messages is not before_budget:
+                # The token budget can drop extra turns after fitting the character limit.
+                _, ctx_chars = fitted.fit_context(limits.context_chars)
+            session.record_request(fitted, ctx_chars)
             step_reserved = False
             task_charged += reserved
             steps += 1
@@ -572,6 +576,7 @@ def run_task(
             else:
                 return finish("invalid_response")
 
+            session.last_prompt_tokens = response.usage.get("prompt_tokens")
             if fitted.model.ollama and "prompt_tokens" in response.usage:
                 session.last_local_usage = response.usage["prompt_tokens"], fitted.model.max_tokens
             task_charged += budget.settle(reserved, response.usage)

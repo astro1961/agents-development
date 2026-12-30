@@ -67,6 +67,7 @@ class Inspector:
     mode: str
     capabilities: tuple[str, ...]
     ratio: float = 0.0
+    history_ratio: float | None = None
     tokens: int | None = None
     files: tuple[tuple[str, bool], ...] = ()
     plan: tuple[tuple[str, str], ...] = ()
@@ -241,7 +242,10 @@ class CockpitState:
         stats = self._stats() if self._stats else None
         total = stats.incoming + stats.outgoing if stats and stats.measured else None
         self.inspector = replace(
-            self.inspector, ratio=self.session.context_fill_ratio(), tokens=total
+            self.inspector,
+            ratio=self.session.context_fill_ratio(),
+            history_ratio=self.session.history_fill_ratio(),
+            tokens=total,
         )
         self.invalidate()
 

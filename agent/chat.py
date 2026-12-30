@@ -337,7 +337,7 @@ class Stats:
     def line(self, model_label: str = "", *, fill_ratio: float = 0.0) -> str:
         m, s = divmod(int(time.monotonic() - self.start), 60)
         ctx = self.context if self.context is not None else "—"
-        pct = f" ({int(fill_ratio * 100)}% · /compact)" if fill_ratio >= 0.75 else ""
+        pct = f"   история {int(fill_ratio * 100)}% · /compact" if fill_ratio >= 0.75 else ""
         total = str(self.incoming + self.outgoing) if self.measured else "—"
         partial = "*" if self.measured < self.requests else ""
         prefix = f" {model_label} · " if model_label else " "
@@ -1349,7 +1349,7 @@ class _ChatApp:
                 presets=self.presets,
                 history=self.history,
                 status_line=lambda: self.stats.fragments(
-                    self.model_badge, self.session.context_fill_ratio()
+                    self.model_badge, self.session.history_fill_ratio() or 0.0
                 ),
             )
             if self.tty and isinstance(self.view, _ChatView)

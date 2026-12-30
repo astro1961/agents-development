@@ -483,6 +483,16 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result_box), 1)
         self.assertIsInstance(result_box[0], Deny)
 
+    def test_inspector_separates_request_history_and_cumulative_tokens(self) -> None:
+        from agent.ui.layout import _inspector
+        from agent.ui.state import Inspector
+
+        snap = Inspector("demo", "", "обычный", (), ratio=0.55, history_ratio=0.99, tokens=389692)
+        text = "".join(v for _, v, *_ in _inspector(snap, width=25, height=24, touched=set()))
+        self.assertIn("Запрос  55%", text)
+        self.assertIn("История 99%", text)
+        self.assertIn("Σ 389 692", text)
+
     async def test_inspector_wraps_long_model_and_task_without_ellipsis(self) -> None:
         from agent.ui.layout import _inspector
         from agent.ui.state import Inspector

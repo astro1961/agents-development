@@ -358,7 +358,7 @@ def _inspector(
     wrapped("Модель  " + snapshot.model)
     percent = int(snapshot.ratio * 100)
     filled = min(10, percent // 10)
-    line(f"ctx {percent:>3}%  ", "class:meta")
+    line(f"Запрос {percent:>3}% ", "class:meta")
     out.extend(
         [
             ("class:warning" if percent >= 75 else "class:inspector.heading", "█" * filled),
@@ -366,7 +366,14 @@ def _inspector(
         ]
     )
     total = f"{snapshot.tokens:,}".replace(",", " ") if snapshot.tokens is not None else "—"
-    line(f"Токены  {total}", "class:inspector")
+    if snapshot.history_ratio is None:
+        line(f"Σ токенов {total}", "class:inspector")
+    else:
+        history = int(snapshot.history_ratio * 100)
+        line(
+            f"История {history}%  Σ {total}",
+            "class:warning" if history >= 75 else "class:inspector",
+        )
     line("Режим   " + snapshot.mode, "class:inspector")
     task_rows = max(1, min(5, height - 22))
     budget = _tree_budget(height)

@@ -29,6 +29,8 @@ class Session:
         self.transcript = Transcript(profile.limits)
         self.last_local_usage: tuple[int, int] | None = None
         self.last_context_chars = 0
+        self._context_details = ""
+        self.last_prompt_tokens: int | None = None
         self.archive = archive
         self.checkpoint: Checkpoint | None = None
         self.capabilities = dict(capabilities or {})
@@ -47,6 +49,7 @@ class Session:
         if provider not in {"nvidia", "openai_compatible"}:
             raise ValueError("Unsupported provider")
         self.last_local_usage = None
+        self.last_context_chars = 0
         self._profile = self._profile.with_model(provider, model, model_key)
 
     @property
@@ -61,13 +64,25 @@ class Session:
     def demo_query(self) -> Callable[[str], Answer | ToolCall] | None:
         return next((cap.demo_query for cap in self.capabilities.values() if cap.demo_query), None)
 
+    def record_request(self, request: Request, size: int) -> None:
+        """Retain counts for the actual provider request without retaining its data."""
+        instructions = len(request.instructions)
+        schemas = sum(t.context_chars for t in request.tools)
+        results = sum(len(m.content) for m in request.messages if m.role == "tool")
+        self.last_context_chars = size
+        self.last_prompt_tokens = None
+        self._context_details = (
+            f"Инструкции {instructions} · схемы {schemas} · "
+            f"сообщения {size - instructions - schemas}"
+            f" (из них результаты инструментов {results})"
+        )
+
     def context_fill_ratio(self) -> float:
-        ratios: list[float] = []
-        if self.profile.limits.context_chars > 0 and self.last_context_chars > 0:
-            ratios.append(self.last_context_chars / self.profile.limits.context_chars)
-        if self.profile.limits.history_chars > 0:
-            ratios.append(self.transcript.size() / self.profile.limits.history_chars)
-        return max(ratios, default=0.0)
+        return self.last_context_chars / self.profile.limits.context_chars
+
+    def history_fill_ratio(self) -> float | None:
+        limit = self.profile.limits.history_chars
+        return self.transcript.size() / limit if limit else None
 
     def begin_task(self, question: str) -> None:
         if self.web is not None:
@@ -263,6 +278,10 @@ class Session:
                 f"\nПоследний запрос: {self.last_context_chars}/"
                 f"{self.profile.limits.context_chars} симв."
             )
+            if self.last_context_chars:
+                info += "\n" + self._context_details
+                if self.last_prompt_tokens is not None and not self.profile.model.ollama:
+                    info += f"\nВход последнего запроса: {self.last_prompt_tokens} токенов"
             if self.profile.model.ollama:
                 if self.last_local_usage:
                     prompt, reserve = self.last_local_usage
