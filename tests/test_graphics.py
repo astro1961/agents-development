@@ -16,6 +16,7 @@ from agent.core import run_task
 from agent.drawing import draw, parse_spec
 from agent.files import Workspace
 from agent.graphics import Graphics
+from agent.markdown import attach_images, render_markdown
 from agent.providers import Answer, ProviderFailure
 from agent.runtime import open_session
 from agent.storage import isolated_home
@@ -132,6 +133,57 @@ class GraphicsTests(unittest.TestCase):
         (self.root / "out/chart.png").write_bytes(b"changed")
         with open_session(self.profile, chat=True) as stale, self.assertRaises(ValueError):
             stale.local("/resume")
+
+    @LOCAL
+    @unittest.skipUnless(shutil.which("magick"), "requires magick")
+    def test_compose_resize_and_reject_unsafe_sources(self) -> None:
+        self.g.create("chart_image", CALL.arguments, 5)
+        layer = {
+            "type": "image",
+            "path": "out/chart.png",
+            "x": 10,
+            "y": 5,
+            "width": 240,
+            "height": 120,
+            "fit": "cover",
+        }
+        spec = {
+            "width": 260,
+            "height": 130,
+            "layers": [layer, {"type": "circle", "x": 20, "y": 20, "radius": 10}],
+        }
+
+        def compose() -> str:
+            return self.g.create(
+                "image_compose", {"path": "merged.png", "spec": json.dumps(spec)}, 10
+            )
+
+        self.assertNotIsInstance(compose(), ActionError)
+        merged = self.root / "merged.png"
+        original = merged.read_bytes()
+        self.assertEqual(struct.unpack(">II", original[16:24]), (260, 130))
+        self.assertGreater(len(original), 1500)
+        self.assertIsInstance(compose(), ActionError)
+        merged.rename(self.root / "saved.png")
+        (self.root / "unsafe.png").write_text("<svg/>")
+        (self.root / "symlink.png").symlink_to(self.root / "saved.png")
+        for path in ("unsafe.png", "symlink.png", "../x.png", "https://example.org/pic.jpg"):
+            layer["path"] = path
+            with self.assertRaises(InvalidArguments):
+                compose()
+            self.assertFalse(merged.exists())
+
+    def test_delivery_handles_spaces_unclosed_fences_and_existing_links(self) -> None:
+        text = attach_images("```text\nданные", ["условия (1).png"])
+        seen: list[str] = []
+
+        def render(alt: str, path: str, width: int) -> None:
+            seen.append(path)
+
+        render_markdown(text, image_renderer=render)
+        self.assertEqual(seen, ["условия (1).png"])
+        self.assertEqual(attach_images(text, seen), text)
+        self.assertEqual(attach_images("![График](./a.png)", ["a.png"]), "![График](./a.png)")
 
     def test_missing_renderer_is_recoverable(self) -> None:
         with (

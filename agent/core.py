@@ -382,6 +382,8 @@ def run_task(
                 receipt = Receipt.capture(session, call)
                 batch.verified()
                 checkpoint.record(replace(state, done=(*state.done, receipt)), todo[1:])
+                if call.name in IMAGE_TOOLS and events and events.on_image:
+                    events.on_image(receipt.target)
         remaining()
         elapsed_ms = (time.monotonic() - t0) * 1000
         if not isinstance(raw_out, str):

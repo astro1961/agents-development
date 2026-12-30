@@ -1,9 +1,10 @@
 """Bounded drawing vocabulary. Only Smith constructs SVG elements and attributes."""
 
+import base64
 import json
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from .storage import has_secret
 from .tools import InvalidArguments, RejectedArguments
@@ -198,7 +199,35 @@ def _shape(root: ET.Element, layer: Layer) -> None:
         raise InvalidArguments("Нужен type rect, circle, line, polygon, polyline или text")
 
 
-def draw(spec: Layer) -> ET.Element:
+def _image(root: ET.Element, layer: Layer, load: Callable[[str], bytes]) -> None:
+    _keys(layer, "type path x y width height fit")
+    path = layer.get("path")
+    fit = layer.get("fit", "contain")
+    modes = {"contain": "xMidYMid meet", "cover": "xMidYMid slice", "stretch": "none"}
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or not isinstance(fit, str)
+        or fit not in modes
+    ):
+        raise InvalidArguments("Укажите путь path и fit=contain|cover|stretch")
+    x, y = _numeric(layer, "x"), _numeric(layer, "y")
+    width, height = _numeric(layer, "width", 1), _numeric(layer, "height", 1)
+    data = base64.b64encode(load(path)).decode("ascii")
+    node = element(
+        root,
+        "image",
+        x=x,
+        y=y,
+        width=width,
+        height=height,
+        preserveAspectRatio=modes[fit],
+        overflow="hidden",
+    )
+    node.set("{http://www.w3.org/1999/xlink}href", "data:image/png;base64," + data)
+
+
+def draw(spec: Layer, load: Callable[[str], bytes] | None = None) -> ET.Element:
     _keys(spec, "width height background layers")
     w, h = spec.get("width", 1200), spec.get("height", 720)
     if (
@@ -211,8 +240,17 @@ def draw(spec: Layer) -> ET.Element:
     if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
         raise InvalidArguments("В layers нужен список из 1–160 слоёв")
     root = canvas(w, h, _color(spec, "background", PAPER))
+    count = 0
     for layer in layers:
         if not isinstance(layer, dict):
             raise InvalidArguments("Каждый слой должен быть объектом")
-        _shape(root, layer)
+        if layer.get("type") == "image" and load:
+            count += 1
+            if count > 6:
+                raise InvalidArguments("Максимум 6 растровых слоёв")
+            _image(root, layer, load)
+        else:
+            _shape(root, layer)
+    if load and not count:
+        raise InvalidArguments("Для image_compose добавьте слой image с path")
     return root

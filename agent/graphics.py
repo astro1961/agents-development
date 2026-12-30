@@ -10,6 +10,7 @@ from .chart_image import chart_svg
 from .drawing import draw, parse_spec
 from .files import MAX_IMAGE_BYTES, Workspace
 from .observability import LOG
+from .raster import normalize_png
 from .storage import has_secret
 from .tools import (
     ActionError,
@@ -62,6 +63,20 @@ class Graphics:
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
 
+    def compose(self, spec: dict[str, object], deadline: float) -> ET.Element:
+        total = 0
+
+        def load(path: str) -> bytes:
+            nonlocal total
+            _, data = self.workspace.open_read_bytes(path, max_bytes=MAX_IMAGE_BYTES)
+            png = normalize_png(data, remaining(deadline))
+            total += len(png)
+            if total > 12 * 1024 * 1024:
+                raise InvalidArguments("Растровые слои превышают 12 МиБ")
+            return png
+
+        return draw(spec, load)
+
     def create(self, name: str, args: Arguments, timeout: float) -> str:
         deadline = time.monotonic() + timeout
         validate_request(name, args)
@@ -74,12 +89,23 @@ class Graphics:
         try:
             self.workspace.check_new_file(parts)
             raw = text_arg(args, "spec")
-            root = chart_svg(raw) if name == "chart_image" else draw(parse_spec(raw))
+            if name == "chart_image":
+                root = chart_svg(raw)
+            elif name == "image_compose":
+                root = self.compose(parse_spec(raw), deadline)
+            else:
+                root = draw(parse_spec(raw))
             data = render_png(root, deadline)
             remaining(deadline)
             rel = self.workspace.create_png(parts, data)
             status = "ok"
             return f"Создан PNG {rel} ({len(data)} байт). Вывод в чат автоматический."
+        except FileNotFoundError:
+            return ActionError("Не найден исходный файл. Проверьте путь в рабочей папке.")
+        except ValueError as exc:
+            if isinstance(exc, InvalidArguments):
+                raise
+            return ActionError("Превышен предел размера исходного файла.")
         except FileExistsError:
             return ActionError("Файл уже существует. Выберите новое имя PNG.")
         except (TimeoutError, subprocess.TimeoutExpired):
@@ -95,6 +121,9 @@ class Graphics:
 
     def tools(self) -> tuple[Tool, ...]:
         descriptions = {
+            "image_compose": "Собрать PNG из местных изображений и фигур. spec как image_render, "
+            'плюс слой {"type":"image","path":"a.png","x":0,"y":0,"width":400,'
+            '"height":300,"fit":"contain"}. fit: contain, cover или stretch.',
             "chart_image": 'График PNG, spec — JSON {"type":"line","title":"Рост","x":["А","Б"],'
             '"series":[{"name":"Ряд","values":[2,5]}]}. Для bar один ряд.',
             "image_render": 'Нарисовать PNG. spec — JSON-строка {"width":900,"height":600,'
@@ -111,6 +140,7 @@ class Graphics:
                         "spec": Parameter(description="JSON макета"),
                     },
                     mutating=True,
+                    reads_private=name == "image_compose",
                     domain="files",
                 ),
                 partial(self.create, name),

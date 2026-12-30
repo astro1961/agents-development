@@ -40,6 +40,7 @@ class TaskEvents:
     on_tool_done: Callable[[ToolCall, float, bool], None] | None = None
     on_plan: Callable[[tuple[str, ...]], None] | None = None
     on_plan_done: Callable[[tuple[StepStatus, ...]], None] | None = None
+    on_image: Callable[[str], None] | None = None
 
 
 class PermissionGate:

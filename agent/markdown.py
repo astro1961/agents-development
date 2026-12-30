@@ -13,7 +13,7 @@ from .ui.theme import ACCENT, AMBER
 ImageRenderFn = Callable[[str, str, int], list[list[tuple[str, str]]] | None]
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)$")
+_IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\((?:<([^<>]+)>|([^)\s]+))\)$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 _TABLE_SEP_RE = re.compile(
     r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\s*$"
@@ -500,6 +500,29 @@ def _render_table(
     return out
 
 
+def attach_images(answer: str, paths: list[str]) -> str:
+    """Only deliver files confirmed by the workspace, independently of model wording."""
+    if not paths:
+        return answer
+    seen = set()
+    fence = ""
+    for line in answer.splitlines():
+        line = line.strip()
+        if fence:
+            if line.startswith(fence):
+                fence = ""
+        elif line.startswith(("```", "~~~")):
+            fence = line[:3]
+        elif match := _IMAGE_RE.fullmatch(line):
+            seen.add((match.group(2) or match.group(3)).removeprefix("./"))
+    missing = [f"![PNG](<{path}>)" for path in dict.fromkeys(paths) if path not in seen]
+    if not missing:
+        return answer
+    if fence:
+        answer += "\n" + fence
+    return "\n\n".join(part for part in [answer, *missing] if part)
+
+
 def render_markdown(
     text: str, *, width: int = 100, image_renderer: ImageRenderFn | None = None
 ) -> FormattedText:
@@ -610,7 +633,7 @@ def render_markdown(
         # Standalone Markdown image ![alt](path)
         if m_img := _IMAGE_RE.match(stripped):
             ensure_gap()
-            alt, path = m_img.group(1), m_img.group(2)
+            alt, path = m_img.group(1), m_img.group(2) or m_img.group(3)
             rendered_img = image_renderer(alt, path, wrap_width) if image_renderer else None
             if rendered_img:
                 for img_row in rendered_img:

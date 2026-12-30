@@ -46,7 +46,7 @@ from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
 from .images import ImageRenderer
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
-from .markdown import render_markdown
+from .markdown import attach_images, render_markdown
 from .memory import MemoryErrorLocal
 from .observability import LOG, active_log_path
 from .observability import safe as safe
@@ -55,7 +55,7 @@ from .ollama import diagnose
 from .providers import Answer, Message, ModelResponse, Provider, ProviderFailure, Request
 from .runtime import open_session
 from .storage import has_secret, load_settings, profile_path, save_settings
-from .tools import ToolCall
+from .tools import IMAGE_TOOLS, ToolCall
 from .ui.layout import Cockpit
 from .ui.modals import format_approval_preview as format_approval_preview
 from .ui.theme import no_color
@@ -571,7 +571,9 @@ class _ChatView:
             detail = " " + safe(str(call.arguments.get("path", ".")))[:60]
             if "glob" in call.arguments:
                 detail += f" ({safe(str(call.arguments['glob']))[:24]})"
-        elif name.startswith(("file_", "table_")) and "path" in call.arguments:
+        elif (
+            name in IMAGE_TOOLS or name.startswith(("file_", "table_"))
+        ) and "path" in call.arguments:
             detail = " " + safe(str(call.arguments["path"]))[:60]
         elif name in {"task_update", "task_delete"} and "task_id" in call.arguments:
             detail = " " + safe(str(call.arguments["task_id"]))
@@ -1171,6 +1173,9 @@ class _ChatApp:
     def _run_turn(self, line: str, events: TaskEvents) -> int | None:
         self.view.reset_turn()
         measured = self.stats.measured
+        images: list[str] = []
+        if self.tty:
+            events = replace(events, on_image=images.append)
         try:
             result = run_task(
                 line,
@@ -1214,8 +1219,10 @@ class _ChatApp:
                     self._say(
                         f"  Для проверки и продолжения после перезапуска — /resume {archive.id}"
                     )
+            if images and result.status != "cancelled":
+                self.view.render_answer(attach_images("", images))
         elif not self.view.writing:
-            self.view.render_answer(result.answer)
+            self.view.render_answer(attach_images(result.answer, images))
         self._show_warning()
         if result.status == "ok":
             for cap in self.session.capabilities.values():

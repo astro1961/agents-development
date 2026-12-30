@@ -14,7 +14,7 @@ from ..harness import Session
 from ..llm import RequestCancellation
 from ..observability import LOG, safe
 from ..storage import MemoryErrorLocal
-from ..tools import ToolCall
+from ..tools import IMAGE_TOOLS, ToolCall
 from .completer import entries
 
 if TYPE_CHECKING:
@@ -240,7 +240,7 @@ class CockpitState:
 
     def show_tool(self, call: ToolCall, ms: float, error: bool) -> None:
         detail = ""
-        if call.name.startswith(("file_", "table_")):
+        if call.name in IMAGE_TOOLS or call.name.startswith(("file_", "table_")):
             detail = str(call.arguments.get("path", ""))
             if not error and detail and call.name not in {"file_search", "file_list"}:
                 self._recent = detail.removeprefix("./")

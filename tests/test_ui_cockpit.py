@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import shutil
 import threading
 import unittest
 from collections.abc import Callable
@@ -24,7 +25,7 @@ from agent.config import load_profile
 from agent.guard import Deny
 from agent.llm import OpenAICompatibleProvider
 from agent.markdown import render_markdown
-from agent.providers import EmptyCompletion, ModelResponse, Turn
+from agent.providers import Answer, EmptyCompletion, ModelResponse, Turn
 from agent.runtime import open_session
 from agent.tools import ToolCall
 from agent.ui.completer import SmithCompleter
@@ -314,6 +315,35 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.call_count, 2)
             self.ui.clear()
             self.assertFalse(self.ui.images._prepared)
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "requires rsvg-convert")
+    async def test_approved_png_is_attached_even_without_model_link(self) -> None:
+        chat = _ChatApp(self.session, _ERRORS, demo=False, classic=True)
+        chat.view = self.ui
+        chat.tty = True
+        model = Mock()
+        model.complete.side_effect = [
+            ToolCall(
+                "chart_image",
+                {
+                    "path": "тест 1.png",
+                    "spec": '{"x":["a"],"series":[{"name":"ряд","values":[2]}]}',
+                },
+            ),
+            Answer("Готово."),
+        ]
+        chat.provider = model
+        events = self.ui.task_events(lambda: chat.stats)
+        self.ui.handler = lambda line: chat._dispatch(line, events)
+        self.pipe.send_text("сделай график\r")
+        await self.wait_for(lambda: "Новый PNG" in self.screen())
+        self.assertFalse((self.root / "тест 1.png").exists())
+        self.pipe.send_text("y")
+        await self.wait_for(lambda: "1280×720" in self.screen() and not self.ui.busy)
+        self.assertIn("тест 1.png", self.ui.last_answer)
+        self.assertIn("тест 1.png", self.ui.touched)
+        self.assertEqual(model.complete.call_count, 2)
+        self.assertNotIn("data:image", str(model.complete.call_args))
 
     async def test_feed_reuses_rows_and_drops_them_on_clear(self) -> None:
         with patch("agent.ui.layout.render_markdown", wraps=render_markdown) as render:
