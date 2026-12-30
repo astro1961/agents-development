@@ -19,6 +19,7 @@ from .completer import entries
 
 if TYPE_CHECKING:
     from ..chat import Stats
+    from ..images import Preview
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class ToolGroupItem:
 @dataclass(frozen=True)
 class AssistantItem:
     text: str
+    previews: tuple[Preview, ...] = ()
 
 
 @dataclass(frozen=True)

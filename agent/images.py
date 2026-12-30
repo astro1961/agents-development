@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import secrets
 import shutil
 import struct
 import subprocess
@@ -110,14 +111,14 @@ class ImageMeta:
 def _detect_image(data: bytes) -> tuple[str, int | None, int | None] | None:
     if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24 and data[12:16] == b"IHDR":
         w, h = struct.unpack(">II", data[16:24])
-        if w > 0 and h > 0:
+        if 0 < w * h <= 32_000_000 and max(w, h) <= 32768:
             return "png", w, h
         return None
     if data.startswith(b"\xff\xd8\xff") and len(data) >= 4:
         return "jpeg", None, None
     if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
         w, h = struct.unpack("<HH", data[6:10])
-        return "gif", (w or None), (h or None)
+        return ("gif", w, h) if 0 < w * h <= 32_000_000 else None
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp", None, None
     return None
@@ -248,6 +249,13 @@ def _render_chafa(data: bytes, cols: int, rows: int) -> list[list[tuple[str, str
     return lines or None
 
 
+@dataclass(frozen=True)
+class Preview:
+    path: str
+    caption: str
+    digest: str
+
+
 class ImageRenderer:
     """Render validated Workspace images for Markdown and /view with caching."""
 
@@ -266,55 +274,79 @@ class ImageRenderer:
             else (write_raw is not None and sys.stdout.isatty() and kitty_graphics_supported())
         )
         self._uploaded: dict[tuple[str, str, int, int], int] = {}
-        self._chafa_cache: dict[tuple[str, str, int, int], list[list[tuple[str, str]]]] = {}
+        self._prepared: dict[str, tuple[ImageMeta, list[list[tuple[str, str]]] | None]] = {}
+        self.revision = 0
+        self._next_id = secrets.randbelow(0xFFFFFE) + 1
 
-    def render(self, alt: str, raw_path: str, width: int) -> list[list[tuple[str, str]]] | None:
+    def prepare(self, alt: str, path: str, width: int) -> Preview | None:
+        """Worker-only I/O. Publish a bounded snapshot for the renderer."""
         if not self.workspace:
             return None
-        meta = load_workspace_image(self.workspace, raw_path)
-        if meta is None:
+        meta = load_workspace_image(self.workspace, path)
+        if not meta:
             return None
-        cols, rows = _grid_size(meta, max(20, width))
-        caption = _caption(alt, meta)
-        key = (meta.rel, meta.digest, cols, rows)
+        if meta.digest not in self._prepared:
+            rows = None
+            if not theme.no_color() and not (self._kitty and meta.fmt == "png"):
+                rows = _render_chafa(meta.data, *_grid_size(meta, width))
+                if rows:
+                    LOG.info("image_rendered", extra={"rows": len(rows)})
+            if len(self._prepared) >= 6:
+                self._prepared.pop(next(iter(self._prepared)))
+                self.revision += 1
+            self._prepared[meta.digest] = (meta, rows)
+        return Preview(path, _caption(alt, meta), meta.digest)
 
+    def render(self, alt: str, raw_path: str, width: int) -> list[list[tuple[str, str]]] | None:
+        preview = self.prepare(alt, raw_path, width)
+        return self.display(preview, width) if preview else None
+
+    def display(self, preview: Preview, width: int) -> list[list[tuple[str, str]]]:
+        card = [[(_STYLE_CARD, f"  {preview.caption}")]]
+        cached = self._prepared.get(preview.digest)
+        if not cached or width < 16:
+            return card
+        meta, symbols = cached
+        cols, rows = _grid_size(meta, width)
+        caption = [(_STYLE_CAPTION, f"  {preview.caption}")]
         if self._kitty and self._write_raw and meta.fmt == "png":
+            key = (meta.rel, meta.digest, cols, rows)
             img_id = self._uploaded.get(key)
             if img_id is None:
-                raw_id = int(meta.digest[:6], 16)
-                img_id = (raw_id % 0xFFFFFE) + 1
+                img_id = self._next_id
+                self._next_id = img_id % 0xFFFFFE + 1
                 try:
+                    for old in tuple(self._uploaded):
+                        if old[1] == meta.digest or old[1] not in self._prepared:
+                            self._delete(self._uploaded.pop(old))
                     for seq in _kitty_upload_chunks(meta.data, img_id, cols, rows):
                         self._write_raw(seq)
                 except OSError:
                     LOG.warning("kitty_image_upload_failed")
-                    img_id = None
-                else:
-                    self._uploaded[key] = img_id
-                    LOG.info("image_rendered", extra={"rows": rows})
-            if img_id is not None:
-                return [
-                    *_kitty_placeholder_rows(img_id, cols, rows),
-                    [(_STYLE_CAPTION, f"  {caption}")],
-                ]
+                    return card
+                self._uploaded[key] = img_id
+                LOG.info("image_rendered", extra={"rows": rows})
+            return [*_kitty_placeholder_rows(img_id, cols, rows), caption]
+        if symbols:
+            return [*symbols, caption]
+        return card
 
-        if not theme.no_color():
-            cached = self._chafa_cache.get(key)
-            if cached is None:
-                cached = _render_chafa(meta.data, cols, rows)
-                if cached is not None:
-                    self._chafa_cache[key] = cached
-                    LOG.info("image_rendered", extra={"rows": len(cached)})
-            if cached is not None:
-                return [*cached, [(_STYLE_CAPTION, f"  {caption}")]]
-
-        return [[(_STYLE_CARD, f"  {caption}")]]
-
-    def reset(self) -> None:
-        if self._kitty and self._write_raw and self._uploaded:
+    def _delete(self, img_id: int) -> None:
+        if self._write_raw:
             try:
-                self._write_raw("\x1b_Ga=d,d=A,q=2\x1b\\")
+                self._write_raw(f"\x1b_Ga=d,d=I,i={img_id},q=2\x1b\\")
             except OSError:
                 pass
+
+    def reset_terminal(self) -> None:
+        for img_id in self._uploaded.values():
+            self._delete(img_id)
         self._uploaded.clear()
-        self._chafa_cache.clear()
+
+    def clear_cache(self) -> None:
+        self._prepared.clear()
+        self.revision += 1
+
+    def reset(self) -> None:
+        self.clear_cache()
+        self.reset_terminal()

@@ -43,7 +43,7 @@ from prompt_toolkit.widgets import Frame
 from ..config import load_models
 from ..guard import Deny
 from ..harness import Session
-from ..images import ImageRenderer, kitty_graphics_supported, load_workspace_image
+from ..images import ImageRenderer, Preview, kitty_graphics_supported
 from ..markdown import render_markdown
 from ..observability import LOG, safe
 from ..storage import MemoryErrorLocal
@@ -202,13 +202,20 @@ def _render_item(state: CockpitState, item: Item, width: int) -> FormattedText:
         out.extend([("class:accent", "❯ "), ("", item.text)])
     elif isinstance(item, AssistantItem):
         renderer = getattr(state, "images", None)
-        out.extend(
-            render_markdown(
-                item.text,
-                width=max(8, width),
-                image_renderer=renderer.render if isinstance(renderer, ImageRenderer) else None,
-            )
-        )
+        previews = {p.path: p for p in item.previews}
+
+        def show(alt: str, path: str, cols: int) -> list[list[tuple[str, str]]] | None:
+            if isinstance(renderer, ImageRenderer) and path in previews:
+                return renderer.display(previews[path], cols)
+            return None
+
+        if not item.text and item.previews:
+            for row in show("", item.previews[0].path, width) or []:
+                if out:
+                    out.append(("", "\n"))
+                out.extend(row)
+        else:
+            out.extend(render_markdown(item.text, width=max(8, width), image_renderer=show))
     elif isinstance(item, NoticeItem):
         out.append(("class:meta", item.text))
     elif isinstance(item, ThinkingItem):
@@ -260,13 +267,14 @@ class Viewport(UIControl):
             width,
             state.show_thinking,
             state.show_steps,
+            state.images.revision,
             items,
             dialog,
             dialog.full if dialog else None,
             dialog.index if dialog else None,
         )
         if key != self._key:
-            if key[:3] != self._key[:3]:
+            if key[:4] != self._key[:4]:
                 self._rows.clear()
             self._lines = (
                 _wrap_modal_lines(dialog.preview(width), max(1, width))
@@ -696,6 +704,23 @@ class Cockpit(CockpitState):
                 pass
         self.notice("Системный буфер недоступен. Вставка в Smith — Ctrl+Y.")
 
+    def render_answer(self, answer: str) -> None:
+        if "![" not in answer:
+            super().render_answer(answer)
+            return
+        previews: dict[str, Preview | None] = {}
+
+        def prepare(alt: str, path: str, cols: int) -> None:
+            self.check_cancel()
+            if path not in previews and len(previews) < 4:
+                previews[path] = self.images.prepare(alt, path, cols)
+
+        self.last_answer = safe(answer)
+        render_markdown(
+            self.last_answer, width=max(16, self.width - self.panel_width), image_renderer=prepare
+        )
+        self.append(AssistantItem(self.last_answer, tuple(p for p in previews.values() if p)))
+
     def _work(self, line: str) -> int | None:
         try:
             self.check_cancel()
@@ -704,16 +729,17 @@ class Cockpit(CockpitState):
             if command == "/copy":
                 self._copy()
                 return None
-            if command == "/view" or command.startswith("/view "):
-                raw_path = line.strip().split(None, 1)[1].strip() if " " in line.strip() else ""
+            parts = line.split(None, 1)
+            if parts and parts[0].casefold() == "/view":
+                raw_path = parts[1].strip() if len(parts) == 2 else ""
                 if not self.workspace or not raw_path:
                     self.notice("Укажите путь к изображению: /view путь/к/файлу.png")
                     return None
-                meta = load_workspace_image(self.workspace, raw_path)
-                if meta is None:
+                preview = self.images.prepare("", raw_path, self.width - self.panel_width)
+                if preview is None:
                     self.notice("Файл не найден или не является PNG/JPEG/GIF/WEBP до 5 МБ.")
                     return None
-                self.append(AssistantItem(f"![{meta.rel}]({meta.rel})"))
+                self.append(AssistantItem("", (preview,)))
                 return None
             if command in {"/model", "/resume", "/skills"}:
                 dialog = picker(self.session, command)
@@ -912,9 +938,12 @@ class Cockpit(CockpitState):
         return keys
 
     def clear(self, *, session: bool = False) -> None:
-        if session:
-            self.images.reset()
         super().clear(session=session)
+        self.images.clear_cache()
+        if self.app.loop is not None:
+            self.app.loop.call_soon_threadsafe(self.images.reset_terminal)
+        else:
+            self.images.reset_terminal()
 
     def run(
         self,

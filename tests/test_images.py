@@ -73,7 +73,28 @@ class ImageTests(unittest.TestCase):
 
         # Reset frees terminal image placements cleanly.
         renderer.reset()
-        self.assertTrue(sent[-1].startswith("\x1b_Ga=d,d=A,q=2"))
+        owned = sent[0].split(",i=")[1].split(",")[0]
+        self.assertIn(f"a=d,d=I,i={owned},q=2", sent[-1])
+        self.assertFalse(any("d=A" in seq for seq in sent))
+
+    def test_bounded_images_resize_and_extreme_dimensions(self) -> None:
+        sent: list[str] = []
+        renderer = ImageRenderer(self.ws, write_raw=sent.append, kitty=True)
+        first = renderer.prepare("", "chart.png", 80)
+        assert first
+        renderer.display(first, 80)
+        renderer.display(first, 36)
+        self.assertEqual(len(renderer._uploaded), 1)
+        self.assertIn("d=I", sent[1])
+        for w in range(33, 40):
+            (self.root / "chart.png").write_bytes(_make_png(w, 16))
+            renderer.prepare("", "chart.png", 50)
+        self.assertEqual(len(renderer._prepared), 6)
+        self.assertEqual(len(renderer.display(first, 80)), 1)
+        (self.root / "chart.png").write_bytes(
+            self.png[:16] + struct.pack(">II", 100000, 100000) + self.png[24:]
+        )
+        self.assertIsNone(renderer.prepare("", "chart.png", 40))
 
     def test_no_color_card_and_chafa_fallback(self) -> None:
         with patch.dict(os.environ, {"NO_COLOR": "1"}):

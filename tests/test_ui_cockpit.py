@@ -1,6 +1,7 @@
 """Exercise the real prompt-toolkit renderer and keyboard processor offline."""
 
 import asyncio
+import base64
 import os
 import threading
 import unittest
@@ -272,6 +273,28 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: "Ctrl+Y" in self.screen())
         self.assertEqual(self.ui.app.clipboard.get_data().text, "**отчёт**")
         self.assertEqual(len(identities), 1)
+
+    async def test_view_special_paths_and_markdown_do_no_io_on_redraw(self) -> None:
+        from agent.images import load_workspace_image
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAFUlEQVR4nGOIOH+AJMQwqmFUA3YEAERZbVCYXXY1AAAAAElFTkSuQmCC"
+        )
+
+        name = "схема [1] (две оси).png"
+        (self.root / name).write_bytes(png)
+        (self.root / "demo.png").write_bytes(png)
+        self.ui.handler = lambda _: self.ui.render_answer("![график](demo.png)")
+        with patch("agent.images.load_workspace_image", wraps=load_workspace_image) as read:
+            self.pipe.send_text(f"/view {name}\r")
+            await self.wait_for(lambda: name in self.screen() and "16×12" in self.screen())
+            self.pipe.send_text("показать\r")
+            await self.wait_for(lambda: "график · demo.png" in self.screen())
+            self.ui.feed.create_content(60, 15)
+            self.ui.feed.create_content(120, 15)
+            self.assertEqual(read.call_count, 2)
+            self.ui.clear()
+            self.assertFalse(self.ui.images._prepared)
 
     async def test_feed_reuses_rows_and_drops_them_on_clear(self) -> None:
         with patch("agent.ui.layout.render_markdown", wraps=render_markdown) as render:
