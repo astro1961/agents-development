@@ -1,0 +1,146 @@
+"""Opt-in cloud transport, explicit confirmation, and failure boundaries."""
+
+import base64
+import io
+import json
+import os
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from agent.config import load_profile
+from agent.core import run_task
+from agent.guard import TaskEvents
+from agent.image_generation import MAX_RESPONSE, GenerationError, generate
+from agent.providers import Answer
+from agent.runtime import open_session
+from agent.storage import isolated_home
+from agent.tools import InvalidArguments, RejectedArguments, ToolCall
+from agent.ui.modals import format_approval_preview
+
+PROMPT = "Бумажные горы и солнце"
+CALL = ToolCall("image_generate", {"path": "private-name.png", "prompt": PROMPT})
+RASTER = b"\x89PNG\r\n\x1a\nexample"
+ENCODED = base64.b64encode(RASTER).decode("ascii")
+
+
+class ImageGenerationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(isolated_home(self.root))
+        self.enterContext(patch.dict(os.environ, {"AGENT_GEMINI_IMAGES": "0"}))
+        self.profile = replace(
+            load_profile(),
+            workspace=self.root,
+            toolsets=("files", "graphics"),
+            confirm_tools=frozenset(),
+        )
+        self.transport = self.enterContext(patch("agent.image_generation.HTTPSConnection"))
+        self.conn = self.transport.return_value
+        self.response = self.conn.getresponse.return_value.__enter__.return_value
+        self.response.status = 200
+        self.response.length = None
+        self.keys = self.enterContext(patch("agent.image_generation.credential"))
+        self.keys.side_effect = lambda url, name: (
+            "a" * 32 if name.endswith("ACCOUNT_ID") else "test-credential"
+        )
+        self.reply({"success": True, "result": {"image": ENCODED}})
+
+    def reply(self, body: object) -> None:
+        self.response.read1.side_effect = io.BytesIO(json.dumps(body).encode()).read1
+
+    def test_cloudflare_scope_and_no_body_logging(self) -> None:
+        with self.assertLogs("agent", level="INFO") as watch:
+            self.assertEqual(generate(CALL.arguments, time.monotonic() + 4), RASTER)
+        self.assertNotIn(PROMPT, str(watch.output))
+        self.assertNotIn("test-credential", str(watch.output))
+        self.transport.assert_called_once()
+        self.assertEqual(self.transport.call_args.args[0], "api.cloudflare.com")
+        method, path, body, headers = self.conn.request.call_args.args
+        self.assertEqual(method, "POST")
+        self.assertTrue(path.endswith("/ai/run/@cf/black-forest-labs/flux-1-schnell"))
+        self.assertEqual(json.loads(body), {"prompt": PROMPT, "steps": 4})
+        self.assertEqual(headers["Authorization"], "Bearer test-credential")
+        self.conn.close.assert_called_once()
+
+    def test_disabled_gemini_and_stateless_explicit_request(self) -> None:
+        args = {**CALL.arguments, "provider": "gemini"}
+        with self.assertRaises(InvalidArguments):
+            generate(args, time.monotonic() + 5)
+        self.keys.assert_not_called()
+        self.reply(
+            {
+                "steps": [
+                    {"type": "thought"},
+                    {"type": "model_output", "content": [{"type": "image", "data": ENCODED}]},
+                ]
+            }
+        )
+        with patch.dict(os.environ, {"AGENT_GEMINI_IMAGES": "1"}):
+            self.assertEqual(generate(args, time.monotonic() + 5), RASTER)
+        self.assertEqual(self.transport.call_args.args[0], "generativelanguage.googleapis.com")
+        _, path, raw, headers = self.conn.request.call_args.args
+        self.assertEqual(path, "/v1beta/interactions")
+        self.assertEqual(headers["x-goog-api-key"], "test-credential")
+        self.assertNotIn("Authorization", headers)
+        self.assertIs(json.loads(raw)["store"], False)
+        self.assertNotIn("private-name", raw.decode())
+
+    def test_secret_malformed_text_and_missing_key_cannot_be_sent(self) -> None:
+        for text in ("x" * 2049, "x\ny", "\x1b", ""):
+            with self.assertRaises(InvalidArguments):
+                generate({"prompt": text}, time.monotonic() + 2)
+        with self.assertRaises(RejectedArguments):
+            generate({"prompt": "password=not-a-real-credential"}, time.monotonic() + 5)
+        self.keys.assert_not_called()
+        self.keys.side_effect = None
+        self.keys.return_value = ""
+        with self.assertRaises(GenerationError):
+            generate(CALL.arguments, time.monotonic() + 3)
+        self.transport.assert_not_called()
+
+    def test_rejects_redirect_quota_errors_bad_body_and_excess_data(self) -> None:
+        for status in (302, 401, 403, 429, 503):
+            self.response.status = status
+            with self.assertRaises(GenerationError):
+                generate(CALL.arguments, time.monotonic() + 3)
+        self.assertEqual(self.conn.request.call_count, 5)
+        self.response.status = 200
+        for data in ("?", None, "https://example.org/foo"):
+            self.reply({"success": True, "result": {"image": data}})
+            with self.assertRaises(GenerationError):
+                generate(CALL.arguments, time.monotonic() + 4)
+        self.response.length = MAX_RESPONSE + 1
+        with self.assertRaises(GenerationError):
+            generate(CALL.arguments, time.monotonic() + 4)
+        self.response.length = None
+        self.response.read1.side_effect = io.BytesIO(b"x" * (MAX_RESPONSE + 1)).read1
+        with self.assertRaises(GenerationError):
+            generate(CALL.arguments, time.monotonic() + 4)
+
+    def test_explicit_approval_required_no_cloud_on_refusal_or_collision(self) -> None:
+        preview = "".join(v for _, v, *_ in format_approval_preview(CALL))
+        self.assertIn("cloudflare", preview)
+        self.assertIn(PROMPT, preview)
+        self.assertIn("private-name.png", preview)
+        for decision in (None, False, True):
+            if decision:
+                (self.root / "private-name.png").write_bytes(b"old")
+            with open_session(self.profile) as session:
+                model = Mock()
+                model.complete.side_effect = [CALL, Answer("ок")]
+                on_image = Mock()
+                run_task(
+                    "создай",
+                    session,
+                    model,
+                    approve=Mock(return_value=decision) if decision is not None else None,
+                    events=TaskEvents(on_image=on_image),
+                )
+                on_image.assert_not_called()
+        self.assertEqual((self.root / "private-name.png").read_bytes(), b"old")
+        self.transport.assert_not_called()
+        self.keys.assert_not_called()

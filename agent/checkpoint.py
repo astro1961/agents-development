@@ -59,6 +59,8 @@ def operation_key(call: ToolCall, workspace: Workspace | None = None) -> str:
         args["path"] = "/".join(parts)
         if call.name != "file_patch":
             args.setdefault("mode", "create")
+        if call.name == "image_generate":
+            args.setdefault("provider", "cloudflare")
         if call.name == "table_write":
             args.setdefault("format", Path(str(args["path"])).suffix[1:].casefold())
             args["format"] = str(args["format"]).strip().casefold()

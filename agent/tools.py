@@ -7,7 +7,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Literal
 
-IMAGE_TOOLS = frozenset({"chart_image", "image_render", "image_compose"})
+IMAGE_TOOLS = frozenset({"chart_image", "image_render", "image_compose", "image_generate"})
 
 Value = str | int | bool
 Arguments = Mapping[str, Value]

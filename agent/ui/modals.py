@@ -10,6 +10,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from ..config import load_models
 from ..guard import Deny, approval_answer
 from ..harness import Session
+from ..image_generation import MODELS
 from ..observability import safe
 from ..tools import IMAGE_TOOLS, ToolCall
 from .theme import clip
@@ -44,6 +45,15 @@ def format_approval_preview(
     if name in IMAGE_TOOLS:
         path = safe(str(args.get("path", "")))
         frags.append(("bold", f"\n  Новый PNG · {path}"))
+        if name == "image_generate":
+            provider = str(args.get("provider", "cloudflare"))
+            model = MODELS.get(provider, "неизвестно")
+            frags.append(
+                ("bold #e0af68", f"\n  Запрос во внешний сервис · {safe(provider)} · {model}")
+            )
+            frags.append(("", "\n  Расход квоты. Будет отправлен весь следующий текст."))
+            frags.append(("", "\n  " + safe(str(args.get("prompt", "")))))
+            return FormattedText(frags)
         value = safe(str(args.get("spec", "")))
         shown, clipped = (value, False) if full else _clip_line(value, 300)
         frags.append(("", f"\n  Локальная отрисовка · {shown}"))

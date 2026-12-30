@@ -5,7 +5,7 @@
 - [ ] **Инструменты генерации и рендеринга графики для агента** (поверх готового вывода изображений `agent/images.py`):
   - [x] Локальные PNG-графики и диаграммы (`chart_image`): сборка чистого SVG из JSON (`type: line|bar`, `title`, `unit`, `x`, `series`) или санитизированного SVG и рендер в PNG через `rsvg-convert` в `Workspace` (с подтверждением и выводом `![alt](file.png)` в чат).
   - [x] `image_compose` для объединения, подписей, рамок и масштабирования. Подтверждённые результаты автоматически прикрепляются к ответу в TTY.
-  - AI-генерация изображений (`image_generate`): генерация PNG по промпту через уже подключённый Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`) или Google Gemini (с подтверждением, сохранением в `Workspace` и показом в чате).
+  - [x] AI-генерация изображений (`image_generate`): генерация PNG по промпту через уже подключённый Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`) или Google Gemini (с подтверждением, сохранением в `Workspace` и показом в чате).
 - [ ] **Живая проверка `/view` и `![alt](file.png)`** в Ghostty (Kitty Unicode Placeholders `U+10EEEE`) и в Herdr (`chafa` half-block fallback), прокрутка `PgUp/PgDn` и переключение `Ctrl+B`.
 
 - [x] [Оптимизировано резервирование токенов](ROADMAP.md#резервирование-токенов). Сверены размеры JSON, срезы истории и остаток на ответ. При отсутствии лимита расчёт пропускается.

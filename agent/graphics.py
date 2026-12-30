@@ -9,6 +9,7 @@ from functools import partial
 from .chart_image import chart_svg
 from .drawing import draw, parse_spec
 from .files import MAX_IMAGE_BYTES, Workspace
+from .image_generation import GenerationError, generate, providers, validate_prompt
 from .observability import LOG
 from .raster import normalize_png
 from .storage import has_secret
@@ -56,7 +57,10 @@ def validate_request(name: str, args: Arguments) -> None:
         raise RejectedArguments
     if not path.casefold().endswith(".png"):
         raise InvalidArguments("Укажите новый файл с расширением .png")
-    parse_spec(text_arg(args, "spec"))
+    if name == "image_generate":
+        validate_prompt(args)
+    else:
+        parse_spec(text_arg(args, "spec"))
 
 
 class Graphics:
@@ -88,18 +92,25 @@ class Graphics:
         LOG.info("graphics_started")
         try:
             self.workspace.check_new_file(parts)
-            raw = text_arg(args, "spec")
-            if name == "chart_image":
-                root = chart_svg(raw)
-            elif name == "image_compose":
-                root = self.compose(parse_spec(raw), deadline)
+            if name == "image_generate":
+                if not shutil.which("magick", path="/usr/local/bin:/usr/bin:/bin"):
+                    raise InvalidArguments("Сначала установите ImageMagick 7")
+                data = normalize_png(generate(args, deadline), remaining(deadline))
             else:
-                root = draw(parse_spec(raw))
-            data = render_png(root, deadline)
+                raw = text_arg(args, "spec")
+                if name == "chart_image":
+                    root = chart_svg(raw)
+                elif name == "image_compose":
+                    root = self.compose(parse_spec(raw), deadline)
+                else:
+                    root = draw(parse_spec(raw))
+                data = render_png(root, deadline)
             remaining(deadline)
             rel = self.workspace.create_png(parts, data)
             status = "ok"
             return f"Создан PNG {rel} ({len(data)} байт). Вывод в чат автоматический."
+        except GenerationError as exc:
+            return ActionError(str(exc))
         except FileNotFoundError:
             return ActionError("Не найден исходный файл. Проверьте путь в рабочей папке.")
         except ValueError as exc:
@@ -130,7 +141,24 @@ class Graphics:
             '"background":"#FFFFFF","layers":[{"type":"text","x":40,"y":80,"text":"Итог"}]}. '
             "Слои rect, circle, line, polygon, polyline, text.",
         }
-        return tuple(
+        cloud = Tool(
+            ToolSpec(
+                "image_generate",
+                "Создать PNG по описанию во внешнем сервисе. Только по запросу пользователя.",
+                {
+                    "path": Parameter(description="Новый .png"),
+                    "prompt": Parameter(description="Публичное описание в одну строку"),
+                    "provider": Parameter(
+                        "enum", "По умолчанию cloudflare", required=False, choices=providers()
+                    ),
+                },
+                mutating=True,
+                sends_external=True,
+                domain="files",
+            ),
+            partial(self.create, "image_generate"),
+        )
+        return (cloud,) + tuple(
             Tool(
                 ToolSpec(
                     name,
