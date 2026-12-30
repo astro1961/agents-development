@@ -7,10 +7,18 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Literal
 
-IMAGE_TOOLS = frozenset({"chart_image", "image_render", "image_compose", "image_generate"})
+LAYOUT_TOOLS = frozenset({"chart_image", "image_render", "image_compose"})
+IMAGE_TOOLS = LAYOUT_TOOLS | {"image_generate"}
 
 Value = str | int | bool
 Arguments = Mapping[str, Value]
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise InvalidArguments("В JSON повторяются ключи")
+    return result
 
 
 def text_arg(args: Arguments, name: str, default: str = "") -> str:

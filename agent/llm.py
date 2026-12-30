@@ -22,12 +22,25 @@ from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
 from .observability import LOG
 from .ollama import Ollama
 from .providers import Answer, EmptyCompletion, ModelResponse, ProviderFailure, Request, ToolBatch
-from .tools import ToolCall
+from .tools import LAYOUT_TOOLS, ToolCall, unique_fields
 
 MODEL = DEFAULT_MODEL
 _READONLY_BATCH_TOOLS = frozenset(
     {"calculate", "search_demo_jobs", "memory_search", "web_search", "web_extract"}
 )
+
+
+def _wire_arguments(call: ToolCall) -> str:
+    args: dict[str, object] = dict(call.arguments)
+    spec = args.get("spec")
+    if call.name in LAYOUT_TOOLS and isinstance(spec, str):
+        try:
+            value = json.loads(spec, object_pairs_hook=unique_fields)
+            if isinstance(value, dict):
+                args["spec"] = value
+        except (ValueError, RecursionError):
+            pass  # A rejected tool call may still be in the transcript.
+    return json.dumps(args, ensure_ascii=False)
 
 
 def _serialize_messages(request: Request) -> list[dict[str, Any]]:
@@ -63,9 +76,7 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                                     "type": "function",
                                     "function": {
                                         "name": call.name,
-                                        "arguments": json.dumps(
-                                            dict(call.arguments), ensure_ascii=False
-                                        ),
+                                        "arguments": _wire_arguments(call),
                                     },
                                 }
                             ],
@@ -81,7 +92,7 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                         "type": "function",
                         "function": {
                             "name": call.name,
-                            "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
+                            "arguments": _wire_arguments(call),
                         },
                     }
                     for idx, call in enumerate(msg.tool_calls)
@@ -160,7 +171,8 @@ def payload_size(request: Request) -> int:
 def _call(call: dict[str, Any]) -> ToolCall:
     function = call["function"]
     name, identifier = function["name"], call.get("id")
-    args = json.loads(function["arguments"])
+    layout = isinstance(name, str) and name in LAYOUT_TOOLS
+    args = json.loads(function["arguments"], object_pairs_hook=unique_fields if layout else None)
     if (
         call["type"] != "function"
         or not isinstance(args, dict)
@@ -169,6 +181,11 @@ def _call(call: dict[str, Any]) -> ToolCall:
         or (identifier is not None and (not isinstance(identifier, str) or not identifier.strip()))
     ):
         raise ProviderFailure("invalid_response")
+    if layout and isinstance(args.get("spec"), dict):
+        # Keep internal calls scalar so approval, validation and recovery share one format.
+        args["spec"] = json.dumps(
+            args["spec"], ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
     signature = ((call.get("extra_content") or {}).get("google") or {}).get("thought_signature")
     return ToolCall(name, args, identifier, signature if isinstance(signature, str) else None)
 

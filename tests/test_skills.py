@@ -1,12 +1,15 @@
 import os
+import re
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from agent.chart_image import chart_svg
 from agent.config import load_profile
 from agent.core import run_task
+from agent.drawing import draw, parse_spec
 from agent.providers import Answer
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal
@@ -47,6 +50,29 @@ class SkillTests(unittest.TestCase):
         with open_session(self.profile, chat=True) as later:
             later.local("/resume")
             self.assertNotIn("Навык director-brief.", later.request("продолжить").instructions)
+
+    def test_visual_design_examples_and_tool_permissions(self) -> None:
+        name = "visual-design"
+        self.assertIn(name, self.session.local("/skills") or "")
+        self.session.local("/skill visual-design")
+        request = self.session.request("Собери карточку")
+        for tool in ("chart_image", "image_render", "image_compose", "image_generate"):
+            self.assertIn(tool, request.instructions)
+        self.assertNotIn("Продажи по месяцам", request.instructions)
+        self.assertIn("skill_load", {t.name for t in request.tools})
+        skills = self.session.skills
+        assert skills is not None
+        reference = skills._load({"name": name, "file": "layers.md"}, 1)
+        chart, card, composition = re.findall(r"```json\n(.*?)\n```", reference, re.S)
+        chart_svg(chart)
+        draw(parse_spec(card))
+        draw(parse_spec(composition), lambda path: b"pixels")
+        restricted = replace(self.profile, toolsets=("skills",), confirm_tools=frozenset())
+        with open_session(restricted, chat=True) as session:
+            session.local("/skill visual-design")
+            self.assertEqual(
+                {t.name for t in session.request("PNG").tools}, {"skill_load", "calculate"}
+            )
 
     def test_pin_disable_and_reset(self) -> None:
         self.session.local("/skill director-brief")

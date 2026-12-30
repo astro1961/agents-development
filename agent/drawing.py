@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 
 from .storage import has_secret
-from .tools import InvalidArguments, RejectedArguments
+from .tools import InvalidArguments, RejectedArguments, unique_fields
 
 MAX_SPEC = 24576
 MAX_SIDE = 2048
@@ -54,21 +54,14 @@ def _check_strings(value: object) -> None:
             _check_strings(v)
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise InvalidArguments("В JSON повторяются ключи")
-    return result
-
-
 def parse_spec(raw: str) -> dict[str, object]:
     if not raw or len(raw) > MAX_SPEC or len(raw.encode("utf-8", errors="replace")) > MAX_SPEC:
         raise InvalidArguments("Размер spec должен быть от 1 до 24 КиБ")
     try:
-        value = json.loads(raw, object_pairs_hook=_unique)
+        value = json.loads(raw, object_pairs_hook=unique_fields)
         _check_strings(value)
     except (ValueError, RecursionError) as exc:
-        raise InvalidArguments("Нужна корректная строка JSON в spec") from exc
+        raise InvalidArguments("Нужен корректный объект JSON в spec") from exc
     if not isinstance(value, dict):
         raise InvalidArguments("В spec нужен объект JSON")
     return value
@@ -110,9 +103,25 @@ def label(
     ).text = text
 
 
-def _shape(root: ET.Element, layer: Layer) -> None:
+def _text_color(background: str) -> str:
+    """Choose a legible default for plain cards. Photos need an explicit fill."""
+    if background == "none":
+        return INK
+
+    def linear(channel: int) -> float:
+        value = channel / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(channel) for channel in bytes.fromhex(background[1:]))
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if luminance < 0.18:
+        return "#FFFFFF"
+    return INK if luminance >= 0.29 else "#000000"
+
+
+def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
     kind = layer.get("type")
-    fill = _color(layer, "fill", INK)
+    fill = _color(layer, "fill", text_color if kind == "text" else INK)
     stroke = _color(layer, "stroke", "none")
     sw = _numeric(layer, "stroke_width", 0, 100, 2)
     if kind in ("polygon", "polyline"):
@@ -136,6 +145,8 @@ def _shape(root: ET.Element, layer: Layer) -> None:
             stroke_linejoin="round",
         )
         return
+    if kind == "image":
+        raise InvalidArguments("Слой image с местным файлом доступен только в image_compose")
     x, y = _numeric(layer, "x"), _numeric(layer, "y")
     if kind == "rect":
         _keys(layer, "type x y width height fill radius stroke stroke_width")
@@ -239,7 +250,9 @@ def draw(spec: Layer, load: Callable[[str], bytes] | None = None) -> ET.Element:
     layers = spec.get("layers")
     if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
         raise InvalidArguments("В layers нужен список из 1–160 слоёв")
-    root = canvas(w, h, _color(spec, "background", PAPER))
+    background = _color(spec, "background", PAPER)
+    root = canvas(w, h, background)
+    text_color = _text_color(background)
     count = 0
     for layer in layers:
         if not isinstance(layer, dict):
@@ -250,7 +263,7 @@ def draw(spec: Layer, load: Callable[[str], bytes] | None = None) -> ET.Element:
                 raise InvalidArguments("Максимум 6 растровых слоёв")
             _image(root, layer, load)
         else:
-            _shape(root, layer)
+            _shape(root, layer, text_color)
     if load and not count:
         raise InvalidArguments("Для image_compose добавьте слой image с path")
     return root

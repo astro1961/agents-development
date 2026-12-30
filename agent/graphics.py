@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from functools import partial
 
 from .chart_image import chart_svg
@@ -23,6 +24,64 @@ from .tools import (
     ToolSpec,
     text_arg,
 )
+
+
+@dataclass(frozen=True)
+class LayoutParameter(Parameter):
+    """Expose structured fields over the wire without double-escaping the drawing."""
+
+    tool: str = ""
+
+    def schema(self) -> dict[str, object]:
+        number = {"type": "number"}
+        string = {"type": "string"}
+        if self.tool == "chart_image":
+            point = {"anyOf": [number, {"type": "null"}]}
+            series = {"name": string, "values": {"type": "array", "items": point}}
+            fields = {
+                "type": {"type": "string", "enum": ["line", "bar"]},
+                "title": string,
+                "unit": string,
+                "y_min": number,
+                "y_max": number,
+                "x": {"type": "array", "items": string},
+                "series": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": series,
+                        "required": ["name", "values"],
+                    },
+                },
+            }
+            required = ["x", "series"]
+        else:
+            shapes = ["text", "rect", "circle", "line", "polygon", "polyline"]
+            layer: dict[str, object] = {
+                **dict.fromkeys(
+                    "x y x2 y2 width height radius stroke_width size weight".split(), number
+                ),
+                **dict.fromkeys("fill stroke text".split(), string),
+                "anchor": {"type": "string", "enum": ["start", "middle", "end"]},
+                "type": {"type": "string", "enum": shapes},
+                "points": {"type": "array", "items": {"type": "array", "items": number}},
+            }
+            if self.tool == "image_compose":
+                shapes.append("image")
+                layer.update(
+                    path=string, fit={"type": "string", "enum": ["contain", "cover", "stretch"]}
+                )
+            fields = {
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "background": string,
+                "layers": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": layer, "required": ["type"]},
+                },
+            }
+            required = ["width", "height", "layers"]
+        return {"type": "object", "properties": fields, "required": required}
 
 
 def remaining(deadline: float) -> float:
@@ -132,14 +191,17 @@ class Graphics:
 
     def tools(self) -> tuple[Tool, ...]:
         descriptions = {
-            "image_compose": "Собрать PNG из местных изображений и фигур. spec как image_render, "
-            'плюс слой {"type":"image","path":"a.png","x":0,"y":0,"width":400,'
-            '"height":300,"fit":"contain"}. fit: contain, cover или stretch.',
+            "image_compose": "Собрать PNG из местного фото и подписей. spec пример: "
+            '{"width":800,"height":600,"layers":[{"type":"image","path":"a.png","x":0,'
+            '"y":0,"width":800,"height":600,"fit":"cover"},{"type":"text","text":"Итог",'
+            '"x":40,"y":80,"size":40,"fill":"#FFFFFF"}]}. Укажи размеры фото и холста. '
+            "y текста задаёт базовую линию.",
             "chart_image": 'График PNG, spec — JSON {"type":"line","title":"Рост","x":["А","Б"],'
             '"series":[{"name":"Ряд","values":[2,5]}]}. Для bar один ряд.',
-            "image_render": 'Нарисовать PNG. spec — JSON-строка {"width":900,"height":600,'
+            "image_render": 'Нарисовать PNG. spec — объект {"width":900,"height":600,'
             '"background":"#FFFFFF","layers":[{"type":"text","x":40,"y":80,"text":"Итог"}]}. '
-            "Слои rect, circle, line, polygon, polyline, text.",
+            "Слои rect, circle (x,y,radius), line, polygon, polyline, "
+            "text (size, weight 400/700, fill #RRGGBB).",
         }
         cloud = Tool(
             ToolSpec(
@@ -165,7 +227,7 @@ class Graphics:
                     description,
                     {
                         "path": Parameter(description="Новый .png в рабочей папке"),
-                        "spec": Parameter(description="JSON макета"),
+                        "spec": LayoutParameter(tool=name),
                     },
                     mutating=True,
                     reads_private=name == "image_compose",

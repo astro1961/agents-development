@@ -16,8 +16,9 @@ from agent.core import run_task
 from agent.drawing import draw, parse_spec
 from agent.files import Workspace
 from agent.graphics import Graphics
+from agent.llm import decode, payload, payload_size
 from agent.markdown import attach_images, render_markdown
-from agent.providers import Answer, ProviderFailure
+from agent.providers import Answer, Message, ProviderFailure, Request
 from agent.runtime import open_session
 from agent.storage import isolated_home
 from agent.tools import ActionError, InvalidArguments, ToolCall
@@ -50,6 +51,52 @@ class GraphicsTests(unittest.TestCase):
         self.ws = Workspace(self.root)
         self.g = Graphics(self.ws)
 
+    def test_layout_objects_survive_transport_and_history(self) -> None:
+        def response(tool: str, arguments: str) -> bytes:
+            call = {
+                "type": "function",
+                "id": "id",
+                "function": {"name": tool, "arguments": arguments},
+            }
+            return json.dumps(
+                {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}]}
+            ).encode()
+
+        for tool in self.g.tools():
+            name = tool.spec.name
+            if name == "image_generate":
+                self.assertNotIn("spec", tool.spec.parameters)
+                continue
+            with self.subTest(name=name):
+                spec = json.loads(CHART if name == "chart_image" else CARD)
+                args = {"path": "output.png", "spec": spec}
+                call = decode(response(name, json.dumps(args))).decision
+                assert isinstance(call, ToolCall)
+                self.assertEqual(parse_spec(str(call.arguments["spec"])), spec)
+                request = Request("test", (Message("assistant", tool_calls=(call,)),), (tool.spec,))
+                body = payload(request)
+                props = body["tools"][0]["function"]["parameters"]["properties"]
+                self.assertEqual(props["spec"]["type"], "object")
+                saved = body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+                self.assertEqual(json.loads(saved), args)
+                self.assertEqual(
+                    payload_size(request), len(json.dumps(body, ensure_ascii=False).encode())
+                )
+                for bad in (
+                    '{"spec":{"layers":[],"layers":[]}}',
+                    '{"spec":{"layers":[NaN]}}',
+                    '{"spec":"',
+                ):
+                    with self.assertRaises(ProviderFailure):
+                        decode(response(name, bad))
+
+    def test_dark_card_has_readable_text_when_model_omits_fill(self) -> None:
+        spec = json.loads(CARD)
+        spec["background"] = "#121212"
+        self.assertEqual(draw(spec)[-1].get("fill"), "#FFFFFF")
+        spec["layers"][0]["fill"] = "#FECD88"
+        self.assertEqual(draw(spec)[-1].get("fill"), "#FECD88")
+
     def test_explicit_group_and_mandatory_approval(self) -> None:
         with (
             self.assertRaises(ValueError),
@@ -67,6 +114,12 @@ class GraphicsTests(unittest.TestCase):
         preview = "".join(text for _, text, *_ in format_approval_preview(CALL))
         self.assertIn("out/chart.png", preview)
         self.assertIn("Локальная", preview)
+
+    def test_render_directs_photo_layers_to_compose_without_reading(self) -> None:
+        spec = json.loads(CARD)
+        spec["layers"] = [{"type": "image", "path": "photo.jpg"}]
+        with self.assertRaisesRegex(InvalidArguments, "image_compose"):
+            draw(spec)
 
     def test_reject_unsafe_inputs_before_io(self) -> None:
         for spec in ('{"layers":[],"layers":[]}', "not JSON", "[]", '{"text":"\\u0000"}'):
