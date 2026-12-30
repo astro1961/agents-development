@@ -145,6 +145,7 @@ def run_task(
     completed_ok_calls: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     mutated_ok_keys: set[tuple[str, tuple[tuple[str, str | int | bool], ...]]] = set()
     declined_tools: set[str] = set()
+    declined_paths: set[tuple[str, ...]] = set()
     needs_approval: list[str] = []
     declined_labels: list[str] = []
     unresolved_failures: dict[tuple[str, ...], tuple[str, str]] = {}
@@ -275,8 +276,13 @@ def run_task(
             (call.name in FILE_TOOLS and "files" in session.capabilities)
             or (call.name in TASK_TOOLS and "tasks" in session.capabilities)
         )
+        write_path = None
         if tracked:
             try:
+                if call.name in FILE_TOOLS and (workspace := _workspace(session)) is not None:
+                    write_path = workspace.normalize_path(str(call.arguments["path"]))
+                    if write_path in declined_paths:
+                        return "Запись этого файла отклонена в текущем ходе. Не повторяй.", True
                 if checkpoint.already_done(call):
                     return "Изменение уже выполнено до сбоя и проверено. Повтор пропущен.", False
             except InvalidArguments:
@@ -327,6 +333,14 @@ def run_task(
                     decision.reason if isinstance(decision, Deny) else "Отклонено пользователем."
                 )
                 declined_tools.add(call.name)
+                if write_path is not None:
+                    declined_paths.add(write_path)
+                    return (
+                        f"Файл не записан. {reason} В этом ходе не повторяй запись "
+                        "другими инструментами. Если пользователь снова попросит сохранить "
+                        "файл в новом сообщении, потребуется новое подтверждение.",
+                        True,
+                    )
                 return f"Действие не выполнено: {reason} Продолжи без него.", True
 
         if tool_calls >= limits.max_tool_calls:

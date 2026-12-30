@@ -460,6 +460,44 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertFalse(Path("late.txt").exists())
                 approve.assert_not_called()
 
+    def test_declined_report_cannot_switch_writer_until_next_turn(self) -> None:
+        write = ToolCall("file_write", {"path": "report.md", "content": "Итого 58"})
+        table = ToolCall("table_write", {"path": "./report.md", "data": '[{"Итого":58}]'})
+        other = ToolCall("table_write", {"path": "other.md", "data": '[{"Итого":58}]'})
+        with open_session(self.profile, chat=True) as session:
+            prompts: list[str] = []
+
+            def decide(call: ToolCall) -> bool | Deny:
+                prompts.append(str(call.arguments["path"]))
+                return Deny() if len(prompts) == 1 else True
+
+            bot = _stub(write, table, other, Answer("Только второй отчёт."))
+            result = run_task("Создай два отчёта", session, bot, approve=decide)
+            self.assertEqual(prompts, ["report.md", "other.md"])
+            self.assertEqual(result.status, "ok")
+            self.assertFalse(Path("report.md").exists())
+            self.assertTrue(Path("other.md").exists())
+            again = run_task(
+                "Сохрани report.md", session, _stub(write, Answer("Записан.")), approve=decide
+            )
+            self.assertEqual(again.status, "ok")
+            self.assertEqual(prompts[-1], "report.md")
+            self.assertEqual(Path("report.md").read_text().strip(), "Итого 58")
+
+    def test_declining_a_path_in_batch_blocks_unconfirmed_alternate_writer(self) -> None:
+        profile = replace(self.profile, confirm_tools=frozenset({"file_write"}))
+        batch = ToolBatch(
+            (
+                ToolCall("file_write", {"path": "docs//report.md", "content": "x"}),
+                ToolCall("table_write", {"path": "docs/report.md", "data": '[{"Итого":58}]'}),
+            )
+        )
+        with open_session(profile, chat=True) as session:
+            run_task(
+                "Сделай отчёт", session, _stub(batch, Answer("Отменено")), approve=lambda _: Deny()
+            )
+        self.assertFalse(Path("docs/report.md").exists())
+
     def test_p1_7_action_error_batch_prevalidation_and_mutation_notice_on_failure(self) -> None:
         Path("exists.txt").write_text("keep", encoding="utf-8")
         errors_seen: list[bool] = []
