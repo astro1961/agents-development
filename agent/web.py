@@ -319,6 +319,7 @@ class Web:
 
     def begin(self, question: str) -> None:
         self.current_ids.clear()
+        self.requested = False
         self.citation_issue = ""
         self.question = question
         self.searches = 0
@@ -439,7 +440,7 @@ class Web:
     def answer(self, text: str) -> str | None:
         """Check visible references against this task. None requests a single rewrite."""
         self.citation_issue = ""
-        if not self.used:
+        if not self.used and not self.requested:
             return text
         decoded = _json_strings(text, self.question)
         defined_footnotes = set(
@@ -491,7 +492,12 @@ class Web:
         if decoded is not None:
             return text
         if not self.current_ids:
-            return text.rstrip() + "\n\nВеб-поиск не дал подходящих источников."
+            notice = (
+                "Веб-поиск не дал подходящих источников."
+                if self.used
+                else "Веб-проверка не выполнена."
+            )
+            return f"{notice}\n\n{text.rstrip()}"
         missing = [key for key in (ids or self.current_ids) if self.sources[key].url not in cited]
         if not missing or (cited and not ids):
             return text

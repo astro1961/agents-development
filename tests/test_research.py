@@ -149,6 +149,44 @@ class ResearchTests(unittest.TestCase):
         self.assertIn(URL, reopened.answer or "")
         self.assertNotIn(other, reopened.answer or "")
 
+    def test_declined_web_cannot_reuse_previous_sources(self) -> None:
+        run_task("/search first", self.session, model(Answer("Источник [1].")))
+        self.session.local("/remember Тестовая метка")
+        self.tavily.reset_mock()
+        for command in (SEARCH, READ):
+            for stale in ("Ответ [1].", f"См. {URL}", '{"fact":"Факт [1]"}'):
+                with self.subTest(tool=command.name, stale=stale):
+                    bot = model(command, Answer(stale), Answer("Не удалось подтвердить."))
+                    result = run_task("проверь", self.session, bot, approve=lambda _: False)
+                    self.assertEqual(result.status, "ok")
+                    self.assertNotIn(stale, result.answer or "")
+                    self.assertIn("Веб-проверка не выполнена", result.answer or "")
+                    self.assertTrue(bot.complete.call_args.args[0].final_only)
+                    self.assertFalse(self.session.web and self.session.web.used)
+        self.tavily.assert_not_called()
+        self.assertIn(URL, self.session.local("/sources") or "")
+        plain = run_task("повтори адрес", self.session, model(Answer(URL)))
+        self.assertEqual(plain.answer, URL)
+
+    def test_missing_approval_and_memory_isolation_cannot_certify_web_links(self) -> None:
+        self.session.local("/remember Тестовая метка")
+        note = ToolCall("memory_search", {"query": "метка"})
+        for prefix in ((), (note,)):
+            bot = model(*prefix, SEARCH, Answer("Факт [1]."), Answer("Факт [1]."))
+            result = run_task("проверь", self.session, bot)
+            self.assertEqual(result.status, "invalid_citations")
+            self.assertIsNone(result.answer)
+        self.tavily.assert_not_called()
+
+    def test_denied_extract_keeps_valid_sources_from_the_same_turn(self) -> None:
+        self.session.local("/remember Тестовая метка")
+        bot = model(SEARCH, READ, Answer("Проверено [1]."))
+        result = run_task("проверь", self.session, bot, approve=lambda c: c.name == "web_search")
+        self.assertEqual(result.status, "ok")
+        self.assertIn(URL, result.answer or "")
+        self.assertNotIn("Веб-проверка не выполнена", result.answer or "")
+        self.tavily.assert_called_once()
+
     def test_invalid_source_id_url_and_retry_do_not_pollute_transcript(self) -> None:
         for bad in ("См. [1, 99]", "См. [1](https://example.org/fake)", "См. [99] " + URL):
             with self.subTest(bad=bad):

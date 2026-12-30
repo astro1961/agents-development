@@ -179,6 +179,9 @@ def run_task(
         spec = known.get(call.name)
         if spec is None:
             return f"Ошибка: инструмент «{safe(call.name)[:60]}» не зарегистрирован."
+        if spec.domain == "web" and session.web is not None:
+            # Even a request stopped before network I/O must use this turn's evidence.
+            session.web.requested = True
         if not isinstance(call.arguments, Mapping):
             return "Ошибка: аргументы инструмента должны быть объектом JSON."
         cleaned = clean_optional_args(spec, call.arguments)
