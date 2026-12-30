@@ -708,7 +708,9 @@ def _make_prompt(
     if "/task" in commands:
         completions.extend(("/task add ", "/task done ", "/task reopen ", "/task del "))
     if "/tasks" in commands:
-        completions.extend(("/tasks all", "/tasks done"))
+        completions.extend(
+            ("/tasks all", "/tasks done", "/tasks today", "/tasks overdue", "/tasks week")
+        )
     if "/agenda" in commands:
         completions.extend(("/agenda on ", "/agenda off"))
 

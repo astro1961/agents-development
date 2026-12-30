@@ -15,6 +15,7 @@ from agent.config import load_profile
 from agent.runtime import open_session
 from agent.storage import MemoryErrorLocal, isolated_home
 from agent.tasks import Tasks
+from agent.tools import InvalidArguments
 
 NOW = datetime(2026, 12, 31, 9)
 
@@ -50,6 +51,19 @@ class AgendaTests(unittest.TestCase):
             self.assertGreater(len(session.local("/tasks") or ""), 8000)
             report = session.local("/agenda") or ""
             self.assertEqual(session.history_size, 0)
+        tool = Tasks(self.profile.profile_id, 8000)
+        result = tool.tool_list({}, 1)
+        self.assertLessEqual(len(result), 8000)
+        self.assertIn("[обрезано]", result)
+        for span, ident in (("overdue", "T120"), ("today", "T119"), ("week", "T118")):
+            self.assertIn(ident, result)
+            filtered = tool.tool_list({"due": span, "tag": "work", "priority": "low"}, 1)
+            self.assertIn(ident, filtered)
+            self.assertEqual(filtered.count("Контрольная задача"), 1)
+            self.assertIn(ident, tool.command("/tasks " + span) or "")
+            self.assertNotIn(ident, tool.tool_list({"due": span, "priority": "high"}, 1))
+        self.assertLess(result.index("T120"), result.index("T119"))
+        self.assertLess(result.index("T119"), result.index("T118"))
         self.assertEqual(report.count("Контрольная задача"), 3)
         self.assertLess(report.index("Просрочено"), report.index("T120"))
         self.assertLess(report.index("T120"), report.index("Сегодня"))
@@ -58,6 +72,27 @@ class AgendaTests(unittest.TestCase):
         self.assertLess(report.index("Ближайшие 7 дней"), report.index("T118"))
         self.assertEqual(self.tasks.revision(), revision)
         self.assertFalse(self.state.exists())
+
+    def test_list_ambiguous_dates_day_seven_and_invalid_ids(self) -> None:
+        self.tasks.file.write_text("# Задачи\n- [ ] T1 [low] [due:2026-02-30] ошибка\n")
+        self.tasks.command("/task add граница @2027-01-07")
+        self.tasks.command("/task add позже @2027-01-08")
+        self.tasks.command("/task add сегодня @2026-12-31")
+        self.tasks.command("/task done T4")
+        self.assertEqual(self.tasks.listing(due="week")[0], 1)
+        self.assertIn("граница", self.tasks.tool_list({"due": "week"}, 1))
+        self.assertNotIn("позже", self.tasks.tool_list({"due": "week"}, 1))
+        self.assertNotIn("сегодня", self.tasks.tool_list({"due": "today"}, 1))
+        self.assertIn("сегодня", self.tasks.tool_list({"due": "today", "status": "done"}, 1))
+        with self.assertRaises(InvalidArguments):
+            self.tasks.tool_list({"due": "month"}, 1)
+        with self.assertRaises(MemoryErrorLocal):
+            self.tasks.command("/task done T" + "9" * 5000)
+        for line in ("<!-- next_id: " + "1" * 5000 + " -->", "- [ ] T" + "1" * 5000 + " [low] тут"):
+            self.tasks.file.write_text(line)
+            with self.assertRaises(MemoryErrorLocal):
+                self.tasks.command("/task add тест")
+            self.assertEqual(self.tasks.file.read_text(), line)
 
     def test_dates_priorities_and_manual_markdown(self) -> None:
         self.assertIn("Нет", self.tasks.command("/agenda") or "")
