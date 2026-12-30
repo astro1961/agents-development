@@ -85,6 +85,9 @@ flowchart TD
     Report["evals.live_eval · report"] --> ReportTest["evals.report_eval · CSV и перезапуск"]
     ReportTest --> Session
     ReportTest --> Engine
+    GraphicsEval["evals.live_eval · graphics"] --> GraphicsTest["evals.graphics_eval · PNG, контраст и обрезка"]
+    GraphicsTest --> Session
+    GraphicsTest --> Engine
     Scenario --> Session
     Scenario --> Engine
     SSE["evals.tool_eval · periods, quality и парные проверки"] --> Engine
@@ -198,6 +201,7 @@ flowchart TD
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).
 - `make eval` — 20 сквозных сценариев поведения ядра и политик.
 - `python -m evals.live_eval --scenario report --model gemini --json` — [приёмка](docs/RELEASE_PLAN.md) на временном профиле. Проверяет отказ, запись, дело, восстановление, повторное чтение CSV и пересчёт. [Тесты с имитатором](tests/test_report_eval.py) входят в `make check`.
+- `python -m evals.live_eval --scenario graphics --model gemini --json [--save-dir DIR]` — повторяемый бенчмарк графики ([evals/graphics_eval.py](evals/graphics_eval.py)): 3 синтетических PNG (`chart`, `card`, `compose`) с раздельной проверкой инструмента, ряда/подписей, размеров, `0600`, контраста WCAG, обрезки текста, лишних дат и числа попыток. [Тесты](tests/test_graphics_eval.py) входят в `make check`.
 - `make context-benchmark` — [пять ходов](docs/ROADMAP.md#v22-контекст-и-измерения) в одной `Session` с единственным инструментом `file_read`. В [evals/context_eval.py](evals/context_eval.py) автономный провайдер извлекает коды из сообщений, которые ему передало ядро. В обоих режимах фиксируется наличие фактов до ответа модели и до возможного повторного чтения. При запуске через `--scenario context --model gemini` тот же сценарий выполняет реальная модель. Выбор модели через `make context-benchmark MODEL=gemini` сохраняет автономный режим.
 - `python -m evals.tool_eval --model gemini35` — три синтетических запроса в одном диалоге SSE с единственным инструментом `calculate`. Замеряет время до и после инструмента, сопоставляет успешные вызовы, выражения и итоговый JSON по периодам.
 - [Проверки внешних хуков и Herdr](docs/archive/2026-12-29-hooks/README.md) выполняются отдельно от приложения и CI. Проверка патча работает с временными копиями скриптов.

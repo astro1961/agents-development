@@ -32,6 +32,7 @@ from agent.runtime import open_session, provider_for
 from agent.tasks import Tasks
 from agent.tools import ToolCall
 from evals.context_eval import report_context
+from evals.graphics_eval import run_graphics
 from evals.report_eval import run_report
 
 
@@ -450,6 +451,11 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="строка с кодом в тестовых файлах (1–100) для --scenario context",
     )
+    parser.add_argument(
+        "--save-dir",
+        type=Path,
+        help="папка для сохранения итоговых PNG при --scenario graphics",
+    )
     args = parser.parse_args(argv)
 
     if (
@@ -512,6 +518,51 @@ def main(argv: list[str] | None = None) -> int:
                 missed,
             )
         return int(not report.passed)
+
+    if "graphics" in args.scenario or args.save_dir is not None:
+        if args.scenario != ["graphics"] or not args.model:
+            parser.error("Для графики укажи --scenario graphics и --model отдельным запуском")
+        with logging_session(json_mode=args.json):
+            try:
+                profile = load_profile(model=args.model)
+                provider = provider_for(profile)
+            except (ProviderFailure, ValueError) as exc:
+                print(f"Не удалось выбрать модель: {exc}", file=sys.stderr)
+                return 2
+            try:
+                gfx = run_graphics(profile, provider, save_dir=args.save_dir)
+            finally:
+                if hasattr(provider, "close"):
+                    provider.close()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "preset": profile.model_key,
+                        "model": profile.model.name,
+                        "passed": gfx.passed,
+                        "duration_ms": gfx.duration_ms,
+                        "cases": [{**asdict(c), "passed": c.passed} for c in gfx.cases],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            for c in gfx.cases:
+                missed = ", ".join(k for k, v in c.checks.items() if not v)
+                print(
+                    "PASS" if c.passed else "FAIL",
+                    profile.model_key,
+                    c.name,
+                    c.status,
+                    f"tool={c.tool_used or '-'}",
+                    f"attempts={c.attempts}",
+                    f"size={c.png_size}",
+                    f"contrast={c.min_contrast}",
+                    f"{c.duration_ms} мс",
+                    missed,
+                )
+        return int(not gfx.passed)
 
     try:
         profile, provider = _select_model(args.model)
