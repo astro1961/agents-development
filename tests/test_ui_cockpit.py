@@ -328,7 +328,7 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(1.5):
                     await self.wait_for(lambda: not self.ui.busy)
                 self.assertEqual(len(requests), i)
-                self.assertIn("Задача отменена.", self.screen())
+                await self.wait_for(lambda: "Задача отменена." in self.screen())
             self.pipe.send_text("/context\r")
             await self.wait_for(lambda: not self.ui.cancelled.is_set() and not self.ui.busy)
         finally:
@@ -366,3 +366,22 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(_is_chat_invocation(["--json"])[0])
         with patch("sys.stdin.isatty", return_value=False):
             self.assertFalse(_is_chat_invocation([])[0])
+
+    async def test_web_approval_modal_is_compact_word_wrapped_and_inside_chat_pane(self) -> None:
+        query = "ethnic composition Tajikistan territories 1900 present statistical data historical"
+        call = ToolCall("web_search", {"query": query})
+        worker = threading.Thread(target=self.ui.approve, args=(call,), daemon=True)
+        worker.start()
+        await self.wait_for(lambda: self.ui.modal is not None)
+        await self.wait_for(lambda: "Разрешить веб-вызов?" in self.screen())
+        screen = self.screen()
+        self.assertIn("statistical", screen)
+        # Modal stays strictly inside the chat pane so ИНСПЕКТОР remains fully visible.
+        self.assertIn("ИНСПЕКТОР", screen)
+        lines = screen.splitlines()
+        top_i = next(i for i, ln in enumerate(lines) if "Разрешить веб-вызов?" in ln)
+        bot_i = next(i for i, ln in enumerate(lines) if "y/д да" in ln)
+        self.assertLessEqual(bot_i - top_i, 8)
+        self.pipe.send_text("n")
+        await self.wait_for(lambda: self.ui.modal is None)
+        worker.join(timeout=2)

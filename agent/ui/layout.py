@@ -84,6 +84,78 @@ def _lines(text: FormattedText, width: int) -> list[FormattedText]:
     return lines
 
 
+def _wrap_modal_lines(text: FormattedText, width: int) -> list[FormattedText]:
+    """Wrap modal preview text on word boundaries, preserving each line's indent."""
+    if width <= 4:
+        return _lines(text, max(1, width))
+    out: list[FormattedText] = []
+    # Split styled spans into raw logical lines first.
+    logical: list[list[tuple[str, str]]] = [[]]
+    for style, value, *_ in text:
+        parts = value.expandtabs(4).split("\n")
+        for idx, part in enumerate(parts):
+            if idx:
+                logical.append([])
+            if part:
+                logical[-1].append((style, part))
+    for spans in logical:
+        plain = "".join(v for _, v in spans)
+        if not plain or get_cwidth(plain) <= width:
+            out.append(FormattedText(spans))
+            continue
+        indent_len = len(plain) - len(plain.lstrip(" "))
+        indent = " " * min(indent_len, max(0, width // 3))
+        tokens: list[tuple[str, str]] = []
+        for style, part in spans:
+            chunk = ""
+            is_space = None
+            for ch in part:
+                sp = ch == " "
+                if is_space is None or sp == is_space:
+                    chunk += ch
+                    is_space = sp
+                else:
+                    tokens.append((style, chunk))
+                    chunk = ch
+                    is_space = sp
+            if chunk:
+                tokens.append((style, chunk))
+        cur = FormattedText()
+        col = 0
+        for style, tok in tokens:
+            tok_w = get_cwidth(tok)
+            if tok.strip() == "":
+                if col == 0 and out and len(plain) > width:
+                    cur.append((style, tok))
+                    col += tok_w
+                elif col + tok_w <= width:
+                    cur.append((style, tok))
+                    col += tok_w
+                else:
+                    out.append(cur)
+                    cur = FormattedText([("", indent)]) if indent else FormattedText()
+                    col = len(indent)
+                continue
+            if col > 0 and col + tok_w > width:
+                out.append(cur)
+                cur = FormattedText([("", indent)]) if indent else FormattedText()
+                col = len(indent)
+            if col + tok_w <= width:
+                cur.append((style, tok))
+                col += tok_w
+            else:
+                for piece in _lines(FormattedText([(style, tok)]), max(1, width - col)):
+                    if cur and col > len(indent):
+                        out.append(cur)
+                        cur = FormattedText([("", indent)]) if indent else FormattedText()
+                        col = len(indent)
+                    cur.extend(piece)
+                    col = sum(get_cwidth(v) for _, v, *_ in cur)
+        if cur or not out:
+            out.append(cur)
+    return out
+
+
 def _tool_group(item: ToolGroupItem, width: int, expanded: bool) -> FormattedText:
     mark = "▾" if expanded else "▸"
     total = sum(s.ms for s in item.steps)
@@ -174,7 +246,7 @@ class Viewport(UIControl):
             if key[:3] != self._key[:3]:
                 self._rows.clear()
             self._lines = (
-                _lines(dialog.preview(width), max(1, width))
+                _wrap_modal_lines(dialog.preview(width), max(1, width))
                 if dialog
                 else self._feed_rows(items, width)
             )
@@ -389,17 +461,72 @@ class Cockpit(CockpitState):
                 self.touched,
             )
 
+        def modal_width() -> int:
+            chat_w = max(20, self.width - self.panel_width - 2)
+            return max(20, min(84, chat_w - 4))
+
+        def modal_height() -> int:
+            dialog = self.modal
+            if dialog is None:
+                return 1
+            inner_w = max(1, modal_width() - 4)
+            rows_needed = len(_wrap_modal_lines(dialog.preview(inner_w), inner_w))
+            warning_row = 1 if dialog.warning else 0
+            # Frame borders (2) + rule (1) + hint (1) + optional warning row + content.
+            cap = min(22, max(6, self.app.output.get_size().rows - 6))
+            return max(6, min(cap, rows_needed + 4 + warning_row))
+
+        def padded(window: Window) -> VSplit:
+            return VSplit([Window(width=1), window, Window(width=1)])
+
         active = Condition(lambda: self.modal is not None)
+        has_warning = Condition(lambda: bool(self.modal and self.modal.warning))
         prompt = Frame(
             VSplit(
                 [Window(FormattedTextControl("❯ "), width=2, style="class:accent"), self.editor]
             ),
             style="class:input",
         )
+        overlay = Frame(
+            HSplit(
+                [
+                    padded(Window(self.preview, always_hide_cursor=True)),
+                    rule(),
+                    ConditionalContainer(
+                        padded(
+                            Window(
+                                FormattedTextControl(
+                                    lambda: self.modal.warning if self.modal else ""
+                                ),
+                                height=1,
+                                style="class:warning",
+                            )
+                        ),
+                        has_warning,
+                    ),
+                    padded(
+                        Window(
+                            FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
+                            height=1,
+                            style="class:accent",
+                        )
+                    ),
+                ]
+            ),
+            title=lambda: self.modal.title if self.modal else "",
+        )
         menu = CompletionsMenu(max_height=6, extra_filter=~active)
         transcript = FloatContainer(
             content=Window(self.feed, always_hide_cursor=True),
-            floats=[Float(bottom=0, xcursor=True, attach_to_window=self.editor, content=menu)],
+            floats=[
+                Float(bottom=0, xcursor=True, attach_to_window=self.editor, content=menu),
+                Float(
+                    content=ConditionalContainer(overlay, active),
+                    width=modal_width,
+                    height=modal_height,
+                    z_index=100,
+                ),
+            ],
         )
         left = HSplit(
             [Window(FormattedTextControl(self._header), height=1), rule(), transcript, prompt]
@@ -418,38 +545,12 @@ class Cockpit(CockpitState):
             Condition(lambda: bool(self.panel_width)),
         )
         center = VSplit([Window(width=1), left, Window(width=1), right])
-        overlay = Frame(
-            HSplit(
-                [
-                    Window(self.preview, always_hide_cursor=True),
-                    rule(),
-                    Window(
-                        FormattedTextControl(lambda: self.modal.warning if self.modal else ""),
-                        height=1,
-                        style="class:warning",
-                    ),
-                    Window(
-                        FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
-                        height=1,
-                        style="class:accent",
-                    ),
-                ]
-            ),
-            title=lambda: self.modal.title if self.modal else "",
-        )
-        body = FloatContainer(
-            content=center,
-            floats=[
-                Float(
-                    content=ConditionalContainer(overlay, active),
-                    width=lambda: max(1, min(96, self.width - 4)),
-                    height=lambda: max(1, min(24, self.app.output.get_size().rows - 5)),
-                    z_index=100,
-                )
-            ],
-        )
         return HSplit(
-            [body, rule(), Window(FormattedTextControl(self._footer), height=1, style="class:meta")]
+            [
+                center,
+                rule(),
+                Window(FormattedTextControl(self._footer), height=1, style="class:meta"),
+            ]
         )
 
     def ask(self, dialog: Dialog) -> bool | Deny | str | None:
@@ -553,10 +654,10 @@ class Cockpit(CockpitState):
                     break
                 self.feed.offset = 0
         finally:
-            self.busy = False
             self.modal = None
             self.preview.reset()
             self.invalidate()
+            self.busy = False
         if self.exiting or code is not None:
             self.app.exit(result=code or 0)
 
