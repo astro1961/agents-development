@@ -43,6 +43,7 @@ from prompt_toolkit.widgets import Frame
 from ..config import load_models
 from ..guard import Deny
 from ..harness import Session
+from ..images import ImageRenderer, kitty_graphics_supported, load_workspace_image
 from ..markdown import render_markdown
 from ..observability import LOG, safe
 from ..storage import MemoryErrorLocal
@@ -200,7 +201,14 @@ def _render_item(state: CockpitState, item: Item, width: int) -> FormattedText:
     if isinstance(item, UserItem):
         out.extend([("class:accent", "❯ "), ("", item.text)])
     elif isinstance(item, AssistantItem):
-        out.extend(render_markdown(item.text, width=max(8, width)))
+        renderer = getattr(state, "images", None)
+        out.extend(
+            render_markdown(
+                item.text,
+                width=max(8, width),
+                image_renderer=renderer.render if isinstance(renderer, ImageRenderer) else None,
+            )
+        )
     elif isinstance(item, NoticeItem):
         out.append(("class:meta", item.text))
     elif isinstance(item, ThinkingItem):
@@ -410,6 +418,8 @@ class Cockpit(CockpitState):
         self.preview = Viewport(self, modal=True)
         self.commands = commands
         self.commands["/copy"] = "скопировать последний ответ"
+        if self.workspace:
+            self.commands["/view"] = "показать изображение из рабочей папки · /view файл.png"
         models = {
             k: v.model.name
             for k, v in load_models().items()
@@ -427,6 +437,14 @@ class Cockpit(CockpitState):
             dont_extend_height=True,
             wrap_lines=True,
         )
+        real_tty = output is None
+        color_depth: ColorDepth | None = (
+            ColorDepth.DEPTH_1_BIT
+            if theme.no_color()
+            else ColorDepth.TRUE_COLOR
+            if real_tty and kitty_graphics_supported()
+            else None
+        )
         self.app: Application[int] = Application(
             layout=Layout(self._layout(), focused_element=self.editor),
             key_bindings=self._keys(),
@@ -435,10 +453,20 @@ class Cockpit(CockpitState):
             style=theme.style(),
             input=input,
             output=output,
-            color_depth=ColorDepth.DEPTH_1_BIT if theme.no_color() else None,
+            color_depth=color_depth,
             include_default_pygments_style=False,
             min_redraw_interval=0.03,
             refresh_interval=0.4,
+        )
+
+        def _write_raw(seq: str) -> None:
+            self.app.output.write_raw(seq)
+            self.app.output.flush()
+
+        self.images = ImageRenderer(
+            self.workspace,
+            write_raw=_write_raw if real_tty else None,
+            kitty=real_tty and kitty_graphics_supported(),
         )
         self.invalidate = self.app.invalidate
 
@@ -676,6 +704,17 @@ class Cockpit(CockpitState):
             if command == "/copy":
                 self._copy()
                 return None
+            if command == "/view" or command.startswith("/view "):
+                raw_path = line.strip().split(None, 1)[1].strip() if " " in line.strip() else ""
+                if not self.workspace or not raw_path:
+                    self.notice("Укажите путь к изображению: /view путь/к/файлу.png")
+                    return None
+                meta = load_workspace_image(self.workspace, raw_path)
+                if meta is None:
+                    self.notice("Файл не найден или не является PNG/JPEG/GIF/WEBP до 5 МБ.")
+                    return None
+                self.append(AssistantItem(f"![{meta.rel}]({meta.rel})"))
+                return None
             if command in {"/model", "/resume", "/skills"}:
                 dialog = picker(self.session, command)
                 if dialog:
@@ -872,6 +911,11 @@ class Cockpit(CockpitState):
 
         return keys
 
+    def clear(self, *, session: bool = False) -> None:
+        if session:
+            self.images.reset()
+        super().clear(session=session)
+
     def run(
         self,
         handler: Callable[[str], int | None],
@@ -885,6 +929,7 @@ class Cockpit(CockpitState):
             self.refresh()
             return self.app.run(pre_run=(lambda: self.submit("")) if demo else None)
         finally:
+            self.images.reset()
             self.cancellation.cancel()
             if self.modal:
                 self.modal.done.set()

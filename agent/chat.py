@@ -44,6 +44,7 @@ from .credentials import NVIDIA, credential, file_value
 from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
+from .images import ImageRenderer
 from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
 from .markdown import render_markdown
 from .memory import MemoryErrorLocal
@@ -386,6 +387,9 @@ class _ChatView:
         self._hidden_thought_chars = 0
         self._stream_chars = 0
         self.completed_mutations: list[str] = []
+        files_cap = session.capabilities.get("files")
+        workspace = getattr(files_cap, "workspace", None)
+        self._images = ImageRenderer(workspace, kitty=False) if workspace else None
         self.confirm_prompt: PromptSession[str] | None = (
             PromptSession(style=STYLE, color_depth=ColorDepth.DEPTH_1_BIT if no_color() else None)
             if tty
@@ -644,7 +648,13 @@ class _ChatView:
                 _classic_print(FormattedText([("#3f5866", "  " + "─" * rule_len)]))
             else:
                 print(flush=True)
-            _classic_print(render_markdown(answer, width=width))
+            _classic_print(
+                render_markdown(
+                    answer,
+                    width=width,
+                    image_renderer=self._images.render if self._images else None,
+                )
+            )
             print(flush=True)
         else:
             if self.had_intermediate:

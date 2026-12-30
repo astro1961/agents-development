@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Callable
 
 from prompt_toolkit.formatted_text import FormattedText
 
@@ -9,7 +10,10 @@ from .charts import render_chart
 from .observability import safe
 from .ui.theme import ACCENT, AMBER
 
+ImageRenderFn = Callable[[str, str, int], list[list[tuple[str, str]]] | None]
+
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 _TABLE_SEP_RE = re.compile(
     r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\s*$"
@@ -496,7 +500,9 @@ def _render_table(
     return out
 
 
-def render_markdown(text: str, *, width: int = 100) -> FormattedText:
+def render_markdown(
+    text: str, *, width: int = 100, image_renderer: ImageRenderFn | None = None
+) -> FormattedText:
     """Convert safe text with Markdown syntax into styled FormattedText for terminals."""
     cleaned = safe(text)
     usable = max(12, width - 2)
@@ -600,6 +606,23 @@ def render_markdown(text: str, *, width: int = 100) -> FormattedText:
                 emit_line(_render_table(headers, lines[i + 1], rows, table_width), "table")
                 i = j
                 continue
+
+        # Standalone Markdown image ![alt](path)
+        if m_img := _IMAGE_RE.match(stripped):
+            ensure_gap()
+            alt, path = m_img.group(1), m_img.group(2)
+            rendered_img = image_renderer(alt, path, wrap_width) if image_renderer else None
+            if rendered_img:
+                for img_row in rendered_img:
+                    emit_line(img_row, "image")
+            else:
+                label = f"🖼 {alt}" if alt else "🖼 Изображение"
+                emit_line(
+                    [(_STYLE_CARD_TITLE, f"  [{label}] "), (_STYLE_URL, f"({path})")],
+                    "image",
+                )
+            i += 1
+            continue
 
         # Horizontal rule
         if _HR_RE.match(line):
