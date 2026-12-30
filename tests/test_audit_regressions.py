@@ -212,6 +212,26 @@ class AuditRegressionTests(unittest.TestCase):
             )
             self.net.assert_not_called()
 
+    def test_average_includes_total_of_same_numeric_rows_only(self) -> None:
+        Path("data.csv").write_text("team,n\nA,0.1\nA,0.2\nA,invalid\nA,\nB,42\n", encoding="utf-8")
+        args = {"path": "data.csv", "agg_op": "avg", "agg_col": "n"}
+        result = self.tables.table_aggregate(
+            {**args, "filter_col": "team", "filter_op": "eq", "filter_value": "A"}, 2
+        )
+        self.assertIn("| avg(n) | 0.15 | 2 из 4 |", result)
+        self.assertIn("| sum(n) | 0.3 | 2 из 4 |", result)
+        self.assertIn("пустых: 1", result)
+        self.assertIn("нечисловых (пропущено): 1", result)
+        grouped = self.tables.table_aggregate({**args, "group_by": "team"}, 2)
+        self.assertIn("| A | 0.15 |", grouped)
+        self.assertNotIn("sum(n)", grouped)
+        Path("data.csv").write_text("team,n\nA,нет\n", encoding="utf-8")
+        empty = self.tables.table_aggregate(args, 2)
+        self.assertIn("| avg(n) | — |", empty)
+        self.assertNotIn("sum(n)", empty)
+        Path("data.csv").write_text("team,n\nA,-2\nA,2\n", encoding="utf-8")
+        self.assertIn("| sum(n) | 0 | 2 |", self.tables.table_aggregate(args, 2))
+
     def test_p1_3_table_limits_and_wide_rows_stop_aggregation(self) -> None:
         # 10000 rows -> OK; 10001 rows -> stopped with ActionError.
         Path("exact.csv").write_text("k,n\n" + "x,1\n" * 10000, encoding="utf-8")

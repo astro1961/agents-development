@@ -219,6 +219,21 @@ def _format_decimal(value: Decimal) -> str:
     return normalized.rstrip("0").rstrip(".") if "." in normalized else normalized
 
 
+@dataclass(frozen=True)
+class _Aggregate:
+    value: Decimal | int | None
+    valid: int
+    blanks: int = 0
+    invalid: int = 0
+    total: Decimal | None = None
+
+    @property
+    def text(self) -> str:
+        if self.value is None:
+            return "—"
+        return _format_decimal(self.value) if isinstance(self.value, Decimal) else str(self.value)
+
+
 def sanitize_csv_cell(value: str) -> str:
     """Neutralize spreadsheet formula injection while preserving plain negative numbers."""
     if not value:
@@ -964,16 +979,14 @@ class Tables:
                         f"{labels}. Приведите значения к одной единице перед расчётом."
                     )
 
-            def compute(
-                bucket: list[tuple[str, ...]],
-            ) -> tuple[Decimal | int | None, str, int, int, int]:
+            def compute(bucket: list[tuple[str, ...]]) -> _Aggregate:
                 if op == "count":
-                    return len(bucket), str(len(bucket)), len(bucket), 0, 0
+                    return _Aggregate(len(bucket), len(bucket))
                 assert a_idx is not None
                 if op == "distinct":
                     non_empty = [r[a_idx] for r in bucket if r[a_idx] != ""]
                     cnt = len(set(non_empty))
-                    return cnt, str(cnt), len(non_empty), len(bucket) - len(non_empty), 0
+                    return _Aggregate(cnt, len(non_empty), len(bucket) - len(non_empty))
                 nums: list[Decimal] = []
                 blanks = 0
                 invalids = 0
@@ -988,16 +1001,19 @@ class Tables:
                     else:
                         nums.append(dec_val)
                 if not nums:
-                    return None, "—", 0, blanks, invalids
+                    return _Aggregate(None, 0, blanks, invalids)
                 if op == "sum":
                     val = sum(nums, Decimal(0))
                 elif op == "avg":
-                    val = sum(nums, Decimal(0)) / Decimal(len(nums))
+                    total = sum(nums, Decimal(0))
+                    return _Aggregate(
+                        total / Decimal(len(nums)), len(nums), blanks, invalids, total
+                    )
                 elif op == "min":
                     val = min(nums)
                 else:
                     val = max(nums)
-                return val, _format_decimal(val), len(nums), blanks, invalids
+                return _Aggregate(val, len(nums), blanks, invalids)
 
             if g_idx is not None:
                 groups: dict[str, list[tuple[str, ...]]] = {}
@@ -1008,11 +1024,11 @@ class Tables:
                 computed: list[tuple[str, Decimal | int | None, str, int, int]] = []
                 tot_valid = tot_blank = tot_invalid = 0
                 for key, bucket in groups.items():
-                    num_val, str_val, v_cnt, b_cnt, inv_cnt = compute(bucket)
-                    tot_valid += v_cnt
-                    tot_blank += b_cnt
-                    tot_invalid += inv_cnt
-                    computed.append((key, num_val, str_val, v_cnt, len(bucket)))
+                    group = compute(bucket)
+                    tot_valid += group.valid
+                    tot_blank += group.blanks
+                    tot_invalid += group.invalid
+                    computed.append((key, group.value, group.text, group.valid, len(bucket)))
                 sort_by_key = sort_by.casefold() == table.headers[g_idx].casefold()
                 if sort_by_key:
                     computed.sort(key=lambda item: item[0].casefold(), reverse=descending)
@@ -1043,23 +1059,27 @@ class Tables:
                     rendered,
                 )
 
-            _, str_val, v_cnt, b_cnt, inv_cnt = compute(rows)
+            result = compute(rows)
+            v_cnt, b_cnt, inv_cnt = result.valid, result.blanks, result.invalid
             label = f"{op}({table.headers[a_idx]})" if a_idx is not None else "count"
             count_cell = (
                 str(len(rows))
                 if (op not in {"sum", "avg", "min", "max"} or v_cnt == len(rows))
                 else f"{v_cnt} из {len(rows)}"
             )
-            rendered = _render_md_table(
-                ("показатель", "значение", "строк"), [(label, str_val, count_cell)]
-            )
+            metrics = [(label, result.text, count_cell)]
+            if result.total is not None and a_idx is not None:
+                metrics.append(
+                    (f"sum({table.headers[a_idx]})", _format_decimal(result.total), count_cell)
+                )
+            rendered = _render_md_table(("показатель", "значение", "строк"), metrics)
             quality_note = ""
             if op in {"sum", "avg", "min", "max"} and (b_cnt or inv_cnt):
                 quality_note = (
                     f"\nРаспознано чисел: {v_cnt} · пустых: {b_cnt} · "
                     f"нечисловых (пропущено): {inv_cnt}"
                 )
-            LOG.info("table_aggregated", extra={"rows": 1})
+            LOG.info("table_aggregated", extra={"rows": len(metrics)})
             return self.workspace.wrap_data(
                 f"Итог по таблице {rel} (отфильтровано строк: {len(rows)} из {len(table.rows)})"
                 + quality_note
@@ -1222,7 +1242,7 @@ class Tables:
                         "agg_col": Parameter(description="Колонка для агрегации", required=False),
                         "agg_op": Parameter(
                             "enum",
-                            "Операция агрегации",
+                            "avg без group_by возвращает среднее и сумму вместе",
                             required=False,
                             choices=("count", "sum", "avg", "min", "max", "distinct"),
                         ),
