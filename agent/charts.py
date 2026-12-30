@@ -54,6 +54,9 @@ class _ChartSpec:
 def _finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    # Beyond the exact integer range the ±1 padding of a flat axis can vanish.
+    if abs(value) >= 2**53:
+        return None
     num = float(value)
     return num if math.isfinite(num) else None
 
@@ -101,13 +104,22 @@ def _parse_spec(raw: str) -> _ChartSpec | None:
         series.append(_Series(name, tuple(parsed_vals)))
     y_min = _finite_number(data.get("y_min")) if "y_min" in data else None
     y_max = _finite_number(data.get("y_max")) if "y_max" in data else None
-    if y_min is not None and y_max is not None and y_min >= y_max:
+    if ("y_min" in data and y_min is None) or ("y_max" in data and y_max is None):
+        return None
+    values = [v for s in series for v in s.values if v is not None]
+    if (y_min is not None and y_min > min(values)) or (y_max is not None and y_max < max(values)):
+        return None
+    if y_min is not None and y_min == y_max:
+        return None
+    if kind == "bar" and (len(series) != 1 or min(values) < 0 or y_min not in (None, 0)):
         return None
     return _ChartSpec(kind, title, unit, labels, tuple(series), y_min, y_max)
 
 
 def _fmt_num(val: float, unit: str = "") -> str:
-    if abs(val - round(val)) < 1e-9:
+    if 0 < abs(val) < 0.01:
+        text = f"{val:.3g}"
+    elif val.is_integer():
         text = f"{int(round(val))}"
     elif abs(val) >= 10:
         text = f"{val:.1f}"
@@ -355,7 +367,7 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
 def _render_bar(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     s = spec.series[0]
     valid = [v for v in s.values if v is not None]
-    hi = max(spec.y_max or 0.0, max(valid), 1e-9)
+    hi = spec.y_max or max(valid) or 1.0
     label_w = min(24, max(get_cwidth(x) for x in spec.labels))
     val_strs = [_fmt_num(v, spec.unit) if v is not None else "—" for v in s.values]
     val_w = max(get_cwidth(v) for v in val_strs)

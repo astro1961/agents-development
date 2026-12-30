@@ -60,6 +60,24 @@ class ChartTests(unittest.TestCase):
         self.assertIn("── chart", fallback)
         self.assertIn("bad", fallback)
 
+    def test_extreme_and_unsupported_series_preserve_raw_data(self) -> None:
+        for vals in ([10**500], [1e18], [1e308, 1.4e308], [-1e308, 1e308]):
+            raw = json.dumps({"x": ["a"] * len(vals), "series": [{"name": "s", "values": vals}]})
+            self.assertIsNone(render_chart(raw, 80))
+            result = render_markdown(f"```chart\n{raw}\n```")
+            self.assertIn("── chart", "".join(v for _, v, *_ in result))
+        series = {"name": "s", "values": [0.00001, 0.00002]}
+        for options in (
+            {"y_max": 0},
+            {"y_min": "oops"},
+            {"type": "bar", "series": [series, series]},
+        ):
+            raw = json.dumps({"x": ["a", "b"], "series": [series], **options})
+            self.assertIsNone(render_chart(raw, 80))
+        rows = render_chart(json.dumps({"x": ["a", "b"], "series": [series]}), 80)
+        assert rows
+        self.assertIn("1e-05", "".join(v for row in rows for _, v in row))
+
     def test_wide_unicode_labels_and_narrow_legend_wrapping(self) -> None:
         from prompt_toolkit.utils import get_cwidth
 
