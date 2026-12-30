@@ -592,10 +592,19 @@ class Cockpit(CockpitState):
             f"Ctrl+B {action} панель · Ctrl+E файлы · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
         )
 
+    def _focus_tree(self, enabled: bool) -> None:
+        self.tree_focus = enabled
+        target = self.tree_window if enabled else self.editor
+        if self.app.layout.current_window is not target:
+            self.app.layout.focus(target)
+
     def _sync_tree_viewport(self, app: Application[int]) -> None:
+        # The worker can dismiss the tree when opening a modal or changing sessions.
         if not self.panel_width:
-            self.tree_focus = False
+            self._focus_tree(False)
             return
+        if not self.tree_focus and app.layout.current_window is self.tree_window:
+            self._focus_tree(False)
         page = _tree_budget(app.output.get_size().rows - 2)
         if page != self._tree_page:
             self._tree_page = page
@@ -604,8 +613,8 @@ class Cockpit(CockpitState):
     def _insert_at_path(self, path: str) -> None:
         before = self.buffer.document.text_before_cursor
         prefix = " " if before and not before[-1].isspace() else ""
+        self._focus_tree(False)
         self.buffer.insert_text(f"{prefix}@{path} ")
-        self.tree_focus = False
         self.invalidate()
 
     def _on_tree_click(self, path: str, folder: bool, idx: int) -> None:
@@ -741,14 +750,17 @@ class Cockpit(CockpitState):
                 ConditionalContainer(prompt, ~active),
             ]
         )
+        self.tree_window = Window(
+            FormattedTextControl(inspector, focusable=True, show_cursor=False),
+            width=lambda: max(1, self.panel_width - 3),
+            always_hide_cursor=True,
+        )
         right = ConditionalContainer(
             VSplit(
                 [
                     Window(width=1, char="│", style="class:rule"),
                     Window(width=1),
-                    Window(
-                        FormattedTextControl(inspector), width=lambda: max(1, self.panel_width - 3)
-                    ),
+                    self.tree_window,
                     Window(width=1),
                 ]
             ),
@@ -995,17 +1007,14 @@ class Cockpit(CockpitState):
             if key == Keys.ControlB:
                 self.panel = not self.panel
                 if not self.panel:
-                    self.tree_focus = False
+                    self._focus_tree(False)
             elif key == Keys.ControlE:
                 if self.width < 96 or self.workspace is None:
                     self.buffer.cursor_position += self.buffer.document.get_end_of_line_position()
                     return
                 self.buffer.cancel_completion()
-                if not self.panel:
-                    self.panel = True
-                    self.tree_focus = True
-                else:
-                    self.tree_focus = not self.tree_focus
+                self.panel = True
+                self._focus_tree(not self.tree_focus)
                 if self.tree_focus:
                     self._sync_tree_cursor(self._tree_page)
             elif key == Keys.ControlO:
@@ -1065,7 +1074,7 @@ class Cockpit(CockpitState):
 
         @keys.add("escape", filter=tree_active, eager=True)
         def tree_exit(event: KeyPressEvent) -> None:
-            self.tree_focus = False
+            self._focus_tree(False)
 
         @keys.add(Keys.Any, filter=active)
         @keys.add("enter", filter=active)

@@ -578,6 +578,19 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         styles = {style for style, text, *_ in fragments if "DrawMotion" in text or "Apps" in text}
         self.assertIn("class:inspector.tree.dir", styles)
 
+    async def test_tree_keeps_draft_unchanged_until_file_activated(self) -> None:
+        (self.root / "file.txt").touch()
+        self.ui.refresh()
+        self.pipe.send_text("черновик\x05")
+        await self.wait_for(lambda: self.ui.tree_focus)
+        self.pipe.send_text("x\x7f\x15\x1b[200~вставка\x1b[201~м\x01\x1b")
+        await self.wait_for(lambda: not self.ui.tree_focus)
+        self.assertEqual(self.ui.buffer.text, "черновик")
+        self.assertEqual(self.lines, [])
+        self.pipe.send_text("\x05\r")
+        await self.wait_for(lambda: not self.ui.tree_focus and "file.txt" in self.ui.buffer.text)
+        self.assertEqual(self.ui.buffer.text, "черновик @file.txt ")
+
     async def test_tree_wheel_keeps_enter_on_a_visible_file(self) -> None:
         for i in range(24):
             (self.root / f"report-{i:02}.txt").write_text("data")
