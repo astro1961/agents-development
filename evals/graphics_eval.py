@@ -234,16 +234,16 @@ def _check_chart_spec(spec: dict[str, Any]) -> tuple[bool, bool, bool]:
     xs = spec.get("x")
     series = spec.get("series")
     title = str(spec.get("title", ""))
-    texts = [title]
+    texts = [title, str(spec.get("unit", ""))]
     values_exact = False
     labels_exact = False
     if kind == "line" and isinstance(xs, list) and len(xs) == 3 and isinstance(series, list):
         labels = [str(item).strip().casefold() for item in xs]
         texts.extend(str(item) for item in xs)
         labels_exact = (
-            labels[0].startswith("янв")
-            and labels[1].startswith("фев")
-            and labels[2].startswith("мар")
+            labels[0] in {"январь", "янв", "янв."}
+            and labels[1] in {"февраль", "фев", "фев.", "февр", "февр."}
+            and labels[2] in {"март", "мар", "мар."}
         )
         for item in series:
             if not isinstance(item, dict):
@@ -251,7 +251,8 @@ def _check_chart_spec(spec: dict[str, Any]) -> tuple[bool, bool, bool]:
             texts.append(str(item.get("name", "")))
             vals = item.get("values")
             if (
-                isinstance(vals, list)
+                len(series) == 1
+                and isinstance(vals, list)
                 and len(vals) == 3
                 and _decimal_equal(vals[0], 12)
                 and _decimal_equal(vals[1], 27)
@@ -260,6 +261,26 @@ def _check_chart_spec(spec: dict[str, Any]) -> tuple[bool, bool, bool]:
                 values_exact = True
     no_extra_dates = not any(_YEAR_RE.search(text) for text in texts)
     return values_exact, labels_exact, no_extra_dates
+
+
+def _photo_under_title(layers: list[dict[str, Any]], width: int, height: int) -> bool:
+    """The square fixture must fill the canvas, with the title painted afterwards."""
+    covered = title = False
+    for layer in layers:
+        if layer.get("type") == "image" and layer.get("path") in ("photo.png", "./photo.png"):
+            x, y = layer["x"], layer["y"]
+            w, h = layer["width"], layer["height"]
+            if layer.get("fit", "contain") == "contain":
+                # The SVG renderer centers a square in the requested viewport.
+                side = min(w, h)
+                x, y = x + (w - side) / 2, y + (h - side) / 2
+                w = h = side
+            if x <= 0 and y <= 0 and x + w >= width and y + h >= height:
+                covered, title = True, False
+        elif covered and layer.get("type") == "text":
+            if str(layer.get("text", "")).strip().casefold() == "рассвет":
+                title = True
+    return title
 
 
 class _CountingProvider:
@@ -381,8 +402,8 @@ def _run_case(
             joined = "\n".join(texts).casefold()
             checks["elements"] = (
                 any(layer.get("type") == "circle" for layer in layers)
-                and "север" in joined
-                and "58" in joined
+                and re.search(r"\bсевер\b", joined) is not None
+                and re.search(r"(?<![\w.,+\-])58\b(?![.,]\d)", joined) is not None
             )
             if spec and dims:
                 no_clip, contrast_ok, min_c, no_dates = _check_layout_geometry(
@@ -402,13 +423,7 @@ def _run_case(
                 if spec
                 else []
             )
-            has_photo = any(
-                layer.get("type") == "image"
-                and str(layer.get("path", "")).strip() in ("photo.png", "./photo.png")
-                for layer in layers
-            )
-            texts = [str(layer.get("text", "")) for layer in layers if layer.get("type") == "text"]
-            checks["elements"] = has_photo and "рассвет" in "\n".join(texts).casefold()
+            checks["elements"] = _photo_under_title(layers, *expected_dims)
             if spec and dims:
                 no_clip, contrast_ok, min_c, no_dates = _check_layout_geometry(
                     spec, dims[0], dims[1]

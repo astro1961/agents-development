@@ -146,6 +146,35 @@ class GraphicsEvalTests(unittest.TestCase):
                 self.assertTrue((save_dir / f"gemini_{name}.png").is_file())
             model.close.assert_called_once()
 
+    def test_rejects_extra_data_wrong_labels_and_incomplete_compositions(self) -> None:
+        for case, original, defect in (
+            ("chart", GOOD_CHART, "series"),
+            ("chart", GOOD_CHART, "month"),
+            ("card", GOOD_CARD, "number"),
+            ("compose", GOOD_COMPOSE, "size"),
+            ("compose", GOOD_COMPOSE, "covered"),
+        ):
+            with self.subTest(defect=defect):
+                spec = json.loads(str(original.arguments["spec"]))
+                if defect == "series":
+                    spec["series"].append({"name": "Лишнее", "values": [3, 4, 5]})
+                elif defect == "month":
+                    spec["x"][-1] = "Марс"
+                elif defect == "number":
+                    spec["layers"][-1]["text"] = "158"
+                elif defect == "size":
+                    spec["layers"][0]["width"] = 639
+                else:
+                    spec["background"] = "#FFFFFF"
+                    spec["layers"].reverse()
+                call = ToolCall(
+                    original.name,
+                    {"path": "result.png", "spec": json.dumps(spec, ensure_ascii=False)},
+                )
+                result = run_graphics(load_profile(), _model(call, Answer("ok")), cases=(case,))
+                self.assertTrue(result.cases[0].checks["png_created"])
+                self.assertFalse(result.passed, result.cases[0].checks)
+
     def test_detects_wrong_tool_and_extra_year_on_chart(self) -> None:
         manual_chart = ToolCall(
             "image_render",
