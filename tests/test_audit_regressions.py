@@ -490,6 +490,32 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(Path("exists.txt").read_text(), "updated")
             self.assertEqual(fixed_res.answer, "Обновил файл.")
 
+            # Self-correcting an invalid external (~/) or repeated-root path clears stale failure.
+            root_name = Path.cwd().name
+            for bad_path in ("~/outside/dir/report.md", f"{root_name}/report.md"):
+                if Path("report.md").exists():
+                    Path("report.md").unlink()
+                bot_path_fix = _stub(
+                    ToolCall("file_write", {"path": bad_path, "content": "ok body"}),
+                    ToolCall("file_write", {"path": "report.md", "content": "ok body"}),
+                    Answer("Сохранил отчёт."),
+                )
+                path_res = run_task("сохрани", session, bot_path_fix, approve=lambda _: True)
+                self.assertEqual(path_res.status, "ok")
+                self.assertEqual(Path("report.md").read_text(), "ok body")
+                self.assertEqual(path_res.answer, "Сохранил отчёт.")
+
+            # Unrelated failed write to a different file still surfaces in Невыполненные изменения.
+            Path("report.md").unlink()
+            bot_mixed = _stub(
+                ToolCall("file_write", {"path": "~/outside/other.md", "content": "other"}),
+                ToolCall("file_write", {"path": "report.md", "content": "ok body"}),
+                Answer("Сохранил отчёт."),
+            )
+            mixed_res = run_task("сохрани", session, bot_mixed, approve=lambda _: True)
+            self.assertIn("Невыполненные изменения:", mixed_res.answer or "")
+            self.assertIn("other.md", mixed_res.answer or "")
+
             # User soft decline does not trigger failed-mutation warning.
             bot_decline = _stub(
                 ToolCall("file_write", {"path": "declined.txt", "content": "x"}),

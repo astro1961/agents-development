@@ -30,7 +30,7 @@ def entries(
         parts = normalize_rel(parent, allow_root=True)
         if name:
             normalize_rel(name)
-        rows, _ = workspace._walk_entries(
+        rows, _ = workspace.list_entries(
             parts,
             pattern=name or "*",
             max_entries=limit,

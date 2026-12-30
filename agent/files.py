@@ -620,14 +620,27 @@ class Workspace:
         finally:
             os.close(cur)
 
-    def _norm(self, raw_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
+    def normalize_path(self, raw_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
         cleaned = raw_path.strip()
         if (cleaned == "~" or cleaned.startswith("~/")) and self.root == Path.home().resolve():
             cleaned = "." if cleaned == "~" else cleaned[2:]
         return normalize_rel(cleaned, allow_root=allow_root)
 
+    def duplicate_root_error(self, parts: tuple[str, ...]) -> str | None:
+        if (
+            len(parts) >= 2
+            and parts[0] == self.root.name
+            and not os.path.lexists(self.root / parts[0])
+        ):
+            suggested = "/".join(parts[1:])
+            return (
+                f"Вы уже внутри рабочей папки «{self.root.name}». "
+                f"Укажите относительный путь без повторения имени папки, например «{suggested}»."
+            )
+        return None
+
     def open_read_bytes(self, raw_path: str, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bytes]:
-        parts = self._norm(raw_path)
+        parts = self.normalize_path(raw_path)
         parent_parts, leaf = parts[:-1], parts[-1]
         try:
             with self._open_dir(parent_parts) as parent_fd:
@@ -692,7 +705,7 @@ class Workspace:
     ) -> tuple[str, int]:
         if mode not in {"create", "overwrite", "append"}:
             raise InvalidArguments
-        parts = normalize_rel(raw_path)
+        parts = self.normalize_path(raw_path)
         parent_parts, leaf = parts[:-1], parts[-1]
         suffix = Path(leaf.casefold()).suffix
         if suffix not in _WRITE_ALLOWED_SUFFIXES:
@@ -770,7 +783,7 @@ class Workspace:
         return "/".join(parts), len(final_bytes)
 
     def patch_text(self, raw_path: str, old_text: str, new_text: str) -> tuple[str, int]:
-        parts = normalize_rel(raw_path)
+        parts = self.normalize_path(raw_path)
         parent_parts, leaf = parts[:-1], parts[-1]
         if has_secret(new_text):
             raise RejectedArguments
@@ -990,9 +1003,26 @@ class Workspace:
                     queue.append((child_parts, depth + 1))
         return entries, truncated
 
+    def list_entries(
+        self,
+        start_parts: tuple[str, ...],
+        *,
+        pattern: str = "*",
+        max_entries: int = 80,
+        max_depth: int = MAX_LIST_DEPTH,
+        deadline: float | None = None,
+    ) -> tuple[list[tuple[str, bool, int]], bool]:
+        return self._walk_entries(
+            start_parts,
+            pattern=pattern,
+            max_entries=max_entries,
+            max_depth=max_depth,
+            deadline=deadline,
+        )
+
     def list_local(self, subpath: str = ".") -> str:
         try:
-            parts = normalize_rel(subpath, allow_root=True)
+            parts = self.normalize_path(subpath, allow_root=True)
         except RejectedArguments:
             return "Недопустимый путь. Укажите относительный путь внутри рабочей папки."
         try:
@@ -1023,7 +1053,7 @@ class Workspace:
         if len(pattern) > 100 or not pattern.isprintable():
             raise InvalidArguments
         limit = _int_arg(args, "max_entries", 80, minimum=1, maximum=MAX_LIST_ENTRIES) or 80
-        parts = self._norm(raw_path, allow_root=True)
+        parts = self.normalize_path(raw_path, allow_root=True)
         deadline = time.monotonic() + timeout
         depth_limit = MAX_FILTERED_LIST_DEPTH if pattern != "*" else MAX_LIST_DEPTH
         try:
@@ -1075,7 +1105,7 @@ class Workspace:
         section = text_arg(args, "section", "").strip()
         if end_line is not None and end_line < start_line:
             raise InvalidArguments
-        parts = self._norm(raw_path)
+        parts = self.normalize_path(raw_path)
         norm_rel = "/".join(parts)
         suffix = Path(norm_rel.casefold()).suffix
         is_docx = suffix == ".docx"
@@ -1244,7 +1274,7 @@ class Workspace:
             ext = "." + ext
         if ext and not re.fullmatch(r"\.[a-z0-9_-]{1,12}", ext):
             raise InvalidArguments
-        roots = tuple(self._norm(folder, allow_root=True) for folder in folders)
+        roots = tuple(self.normalize_path(folder, allow_root=True) for folder in folders)
         deadline = time.monotonic() + timeout
         try:
             for parts in roots:
@@ -1346,10 +1376,12 @@ class Workspace:
         mode = text_arg(args, "mode", "create")
         docx = raw_path.strip().casefold().endswith(".docx")
         try:
+            parts = self.normalize_path(raw_path)
+            if dup_err := self.duplicate_root_error(parts):
+                return ActionError(dup_err)
             if docx:
                 if mode != "create":
                     return ActionError("Для DOCX доступно только создание нового файла.")
-                parts = normalize_rel(raw_path)
                 data = _make_docx(content)
                 with self._open_dir(parts[:-1], create=True) as fd, self._lock_dir(fd):
                     self._publish_bytes(fd, parts[-1], data, create_only=True, target_mode=None)

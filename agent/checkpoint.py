@@ -48,10 +48,15 @@ def _receipt_number(token: str) -> float | str:
     return value if str(value) == token else token
 
 
-def operation_key(call: ToolCall) -> str:
+def operation_key(call: ToolCall, workspace: Workspace | None = None) -> str:
     args = dict(call.arguments)
     if call.name in FILE_TOOLS:
-        args["path"] = "/".join(normalize_rel(str(args["path"])))
+        parts = (
+            workspace.normalize_path(str(args["path"]))
+            if workspace
+            else normalize_rel(str(args["path"]))
+        )
+        args["path"] = "/".join(parts)
         if call.name != "file_patch":
             args.setdefault("mode", "create")
         if call.name == "table_write":
@@ -83,10 +88,12 @@ class Receipt:
 
     @classmethod
     def capture(cls, session: "Session", call: ToolCall) -> "Receipt":
+        ws = _workspace(session)
         if call.name in FILE_TOOLS:
-            ws = _workspace(session)
-            target = "/".join(normalize_rel(str(call.arguments["path"])))
-            if not ws or not ws.last_write or ws.last_write[0] != target:
+            if not ws:
+                raise CheckpointConflict(_CONFLICT)
+            target = "/".join(ws.normalize_path(str(call.arguments["path"])))
+            if not ws.last_write or ws.last_write[0] != target:
                 raise CheckpointConflict(_CONFLICT)
             digest = ws.last_write[1]
         else:
@@ -94,7 +101,7 @@ class Receipt:
             if not tasks or not tasks.last_write:
                 raise CheckpointConflict(_CONFLICT)
             target, digest = tasks.last_write
-        receipt = cls(call.name, target, operation_key(call), digest)
+        receipt = cls(call.name, target, operation_key(call, workspace=ws), digest)
         try:
             receipt.verify(session)
         except (OSError, ValueError) as exc:
@@ -209,7 +216,7 @@ class TurnCheckpoint:
     def already_done(self, call: ToolCall) -> bool:
         if not self.recovered:
             return False
-        key = operation_key(call)
+        key = operation_key(call, workspace=_workspace(self.session))
         if not any(r.key == key for r in self.recovered.done):
             return False
         assert self.session.checkpoint

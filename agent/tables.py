@@ -1137,6 +1137,9 @@ class Tables:
 
         append_sep = "\n\n" if fmt == "md" else "\n"
         try:
+            parts = self.workspace.normalize_path(raw_path)
+            if dup_err := self.workspace.duplicate_root_error(parts):
+                return ActionError(dup_err)
             rel, size = self.workspace.write_text(
                 raw_path,
                 content,

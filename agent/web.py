@@ -442,10 +442,18 @@ class Web:
         if not self.used:
             return text
         decoded = _json_strings(text, self.question)
+        defined_footnotes = set(
+            re.findall(r"(?m)^\s*\[\^\s*(\d+)\s*\]:", text if decoded is None else decoded)
+        )
         if decoded is None:
             text = re.sub(
                 r"\[([0-9 \t,–—-]+)\](?!\()",
                 lambda m: _expand_group(m, len(self.current_ids)),
+                text,
+            )
+            text = re.sub(
+                r"\[\^\s*(\d+)\s*\](?!:)",
+                lambda m: m.group(0) if m.group(1) in defined_footnotes else f"[{m.group(1)}]",
                 text,
             )
         references = re.sub(
@@ -454,10 +462,14 @@ class Web:
             text if decoded is None else decoded,
         )
         ids = list(dict.fromkeys(re.findall(r"\[\s*(\d+)\s*\]", references)))
+        if decoded is not None:
+            for key in re.findall(r"\[\^\s*(\d+)\s*\](?!:)", references):
+                if key not in defined_footnotes and key not in ids:
+                    ids.append(key)
         if any(key not in self.current_ids for key in ids):
             self.citation_issue = "unknown_source"
             return None
-        if re.search(r"\[\s*\d+\s*[,;–—-]", references):
+        if re.search(r"\[\^?\s*\d+\s*[,;–—-]", references):
             self.citation_issue = "invalid_group"
             return None
         allowed = {self.sources[key].url for key in (ids or self.current_ids)}

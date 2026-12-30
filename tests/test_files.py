@@ -620,3 +620,61 @@ class FilesAndTablesTests(unittest.TestCase):
         self.assertIn(
             "Не удалось прочитать файл .docx", self.ws.file_read({"path": "broken.docx"}, 5)
         )
+
+    def test_duplicate_workspace_root_write_blocked_and_home_tilde_write_supported(self) -> None:
+        from unittest.mock import patch
+
+        from agent.checkpoint import operation_key
+        from agent.tools import ActionError, ToolCall
+
+        root_name = self.root.name
+        dup_md = self.ws.file_write({"path": f"{root_name}/report.md", "content": "hi"}, 5)
+        self.assertIsInstance(dup_md, ActionError)
+        self.assertIn("report.md", dup_md)
+        self.assertFalse((self.root / root_name).exists())
+
+        dup_docx = self.ws.file_write({"path": f"{root_name}/report.docx", "content": "hi"}, 5)
+        self.assertIsInstance(dup_docx, ActionError)
+        self.assertFalse((self.root / root_name).exists())
+
+        dup_csv = self.tables.table_write(
+            {"path": f"{root_name}/data.csv", "data": "a,b\n1,2\n"}, 5
+        )
+        self.assertIsInstance(dup_csv, ActionError)
+        self.assertFalse((self.root / root_name).exists())
+
+        # If a real subfolder with the same name already exists, writing into it still works.
+        (self.root / root_name).mkdir()
+        ok_nested = self.ws.file_write({"path": f"{root_name}/inside.md", "content": "ok"}, 5)
+        self.assertNotIsInstance(ok_nested, ActionError)
+        self.assertEqual((self.root / root_name / "inside.md").read_text(), "ok")
+
+        # Public list_entries() exposes directory listing cleanly.
+        listed, _ = self.ws.list_entries((), max_entries=20)
+        self.assertTrue(any(path == f"{root_name}/inside.md" for path, _, _ in listed))
+
+        # When workspace IS $HOME, ~/... works on write/patch/table_write and checkpoint keys match.
+        with patch("agent.files.Path.home", return_value=self.root):
+            res_w = self.ws.file_write({"path": "~/tilde_note.md", "content": "hello"}, 5)
+            self.assertNotIsInstance(res_w, ActionError)
+            self.assertEqual((self.root / "tilde_note.md").read_text(), "hello")
+
+            res_p = self.ws.file_patch(
+                {"path": "~/tilde_note.md", "old_text": "hello", "new_text": "world"}, 5
+            )
+            self.assertNotIsInstance(res_p, ActionError)
+            self.assertEqual((self.root / "tilde_note.md").read_text(), "world")
+
+            res_t = self.tables.table_write({"path": "~/tilde_data.csv", "data": "k,v\nx,1\n"}, 5)
+            self.assertNotIsInstance(res_t, ActionError)
+            self.assertTrue((self.root / "tilde_data.csv").exists())
+
+            k_tilde = operation_key(
+                ToolCall("file_write", {"path": "~/tilde_note.md", "content": "x"}),
+                workspace=self.ws,
+            )
+            k_rel = operation_key(
+                ToolCall("file_write", {"path": "tilde_note.md", "content": "x"}),
+                workspace=self.ws,
+            )
+            self.assertEqual(k_tilde, k_rel)

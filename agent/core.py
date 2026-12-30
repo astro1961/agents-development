@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from types import MappingProxyType
 
 from .batch import BatchTracker, mutation_target
@@ -15,6 +16,7 @@ from .checkpoint import (
     CheckpointConflict,
     Receipt,
     TurnCheckpoint,
+    _workspace,
     session_tasks,
 )
 from .guard import Approval, Deny, TaskEvents
@@ -343,6 +345,27 @@ def run_task(
             unresolved_failures.pop(target, None)
             # A successful retry also supplies previously missing required fields.
             unresolved_failures.pop(target[:2], None)
+            if call.name in FILE_TOOLS and len(target) >= 2:
+                ws = _workspace(session)
+                root_prefix = f"{ws.root.name}/" if ws else ""
+                leaf = Path(target[1]).name
+                intent = target[2:]
+                for old_target in list(unresolved_failures):
+                    if len(old_target) < 2 or old_target[0] != call.name:
+                        continue
+                    old_path = old_target[1]
+                    old_intent = old_target[2:]
+                    is_bad_path = (
+                        old_path.startswith(("/", "~"))
+                        or ".." in Path(old_path).parts
+                        or (bool(root_prefix) and old_path.startswith(root_prefix))
+                    )
+                    if (
+                        is_bad_path
+                        and Path(old_path).name == leaf
+                        and (not old_intent or old_intent == intent)
+                    ):
+                        unresolved_failures.pop(old_target, None)
         session.guard.record(spec, ok=not is_err)
         if not is_err:
             if spec.mutating:

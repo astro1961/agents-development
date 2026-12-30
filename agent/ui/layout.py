@@ -122,35 +122,44 @@ def _wrap_modal_lines(text: FormattedText, width: int) -> list[FormattedText]:
                 tokens.append((style, chunk))
         cur = FormattedText()
         col = 0
+        has_content = False
+        wrapped = False
+
+        def flush(pad: str = indent) -> None:
+            nonlocal cur, col, has_content, wrapped
+            while cur and cur[-1][1].strip() == "" and has_content:
+                cur.pop()
+            out.append(cur)
+            cur = FormattedText([("", pad)]) if pad else FormattedText()
+            col = len(pad)
+            has_content = False
+            wrapped = True
+
         for style, tok in tokens:
             tok_w = get_cwidth(tok)
             if tok.strip() == "":
-                if col == 0 and out and len(plain) > width:
-                    cur.append((style, tok))
-                    col += tok_w
-                elif col + tok_w <= width:
+                if wrapped and not has_content:
+                    continue
+                if col == 0 or col + tok_w <= width:
                     cur.append((style, tok))
                     col += tok_w
                 else:
-                    out.append(cur)
-                    cur = FormattedText([("", indent)]) if indent else FormattedText()
-                    col = len(indent)
+                    flush()
                 continue
-            if col > 0 and col + tok_w > width:
-                out.append(cur)
-                cur = FormattedText([("", indent)]) if indent else FormattedText()
-                col = len(indent)
+            if has_content and col + tok_w > width:
+                flush()
             if col + tok_w <= width:
                 cur.append((style, tok))
                 col += tok_w
+                has_content = True
             else:
-                for piece in _lines(FormattedText([(style, tok)]), max(1, width - col)):
-                    if cur and col > len(indent):
-                        out.append(cur)
-                        cur = FormattedText([("", indent)]) if indent else FormattedText()
-                        col = len(indent)
+                avail = max(1, width - col)
+                for idx, piece in enumerate(_lines(FormattedText([(style, tok)]), avail)):
+                    if idx > 0:
+                        flush()
                     cur.extend(piece)
                     col = sum(get_cwidth(v) for _, v, *_ in cur)
+                    has_content = True
         if cur or not out:
             out.append(cur)
     return out

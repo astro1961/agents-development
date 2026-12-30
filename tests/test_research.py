@@ -571,3 +571,34 @@ class TavilyTests(unittest.TestCase):
                             run_task("/search q", slow_session, model()).status,
                             "timeout",
                         )
+
+    def test_markdown_footnote_citations_validated_and_normalized(self) -> None:
+        from agent.web import Source
+
+        web = Web(2000)
+        web.begin("вопрос")
+        web.searches = 1
+        web.sources["6"] = Source("Verified Source", "https://example.org/verified")
+        web.current_ids = ["6"]
+
+        # Undefined footnote [^1] with ID not in current_ids must trigger citation retry.
+        self.assertIsNone(web.answer("Данные переписи[^1]."))
+        self.assertEqual(web.citation_issue, "unknown_source")
+
+        # Undefined footnote [^6] matching current_ids is normalized to [6] with verified Sources.
+        ok = web.answer("Данные переписи[^6].")
+        assert ok is not None
+        self.assertIn("Данные переписи[6].", ok)
+        self.assertIn("[6] Verified Source", ok)
+        self.assertIn("https://example.org/verified", ok)
+
+        # Locally defined Markdown footnote [^1]: ... is preserved and not falsely rejected.
+        defined = web.answer("Оценка [6] и пояснение[^1].\n\n[^1]: Расчёт автора.")
+        assert defined is not None
+        self.assertIn("пояснение[^1].", defined)
+        self.assertIn("[^1]: Расчёт автора.", defined)
+        self.assertIn("[6] Verified Source", defined)
+
+        # Grouped footnote [^6, 7] is rejected.
+        self.assertIsNone(web.answer("Данные[^6, 7]."))
+        self.assertEqual(web.citation_issue, "invalid_group")

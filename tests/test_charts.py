@@ -59,3 +59,46 @@ class ChartTests(unittest.TestCase):
         fallback = "".join(v for _, v, *_ in render_markdown("```chart\nbad\n```", width=60))
         self.assertIn("── chart", fallback)
         self.assertIn("bad", fallback)
+
+    def test_wide_unicode_labels_and_narrow_legend_wrapping(self) -> None:
+        from prompt_toolkit.utils import get_cwidth
+
+        spec = {
+            "type": "line",
+            "title": "Сравнение 5 серий",
+            "unit": "%",
+            "x": ["東京", "大阪", "京都"],
+            "series": [
+                {"name": "Alpha", "values": [10, 20, 30]},
+                {"name": "Beta", "values": [15, 25, 35]},
+                {"name": "Gamma", "values": [20, 30, 40]},
+                {"name": "Delta", "values": [25, 35, 45]},
+                {"name": "Epsilon", "values": [30, 40, 50]},
+            ],
+        }
+        rows = render_chart(json.dumps(spec, ensure_ascii=False), width=48)
+        assert rows is not None
+        plain_rows = ["".join(v for _, v in row) for row in rows]
+        legend_rows = [line for line in plain_rows if "━ " in line]
+        self.assertGreaterEqual(len(legend_rows), 2)
+        for line in legend_rows:
+            self.assertLessEqual(get_cwidth(line), 48)
+        axis_label_row = plain_rows[plain_rows.index(next(r for r in plain_rows if "└─" in r)) + 1]
+        self.assertIn("東京", axis_label_row)
+        self.assertIn("京都", axis_label_row)
+
+        # Wide CJK labels in bar chart must align vertical axis column cleanly by display cells.
+        bar_spec = {
+            "type": "bar",
+            "title": "Города",
+            "x": ["東京", "Rome"],
+            "series": [{"name": "score", "values": [80, 40]}],
+        }
+        bar_rows = render_chart(json.dumps(bar_spec, ensure_ascii=False), width=50)
+        assert bar_rows is not None
+        bar_lines = [
+            "".join(v for _, v in row) for row in bar_rows if "│ " in "".join(v for _, v in row)
+        ]
+        self.assertEqual(len(bar_lines), 2)
+        axis_cols = [get_cwidth(line.split("│", 1)[0]) for line in bar_lines]
+        self.assertEqual(axis_cols[0], axis_cols[1])

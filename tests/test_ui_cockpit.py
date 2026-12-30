@@ -402,3 +402,27 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("…", rendered)
         self.assertIn("g-30b-a3b", rendered)
         self.assertIn("trends", rendered)
+
+    def test_wrap_modal_lines_respects_width_with_indent_and_drops_wrap_spaces(self) -> None:
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.utils import get_cwidth
+
+        from agent.ui.layout import _wrap_modal_lines
+
+        # Long unbroken token with leading indent must never overflow width or emit a blank row.
+        wrapped = _wrap_modal_lines(FormattedText([("", "  " + "x" * 35)]), width=16)
+        texts = ["".join(v for _, v, *_ in row) for row in wrapped]
+        self.assertGreaterEqual(len(texts), 3)
+        self.assertTrue(all(t.strip() for t in texts))
+        self.assertTrue(all(get_cwidth(t) <= 16 for t in texts))
+
+        # Word wrapping preserves indent without stray extra leading spaces on continuation lines.
+        words = _wrap_modal_lines(
+            FormattedText([("", "  alpha beta gamma delta epsilon")]), width=16
+        )
+        word_lines = ["".join(v for _, v, *_ in row) for row in words]
+        self.assertGreaterEqual(len(word_lines), 2)
+        for line in word_lines:
+            self.assertLessEqual(get_cwidth(line), 16)
+            self.assertTrue(line.startswith("  "))
+            self.assertFalse(line.startswith("   "))

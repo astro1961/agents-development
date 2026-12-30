@@ -1,4 +1,4 @@
-"""Terminal Cartesian Braille line charts and horizontal bar charts (stdlib only)."""
+"""Terminal Cartesian Braille line charts and horizontal bar charts."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import math
 from dataclasses import dataclass
 from typing import Any
+
+from prompt_toolkit.utils import get_cwidth
 
 from .observability import safe
 
@@ -147,32 +149,70 @@ def _draw_segment(
             y0 += sy
 
 
+def _clip_cells(text: str, max_cells: int) -> str:
+    if max_cells <= 0:
+        return ""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        cw = max(0, get_cwidth(ch))
+        if used + cw > max_cells:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out)
+
+
+def _pad_left(text: str, width: int) -> str:
+    return " " * max(0, width - get_cwidth(text)) + text
+
+
+def _pad_right(text: str, width: int) -> str:
+    return text + " " * max(0, width - get_cwidth(text))
+
+
+def _place_label(canvas: list[str | None], start: int, label: str, plot_cols: int) -> int:
+    pos = start
+    last_idx: int | None = None
+    for ch in label:
+        cw = max(0, get_cwidth(ch))
+        if cw == 0:
+            if last_idx is not None and canvas[last_idx] is not None:
+                canvas[last_idx] = (canvas[last_idx] or "") + ch
+            continue
+        if pos + cw > plot_cols:
+            break
+        canvas[pos] = ch
+        for k in range(1, cw):
+            canvas[pos + k] = None
+        last_idx = pos
+        pos += cw
+    return pos
+
+
 def _render_x_axis(labels: tuple[str, ...], plot_cols: int, pad_left: int) -> str:
     n = len(labels)
-    canvas = [" "] * max(plot_cols, 1)
+    canvas: list[str | None] = [" "] * max(plot_cols, 1)
     if n == 1:
+        shown = _clip_cells(labels[0], plot_cols)
+        w = get_cwidth(shown)
         pos = plot_cols // 2
-        start = max(0, min(plot_cols - len(labels[0]), pos - len(labels[0]) // 2))
-        for i, ch in enumerate(labels[0][:plot_cols]):
-            canvas[start + i] = ch
-        return " " * pad_left + "".join(canvas).rstrip()
+        start = max(0, min(plot_cols - w, pos - w // 2))
+        _place_label(canvas, start, shown, plot_cols)
+        return " " * pad_left + "".join(c for c in canvas if c is not None).rstrip()
     step = (plot_cols - 1) / (n - 1)
     used_until = -1
     for idx, label in enumerate(labels):
+        shown = _clip_cells(label, plot_cols)
+        w = get_cwidth(shown)
         col = round(idx * step)
-        start = max(0, min(plot_cols - len(label), col - len(label) // 2))
+        start = max(0, min(plot_cols - w, col - w // 2))
         if idx == n - 1:
-            start = max(0, plot_cols - len(label))
-        if start <= used_until and idx != n - 1:
-            continue
+            start = max(0, plot_cols - w)
         if start <= used_until:
-            # Ensure the final label always fits cleanly without colliding.
             continue
-        for j, ch in enumerate(label):
-            if 0 <= start + j < plot_cols:
-                canvas[start + j] = ch
-        used_until = start + len(label)
-    return " " * pad_left + "".join(canvas).rstrip()
+        used_until = _place_label(canvas, start, shown, plot_cols)
+    return " " * pad_left + "".join(c for c in canvas if c is not None).rstrip()
 
 
 def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
@@ -187,7 +227,7 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     tick_hi = _fmt_num(hi, spec.unit)
     tick_mid = _fmt_num((lo + hi) / 2, spec.unit)
     tick_lo = _fmt_num(lo, spec.unit)
-    label_w = max(len(tick_hi), len(tick_mid), len(tick_lo), 4)
+    label_w = max(get_cwidth(tick_hi), get_cwidth(tick_mid), get_cwidth(tick_lo), 4)
     plot_cols = max(16, min(68, width - label_w - 4))
     plot_rows = max(6, min(14, round(plot_cols * 0.24)))
     width_px = plot_cols * 2
@@ -239,7 +279,7 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
             y_label = ""
             axis_char = "│ "
         spans: list[tuple[str, str]] = [
-            (_STYLE_LABEL, f"  {y_label:>{label_w}} "),
+            (_STYLE_LABEL, f"  {_pad_left(y_label, label_w)} "),
             (_STYLE_AXIS, axis_char),
         ]
         # Group consecutive cells with the same style to keep FormattedText compact.
@@ -275,8 +315,10 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     )
     lines.append([(_STYLE_LABEL, _render_x_axis(spec.labels, plot_cols, label_w + 5))])
 
-    # Compact legend with start → end values.
-    legend: list[tuple[str, str]] = [("", "  ")]
+    # Compact legend with start → end values, wrapped cleanly between series entries.
+    legend_row: list[tuple[str, str]] = [("", "  ")]
+    legend_w = 2
+    legend_count = 0
     for s_idx, s in enumerate(spec.series):
         valid = [v for v in s.values if v is not None]
         summary = (
@@ -285,12 +327,25 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
             else _fmt_num(valid[0], spec.unit)
         )
         color = _SERIES_STYLES[s_idx % len(_SERIES_STYLES)]
-        if s_idx > 0:
-            legend.append(("", "   "))
-        legend.append((f"bold {color}", "━ "))
-        legend.append(("", f"{s.name} "))
-        legend.append((_STYLE_LABEL, f"({summary})"))
-    lines.append(legend)
+        item_spans = [
+            (f"bold {color}", "━ "),
+            ("", f"{s.name} "),
+            (_STYLE_LABEL, f"({summary})"),
+        ]
+        item_w = sum(get_cwidth(text) for _, text in item_spans)
+        if legend_count > 0 and legend_w + 3 + item_w > width:
+            lines.append(legend_row)
+            legend_row = [("", "  ")]
+            legend_w = 2
+            legend_count = 0
+        elif legend_count > 0:
+            legend_row.append(("", "   "))
+            legend_w += 3
+        legend_row.extend(item_spans)
+        legend_w += item_w
+        legend_count += 1
+    if legend_count > 0:
+        lines.append(legend_row)
     return lines
 
 
@@ -298,23 +353,23 @@ def _render_bar(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     s = spec.series[0]
     valid = [v for v in s.values if v is not None]
     hi = max(spec.y_max or 0.0, max(valid), 1e-9)
-    label_w = min(24, max(len(x) for x in spec.labels))
+    label_w = min(24, max(get_cwidth(x) for x in spec.labels))
     val_strs = [_fmt_num(v, spec.unit) if v is not None else "—" for v in s.values]
-    val_w = max(len(v) for v in val_strs)
+    val_w = max(get_cwidth(v) for v in val_strs)
     bar_w = max(10, min(48, width - label_w - val_w - 8))
     lines: list[list[tuple[str, str]]] = []
     if spec.title:
         lines.append([(_STYLE_TITLE, f"  {spec.title}")])
     color = _SERIES_STYLES[0]
     for label, val, val_str in zip(spec.labels, s.values, val_strs, strict=True):
-        shown_label = label[:label_w].ljust(label_w)
+        shown_label = _pad_right(_clip_cells(label, label_w), label_w)
         fill = 0 if val is None else max(0, min(bar_w, round((max(0.0, val) / hi) * bar_w)))
         lines.append(
             [
                 ("", f"  {shown_label} "),
                 (_STYLE_AXIS, "│ "),
                 (color, "█" * fill),
-                (_STYLE_LABEL, "░" * (bar_w - fill) + f"  {val_str:>{val_w}}"),
+                (_STYLE_LABEL, "░" * (bar_w - fill) + f"  {_pad_left(val_str, val_w)}"),
             ]
         )
     return lines
