@@ -33,10 +33,11 @@ def _color(layer: Layer, key: str, default: str) -> str:
     return value
 
 
-def _keys(layer: Layer, allowed: str) -> None:
+def _keys(layer: Layer, allowed: str, name: str = "spec") -> None:
     unknown = layer.keys() - set(allowed.split())
     if unknown:
-        raise InvalidArguments("Неизвестные поля макета. Проверьте формат слоёв.")
+        fields = ", ".join(allowed.split())
+        raise InvalidArguments(f"Неизвестные поля ({name}). Допустимы: {fields}")
 
 
 def _check_strings(value: object) -> None:
@@ -125,7 +126,7 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
     stroke = _color(layer, "stroke", "none")
     sw = _numeric(layer, "stroke_width", 0, 100, 2)
     if kind in ("polygon", "polyline"):
-        _keys(layer, "type points fill stroke stroke_width")
+        _keys(layer, "type points fill stroke stroke_width", str(kind))
         points = layer.get("points")
         if not isinstance(points, list) or not 2 <= len(points) <= 200:
             raise InvalidArguments("points требует от 2 до 200 пар [x,y]")
@@ -147,9 +148,17 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
         return
     if kind == "image":
         raise InvalidArguments("Слой image с местным файлом доступен только в image_compose")
+    allowed_by_kind = {
+        "rect": "type x y width height fill radius stroke stroke_width",
+        "circle": "type x y radius fill stroke stroke_width",
+        "line": "type x y x2 y2 stroke stroke_width",
+        "text": "type x y text size weight anchor fill",
+    }
+    if not isinstance(kind, str) or kind not in allowed_by_kind:
+        raise InvalidArguments("Нужен type rect, circle, line, polygon, polyline или text")
+    _keys(layer, allowed_by_kind[kind], kind)
     x, y = _numeric(layer, "x"), _numeric(layer, "y")
     if kind == "rect":
-        _keys(layer, "type x y width height fill radius stroke stroke_width")
         element(
             root,
             "rect",
@@ -163,7 +172,6 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
             stroke_width=sw,
         )
     elif kind == "circle":
-        _keys(layer, "type x y radius fill stroke stroke_width")
         element(
             root,
             "circle",
@@ -175,7 +183,6 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
             stroke_width=sw,
         )
     elif kind == "line":
-        _keys(layer, "type x y x2 y2 stroke stroke_width")
         element(
             root,
             "line",
@@ -187,8 +194,7 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
             stroke_width=sw,
             stroke_linecap="round",
         )
-    elif kind == "text":
-        _keys(layer, "type x y text size weight anchor fill")
+    else:
         text = layer.get("text")
         anchor = layer.get("anchor", "start")
         weight = layer.get("weight", 400)
@@ -206,12 +212,10 @@ def _shape(root: ET.Element, layer: Layer, text_color: str) -> None:
             anchor=str(anchor),
             weight=700 if weight == 700 else 400,
         )
-    else:
-        raise InvalidArguments("Нужен type rect, circle, line, polygon, polyline или text")
 
 
 def _image(root: ET.Element, layer: Layer, load: Callable[[str], bytes]) -> None:
-    _keys(layer, "type path x y width height fit")
+    _keys(layer, "type path x y width height fit", "image")
     path = layer.get("path")
     fit = layer.get("fit", "contain")
     modes = {"contain": "xMidYMid meet", "cover": "xMidYMid slice", "stretch": "none"}

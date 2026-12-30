@@ -344,6 +344,13 @@ def run_task(
                         "файл в новом сообщении, потребуется новое подтверждение.",
                         True,
                     )
+                if spec.sends_external and call.name in ("web_search", "web_extract"):
+                    return (
+                        f"Действие не выполнено: {reason} Внешние данные не получены: "
+                        "не ссылайся на непроверенные отчёты или источники и явно укажи, "
+                        "если отвечаешь по памяти.",
+                        True,
+                    )
                 return f"Действие не выполнено: {reason} Продолжи без него.", True
 
         if tool_calls >= limits.max_tool_calls:

@@ -162,6 +162,17 @@ class ResearchTests(unittest.TestCase):
                     self.assertNotIn(stale, result.answer or "")
                     self.assertIn("Веб-проверка не выполнена", result.answer or "")
                     self.assertTrue(bot.complete.call_args.args[0].final_only)
+                    tool_msgs = [
+                        m.content
+                        for m in bot.complete.call_args.args[0].messages
+                        if m.role == "tool" and m.tool_name == command.name
+                    ]
+                    self.assertTrue(
+                        any(
+                            "Внешние данные не получены" in m and "по памяти" in m
+                            for m in tool_msgs
+                        )
+                    )
                     self.assertFalse(self.session.web and self.session.web.used)
         self.tavily.assert_not_called()
         self.assertIn(URL, self.session.local("/sources") or "")

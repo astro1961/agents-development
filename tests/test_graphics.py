@@ -143,6 +143,14 @@ class GraphicsTests(unittest.TestCase):
                 draw({"layers": [layer]})
         with self.assertRaises(InvalidArguments):
             draw({"width": 10000, "layers": []})
+        with self.assertRaisesRegex(
+            InvalidArguments, r"Неизвестные поля \(circle\)\. Допустимы: .*radius"
+        ):
+            draw({"layers": [{"type": "circle", "cx": 100, "cy": 100, "r": 50}]})
+        with self.assertRaisesRegex(
+            InvalidArguments, r"Неизвестные поля \(text\)\. Допустимы: .*size"
+        ):
+            draw({"layers": [{"type": "text", "x": 10, "y": 50, "font_size": 24, "text": "Hi"}]})
         with self.assertRaises(InvalidArguments):
             chart_svg(CHART.replace("[2, 4, 3]", "[2, 3]"))
         outside = self.root.parent / "outside"
