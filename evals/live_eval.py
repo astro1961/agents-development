@@ -32,6 +32,7 @@ from agent.runtime import open_session, provider_for
 from agent.tasks import Tasks
 from agent.tools import ToolCall
 from evals.context_eval import report_context
+from evals.report_eval import run_report
 
 
 def make_minimal_pdf(text: str) -> bytes:
@@ -432,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         "--scenario",
         action="append",
         default=[],
-        help="запустить только указанный сценарий (можно повторять)",
+        help="название сценария (можно повторять). report и context запускаются отдельно",
     )
     parser.add_argument("--skip-web", action="store_true", help="пропустить веб-сценарий")
     parser.add_argument("--json", action="store_true", help="вывести отчёт в JSON")
@@ -481,6 +482,36 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 if remote is not None and hasattr(remote, "close"):
                     remote.close()
+
+    if "report" in args.scenario:
+        if args.scenario != ["report"] or not args.model:
+            parser.error("Для приёмки укажи --scenario report и --model отдельным запуском")
+        with logging_session(json_mode=args.json):
+            try:
+                profile = load_profile(model=args.model)
+                provider = provider_for(profile)
+            except (ProviderFailure, ValueError) as exc:
+                print(f"Не удалось выбрать модель: {exc}", file=sys.stderr)
+                return 2
+            try:
+                report = run_report(profile, provider)
+            finally:
+                if hasattr(provider, "close"):
+                    provider.close()
+        if args.json:
+            print(
+                json.dumps({"preset": profile.model_key, "passed": report.passed, **asdict(report)})
+            )
+        else:
+            missed = ", ".join(k for k, v in report.checks.items() if not v)
+            print(
+                "PASS" if report.passed else "FAIL",
+                profile.model_key,
+                report.status,
+                f"{report.duration_ms} мс",
+                missed,
+            )
+        return int(not report.passed)
 
     try:
         profile, provider = _select_model(args.model)
