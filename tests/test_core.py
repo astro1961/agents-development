@@ -399,3 +399,57 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(
             result, Result("ok", result.answer, 2, 1, result.duration_ms, finish_reason="stop")
         )
+
+    def test_duration_ms_excludes_user_approval_wait(self) -> None:
+        now = 100.0
+
+        def fake_monotonic() -> float:
+            return now
+
+        def slow_approve(_call: ToolCall) -> bool:
+            nonlocal now
+            now += 120.0
+            return True
+
+        tool = Tool(ToolSpec("write", "write", ("id",), mutating=True), lambda _a, _t: "ok")
+        profile = Profile(
+            "test",
+            frozenset({"write"}),
+            Limits(timeout_seconds=10),
+            confirm_tools=frozenset({"write"}),
+        )
+        session = Session(profile, Registry(tool))
+        with patch("agent.core.time.monotonic", side_effect=fake_monotonic):
+            res = run_task(
+                "запиши",
+                session,
+                Script(ToolCall("write", {"id": "1"}), Answer("Готово.")),
+                approve=slow_approve,
+            )
+        self.assertEqual(res.status, "ok")
+        self.assertLess(res.duration_ms, 5000)
+
+    def test_script_drift_retries_once_and_allows_legitimate_scripts(self) -> None:
+        # 1. Spontaneous CJK/Hangul/Arabic leak in Russian answer triggers a single retry.
+        model = Script(
+            Answer("Если понадобится 帮助 или 유출, напиши."), Answer("Напиши, если нужно.")
+        )
+        res = run_task("Как дела?", self.new_session(), model)
+        self.assertEqual((res.status, res.steps, res.answer), ("ok", 2, "Напиши, если нужно."))
+        self.assertTrue(model.requests[1].final_only)
+        self.assertIn("без посторонних алфавитов", model.requests[1].instructions)
+
+        # 2. If retry still leaks, fail-open gracefully instead of dropping the answer.
+        stubborn = Script(Answer("Слово 帮助"), Answer("Всё равно 帮助"))
+        res2 = run_task("Привет", self.new_session(), stubborn)
+        self.assertEqual((res2.status, res2.steps, res2.answer), ("ok", 2, "Всё равно 帮助"))
+
+        # 3. Explicit language request or matching script in question/tool output does NOT retry.
+        explicit = Script(Answer("Привет по-китайски: 你好"))
+        res3 = run_task("Как сказать привет по-китайски?", self.new_session(), explicit)
+        self.assertEqual((res3.status, res3.steps), ("ok", 1))
+
+        self.execute.return_value = "Город: 東京"
+        from_tool = Script(CALL, Answer("В файле указан город 東京."))
+        res4 = run_task("Прочитай город", self.new_session(), from_tool)
+        self.assertEqual((res4.status, res4.steps), ("ok", 2))

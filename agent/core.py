@@ -1,7 +1,8 @@
 """Simple bounded ReAct loop operating directly on Session.transcript (messages[])."""
 
+import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -67,6 +68,22 @@ class Execution:
 
 active: ContextVar[Execution] = ContextVar("active_task")
 _UNRESOLVED_HEADER = "\n\nНевыполненные изменения:\n"
+_STRAY_SCRIPTS = re.compile(r"[\u0600-\u06ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+_SCRIPT_REQUEST = re.compile(
+    r"(?i)(?:китайск|японск|корейск|арабск|иероглиф|кандзи|хангыль|"
+    r"chinese|japanese|korean|arabic|kanji|hanzi|hangul|cjk)"
+)
+
+
+def _has_stray_script(answer: str, question: str, context_texts: Sequence[str]) -> bool:
+    found = _STRAY_SCRIPTS.findall(answer)
+    if not found or _SCRIPT_REQUEST.search(question):
+        return False
+    allowed = set(_STRAY_SCRIPTS.findall(question))
+    for text in context_texts:
+        if text:
+            allowed.update(_STRAY_SCRIPTS.findall(text))
+    return any(ch not in allowed for ch in found)
 
 
 def _truncate_result(text: str, limit: int) -> str:
@@ -112,6 +129,8 @@ def run_task(
     final_only = False
     output_retried = False
     citation_retry = False
+    script_retried = False
+    approval_wait = 0.0
     consecutive_errors = 0
     step_reserved = False
     reserved_calls = 0
@@ -153,7 +172,7 @@ def run_task(
 
     def finish(status: str, answer: str | None = None) -> Result:
         remaining_labels = batch.close()
-        elapsed = int((time.monotonic() - started) * 1000)
+        elapsed = max(0, int((time.monotonic() - started - approval_wait) * 1000))
         usage: dict[str, int] = {}
         for item in responses:
             for key, count in item.usage.items():
@@ -204,7 +223,7 @@ def run_task(
         )
 
     def confirm(call: ToolCall) -> bool | Deny:
-        nonlocal deadline
+        nonlocal deadline, approval_wait
         if approve is None:
             return False
         remaining()
@@ -212,7 +231,9 @@ def run_task(
         try:
             return approve(call)
         finally:
-            deadline += time.monotonic() - wait_start
+            waited = max(0.0, time.monotonic() - wait_start)
+            approval_wait += waited
+            deadline += waited
 
     def execute_call(call: ToolCall, tool: Tool, *, direct: bool = False) -> tuple[str, bool]:
         nonlocal tool_calls, final_only, reserved_calls
@@ -424,6 +445,13 @@ def run_task(
             req = session.request(final_only=final_only)
             if citation_retry and session.web:
                 req = replace(req, instructions=req.instructions + "\n" + session.web.retry_hint())
+            if script_retried:
+                req = replace(
+                    req,
+                    instructions=req.instructions
+                    + "\nПерепиши ответ строго на языке вопроса пользователя, "
+                    "без посторонних алфавитов и иероглифов.",
+                )
             try:
                 fitted, ctx_chars = req.fit_context(limits.context_chars)
             except ProviderFailure as exc:
@@ -524,6 +552,23 @@ def run_task(
                         return finish("invalid_citations")
                     citation_retry = final_only = True
                     LOG.warning("citation_retry", extra=diagnostic)
+                    continue
+                if (
+                    not script_retried
+                    and steps < limits.max_steps
+                    and budget.has_step()
+                    and _has_stray_script(
+                        decision.text,
+                        text_q,
+                        [
+                            m.content
+                            for m in session.transcript.messages
+                            if m.role in {"user", "tool"}
+                        ],
+                    )
+                ):
+                    script_retried = final_only = True
+                    LOG.warning("script_drift_retry")
                     continue
                 return finish("ok", answer)
 
