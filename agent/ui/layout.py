@@ -843,7 +843,9 @@ class Cockpit(CockpitState):
 
         self.last_answer = safe(answer)
         render_markdown(
-            self.last_answer, width=max(16, self.width - self.panel_width), image_renderer=prepare
+            self.last_answer,
+            width=max(16, self.width - self.panel_width - 2),
+            image_renderer=prepare,
         )
         self.append(AssistantItem(self.last_answer, tuple(p for p in previews.values() if p)))
 
@@ -861,7 +863,9 @@ class Cockpit(CockpitState):
                 if not self.workspace or not raw_path:
                     self.notice("Укажите путь к изображению: /view путь/к/файлу.png")
                     return None
-                preview = self.images.prepare("", raw_path, self.width - self.panel_width)
+                preview = self.images.prepare(
+                    "", raw_path, max(16, self.width - self.panel_width - 2)
+                )
                 if preview is None:
                     self.notice("Файл не найден или не является PNG/JPEG/GIF/WEBP до 5 МБ.")
                     return None

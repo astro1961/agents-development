@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+from prompt_toolkit.utils import get_cwidth
 
 from .files import MAX_IMAGE_BYTES, Workspace
 from .observability import LOG, safe
@@ -142,8 +143,14 @@ def load_workspace_image(workspace: Workspace, raw_path: str) -> ImageMeta | Non
 def kitty_graphics_supported() -> bool:
     if theme.no_color():
         return False
+    # Nested terminal wrappers/multiplexers often inherit TERM_PROGRAM or KITTY_WINDOW_ID
+    # from the outer launcher without implementing Kitty Unicode placeholders.
+    if any(os.environ.get(var) for var in ("HC_TERMINAL_ID", "HERDR_ENV", "TMUX", "STY")):
+        return False
     term_prog = os.environ.get("TERM_PROGRAM", "").casefold()
     term = os.environ.get("TERM", "").casefold()
+    if term == "dumb":
+        return False
     if os.environ.get("KITTY_WINDOW_ID") or term in {"xterm-kitty", "xterm-ghostty"}:
         return True
     return term_prog in {"ghostty", "wezterm"}
@@ -202,7 +209,9 @@ def _kitty_placeholder_rows(img_id: int, cols: int, rows: int) -> list[list[tupl
     for r in range(rows):
         row_d = _DIACRITICS[r]
         cells = "".join(f"{_KITTY_PLACEHOLDER}{row_d}{_DIACRITICS[c]}" for c in range(cols))
-        out.append([("", "  "), (style, cells)])
+        # A trailing space overwrites the next screen cell so prompt_toolkit does not
+        # emit an orphaned copy of the final combining diacritic after the row.
+        out.append([("", "  "), (style, cells), ("", " ")])
     return out
 
 
@@ -273,7 +282,7 @@ class ImageRenderer:
             else (write_raw is not None and sys.stdout.isatty() and kitty_graphics_supported())
         )
         self._uploaded: dict[tuple[str, str, int, int], int] = {}
-        self._prepared: dict[str, tuple[ImageMeta, list[list[tuple[str, str]]] | None]] = {}
+        self._prepared: dict[str, tuple[ImageMeta, list[list[tuple[str, str]]] | None, int]] = {}
         self.revision = 0
         self._next_id = secrets.randbelow(0xFFFFFE) + 1
 
@@ -284,16 +293,27 @@ class ImageRenderer:
         meta = load_workspace_image(self.workspace, path)
         if not meta:
             return None
-        if meta.digest not in self._prepared:
+        cached = self._prepared.get(meta.digest)
+        needs_rerender = (
+            cached is not None
+            and cached[1] is not None
+            and not (self._kitty and meta.fmt == "png")
+            and cached[2] > width
+        )
+        if cached is None or needs_rerender:
             rows = None
+            symbol_width = 0
             if not theme.no_color() and not (self._kitty and meta.fmt == "png"):
                 rows = _render_chafa(meta.data, *_grid_size(meta, width))
                 if rows:
+                    symbol_width = max(sum(get_cwidth(t) for _, t in row) for row in rows)
                     LOG.info("image_rendered", extra={"rows": len(rows)})
-            if len(self._prepared) >= 6:
+            if cached is None and len(self._prepared) >= 6:
                 self._prepared.pop(next(iter(self._prepared)))
                 self.revision += 1
-            self._prepared[meta.digest] = (meta, rows)
+            elif needs_rerender:
+                self.revision += 1
+            self._prepared[meta.digest] = (meta, rows, symbol_width)
         return Preview(path, _caption(alt, meta), meta.digest)
 
     def render(self, alt: str, raw_path: str, width: int) -> list[list[tuple[str, str]]] | None:
@@ -305,7 +325,7 @@ class ImageRenderer:
         cached = self._prepared.get(preview.digest)
         if not cached or width < 16:
             return card
-        meta, symbols = cached
+        meta, symbols, symbol_width = cached
         cols, rows = _grid_size(meta, width)
         caption = [(_STYLE_CAPTION, f"  {preview.caption}")]
         if self._kitty and self._write_raw and meta.fmt == "png":
@@ -326,7 +346,7 @@ class ImageRenderer:
                 self._uploaded[key] = img_id
                 LOG.info("image_rendered", extra={"rows": rows})
             return [*_kitty_placeholder_rows(img_id, cols, rows), caption]
-        if symbols:
+        if symbols and symbol_width <= width:
             return [*symbols, caption]
         return card
 

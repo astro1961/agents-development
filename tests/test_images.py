@@ -10,7 +10,12 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent.files import Workspace
-from agent.images import ImageRenderer, load_workspace_image
+from agent.images import (
+    ImageRenderer,
+    _kitty_placeholder_rows,
+    kitty_graphics_supported,
+    load_workspace_image,
+)
 from agent.markdown import render_markdown
 
 
@@ -114,3 +119,86 @@ class ImageTests(unittest.TestCase):
                 self.assertGreaterEqual(len(rows), 4)
                 caption_text = "".join(v for _, v in rows[-1])
                 self.assertIn("🖼 Схема · chart.png", caption_text)
+
+    def test_kitty_detection_disables_nested_wrappers_and_dumb_term(self) -> None:
+        # Direct Kitty / Ghostty / WezTerm are supported.
+        for env in (
+            {"TERM": "xterm-ghostty", "TERM_PROGRAM": "ghostty"},
+            {"TERM": "xterm-kitty", "KITTY_WINDOW_ID": "1"},
+            {"TERM": "xterm-256color", "TERM_PROGRAM": "WezTerm"},
+        ):
+            with patch.dict(os.environ, env, clear=True):
+                self.assertTrue(kitty_graphics_supported(), env)
+
+        # Herdr, tmux, screen, dumb terminals, and NO_COLOR disable Kitty protocol
+        # even when TERM_PROGRAM or KITTY_WINDOW_ID is inherited from an outer shell.
+        for env in (
+            {"TERM": "xterm-256color", "TERM_PROGRAM": "ghostty", "HC_TERMINAL_ID": "t5x"},
+            {"TERM": "xterm-ghostty", "TERM_PROGRAM": "ghostty", "HERDR_ENV": "1"},
+            {"TERM": "xterm-256color", "TERM_PROGRAM": "ghostty", "TMUX": "/tmp/tmux-1000/default"},
+            {"TERM": "xterm-256color", "KITTY_WINDOW_ID": "1", "STY": "1234.pts"},
+            {"TERM": "dumb", "TERM_PROGRAM": "ghostty"},
+            {"TERM": "xterm-ghostty", "TERM_PROGRAM": "ghostty", "NO_COLOR": "1"},
+        ):
+            with patch.dict(os.environ, env, clear=True):
+                self.assertFalse(kitty_graphics_supported(), env)
+
+    def test_kitty_placeholder_rows_do_not_leak_trailing_diacritic_in_screen(self) -> None:
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.layout.containers import Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+        from prompt_toolkit.layout.screen import Screen, WritePosition
+
+        rows = _kitty_placeholder_rows(0x123456, 4, 2)
+        screen = Screen()
+        ft = FormattedText()
+        for idx, row in enumerate(rows):
+            if idx:
+                ft.append(("", "\n"))
+            ft.extend(row)
+        Window(FormattedTextControl(ft)).write_to_screen(
+            screen, MouseHandlers(), WritePosition(0, 0, 20, 4), "", False, None
+        )
+        for y in range(2):
+            for x in range(2, 6):
+                cell = screen.data_buffer[y][x].char
+                self.assertTrue(cell.startswith("\U0010eeee"))
+                self.assertEqual(len(cell), 3)
+            # Trailing cell after the placeholder row must be clean space, never a stray diacritic.
+            self.assertEqual(screen.data_buffer[y][6].char, " ")
+
+    def test_chafa_falls_back_to_card_when_narrowed_without_wrapping(self) -> None:
+        wide_rows = [[("", "  "), ("#58cfc0", "▄" * 58)] for _ in range(6)]
+        narrow_rows = [[("", "  "), ("#58cfc0", "▄" * 36)] for _ in range(4)]
+
+        with (
+            patch.dict(os.environ, {"NO_COLOR": ""}, clear=False),
+            patch("agent.images._render_chafa", side_effect=[wide_rows, narrow_rows]) as mock_chafa,
+        ):
+            renderer = ImageRenderer(self.ws, kitty=False)
+            prev = renderer.prepare("Схема", "chart.png", 80)
+            assert prev is not None
+            self.assertEqual(mock_chafa.call_count, 1)
+
+            # Fits at wide width (60 <= 80).
+            shown_wide = renderer.display(prev, 80)
+            self.assertEqual(len(shown_wide), 7)
+
+            # Narrower than cached chafa (60 > 46): falls back to 1-line card without I/O.
+            shown_narrow = renderer.display(prev, 46)
+            self.assertEqual(len(shown_narrow), 1)
+            self.assertIn("🖼 Схема · chart.png", shown_narrow[0][0][1])
+            self.assertEqual(mock_chafa.call_count, 1)
+
+            # Widening back restores the cached chafa preview without I/O.
+            self.assertEqual(len(renderer.display(prev, 80)), 7)
+            self.assertEqual(mock_chafa.call_count, 1)
+
+            # Explicit prepare() at narrower width re-renders and bumps revision.
+            rev_before = renderer.revision
+            prev2 = renderer.prepare("Схема", "chart.png", 46)
+            assert prev2 is not None
+            self.assertEqual(mock_chafa.call_count, 2)
+            self.assertGreater(renderer.revision, rev_before)
+            self.assertEqual(len(renderer.display(prev2, 46)), 5)
