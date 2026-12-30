@@ -72,7 +72,7 @@ COMMANDS = {
     "/profile": "текущий профиль и наборы инструментов",
     "/context": "история, объём памяти и инструменты",
     "/model": "показать или переключить модель (/model имя)",
-    "/think": "показать/скрыть рассуждения модели (/think on|off)",
+    "/think": "показать/скрыть мысли и шаги инструментов (/think on|off)",
     "/settings": "текущие сохранённые настройки чата",
     "/help": "справка",
     "/exit": "выход",
@@ -1003,18 +1003,18 @@ class _ChatApp:
         if not mode:
             state = "включены (on)" if self.view.show_thinking else "скрыты (off)"
             self._say(
-                f"Показ рассуждений в терминале: {state} "
+                f"Показ мыслей и шагов в терминале: {state} "
                 "(не влияет на генерацию модели). Переключить: /think on или /think off"
             )
         elif mode in {"on", "вкл", "1", "true"}:
             self.view.show_thinking = True
             self._persist_setting("show_thinking", True)
-            self._say("Показ рассуждений в терминале: включён.")
+            self._say("Показ мыслей и шагов в терминале: включён.")
         elif mode in {"off", "выкл", "0", "false"}:
             self.view.show_thinking = False
             self._persist_setting("show_thinking", False)
             self._say(
-                "Показ рассуждений в терминале: скрыт "
+                "Показ мыслей и шагов в терминале: скрыт "
                 "(расход токенов на рассуждения задаётся настройкой модели)."
             )
         else:

@@ -218,8 +218,8 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Тестовая задача", text)
         # Thoughts shown by default (turn 1), hidden after /think off (turn 2).
         self.assertEqual(text.count("· мысли: шаг 1"), 1)
-        self.assertIn("Показ рассуждений в терминале: включён", text)
-        self.assertIn("Показ рассуждений в терминале: скрыт", text)
+        self.assertIn("Показ мыслей и шагов в терминале: включён", text)
+        self.assertIn("Показ мыслей и шагов в терминале: скрыт", text)
         self.assertIn("ответ от qwen-flash", text)
         self.assertIn("Проверьте ключ модели", text)
         self.assertIn("Модель переключена: nvidia", text)

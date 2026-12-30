@@ -14,7 +14,7 @@ from agent.core import run_task
 from agent.providers import Answer, Decision, ModelResponse, Request
 from agent.runtime import open_session
 from agent.tools import ActionError, ToolCall
-from agent.ui.layout import _inspector
+from agent.ui.layout import _plan_rows
 from agent.ui.state import CockpitState
 
 
@@ -129,8 +129,8 @@ class PlanTests(unittest.TestCase):
             )
             state.show_tool(ToolCall("plan_update", {"steps": "..."}), 1.0, False)
             self.assertEqual(len(state.inspector.plan), 3)
-            rendered = "".join(
-                v for _, v, *_ in _inspector(state.inspector, width=32, height=34, touched=set())
+            rendered = "\n".join(
+                "".join(v for _, v, *_ in row) for row in _plan_rows(state.inspector.plan, width=48)
             )
             self.assertIn("ПЛАН РАБОТЫ  (1/3)", rendered)
             self.assertIn("✓ Собрать данные", rendered)

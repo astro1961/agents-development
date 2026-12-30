@@ -1,6 +1,5 @@
 """Complete only local commands and permitted Workspace metadata."""
 
-import re
 import time
 from collections.abc import Iterable, Mapping
 
@@ -11,7 +10,7 @@ from ..files import Workspace, normalize_rel
 from ..tools import RejectedArguments
 
 _SUBCOMMANDS = {
-    "/think": {"on": "показывать мысли", "off": "скрывать мысли"},
+    "/think": {"on": "показывать мысли и шаги", "off": "скрывать мысли и шаги"},
     "/tasks": {
         "overdue": "просрочены",
         "today": "сегодня",
@@ -37,33 +36,11 @@ _SUBCOMMANDS = {
 
 
 def _usable_path(path: str) -> bool:
-    """An inserted @path must resolve to the same workspace entry."""
+    """A completed path must resolve to the same workspace entry."""
     try:
         return "/".join(normalize_rel(path)) == path
     except RejectedArguments:
         return False
-
-
-def dir_entries(
-    workspace: Workspace | None, folder: str = "", *, limit: int = 80
-) -> list[tuple[str, bool]]:
-    """Return sorted direct children of a permitted Workspace directory (folders first)."""
-    if not workspace or folder.startswith(("/", "~")) or ".." in folder.split("/"):
-        return []
-    try:
-        parts = normalize_rel(folder, allow_root=True)
-        rows, _ = workspace.list_entries(
-            parts,
-            pattern="*",
-            max_entries=limit,
-            max_depth=0,
-            deadline=time.monotonic() + 0.15,
-        )
-    except (OSError, TimeoutError, RejectedArguments):
-        return []
-    items = [(path, is_dir) for path, is_dir, _ in rows if _usable_path(path)]
-    items.sort(key=lambda item: (not item[1], item[0].rsplit("/", 1)[-1].casefold(), item[0]))
-    return items
 
 
 def entries(
@@ -107,21 +84,22 @@ class SmithCompleter(Completer):
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterable[Completion]:
         before = document.current_line_before_cursor
-        match = re.search(r"@([^\s@]*)$", before)
-        if match:
-            prefix = match[1]
-            for path, folder, size in entries(self.workspace, prefix):
+        if not before.startswith("/"):
+            return
+        cmd, space, part = before.casefold().partition(" ")
+        if space and cmd not in self.commands:
+            return
+        if space and cmd == "/view":
+            raw_part = before.partition(" ")[2]
+            for path, folder, size in entries(self.workspace, raw_part):
                 value = path + ("/" if folder else "")
                 meta = (
                     "папка" if folder else f"{size / 1024:.1f} КБ" if size >= 1024 else f"{size} Б"
                 )
-                yield Completion(value, -len(prefix), display_meta=meta)
-        elif before.startswith("/"):
-            cmd, space, part = before.casefold().partition(" ")
-            if space and cmd not in self.commands:
-                return
-            values = self.subcommands.get(cmd, {}) if space else self.commands
-            prefix = part if space else cmd
-            for value, desc in values.items():
-                if value.startswith(prefix) and value != prefix:
-                    yield Completion(value, -len(prefix), display_meta=desc)
+                yield Completion(value, -len(raw_part), display_meta=meta)
+            return
+        values = self.subcommands.get(cmd, {}) if space else self.commands
+        prefix = part if space else cmd
+        for value, desc in values.items():
+            if value.startswith(prefix) and value != prefix:
+                yield Completion(value, -len(prefix), display_meta=desc)

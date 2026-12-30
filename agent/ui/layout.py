@@ -35,7 +35,7 @@ from prompt_toolkit.layout import (
 )
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.output import ColorDepth, Output
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Frame
@@ -221,11 +221,11 @@ def _render_item(state: CockpitState, item: Item, width: int) -> FormattedText:
         out.append(("class:meta", item.text))
     elif isinstance(item, ThinkingItem):
         mark = "▾" if state.show_thinking else "▸"
-        out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · Ctrl+O"))
+        out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · ^O"))
         if state.show_thinking:
             out.append(("class:meta italic", "\n" + item.text))
     elif isinstance(item, ToolGroupItem):
-        out.extend(_tool_group(item, width, state.show_steps))
+        out.extend(_tool_group(item, width, state.show_thinking))
     return out
 
 
@@ -267,7 +267,6 @@ class Viewport(UIControl):
         key = (
             width,
             state.show_thinking,
-            state.show_steps,
             state.images.revision,
             items,
             dialog,
@@ -275,7 +274,7 @@ class Viewport(UIControl):
             dialog.index if dialog else None,
         )
         if key != self._key:
-            if key[:4] != self._key[:4]:
+            if key[:3] != self._key[:3]:
                 self._rows.clear()
             self._lines = (
                 _wrap_modal_lines(dialog.preview(width), max(1, width))
@@ -310,169 +309,82 @@ class Viewport(UIControl):
             self.scroll(3)
 
 
-def _tree_budget(height: int) -> int:
-    task_rows = max(1, min(5, height - 22))
-    # Reserve headings, task rows and capability badges on short screens.
-    fixed = 11 + 4 * int(height >= 23) + 3 * int(height >= 32)
-    return max(1, min(10, height - fixed - task_rows))
+def _plan_rows(plan: tuple[tuple[str, str], ...], width: int) -> list[FormattedText]:
+    if not plan:
+        return []
+    done = sum(st == "done" for st, _ in plan)
+    rows: list[FormattedText] = [
+        FormattedText([("class:inspector.heading", f"ПЛАН РАБОТЫ  ({done}/{len(plan)})")])
+    ]
+    marks = {
+        "done": ("✓ ", "class:positive"),
+        "in_progress": ("● ", "class:accent"),
+        "pending": ("○ ", "class:inspector"),
+        "skipped": ("– ", "class:meta"),
+    }
+    for st, title in plan:
+        mark, style = marks.get(st, ("○ ", "class:inspector"))
+        rows.extend(_wrap_modal_lines(FormattedText([(style, " " + mark + title)]), max(12, width)))
+    return rows
 
 
-def _inspector(
+def _status_bar(
     snapshot: Inspector,
     width: int,
-    height: int,
-    touched: set[str],
     *,
-    expanded: set[str] | frozenset[str] = frozenset(),
-    selected: int | None = None,
-    offset: int = 0,
-    on_click: Callable[[str, bool, int], None] | None = None,
-    on_scroll: Callable[[int], None] | None = None,
+    left_text: str = "",
+    left_style: str = "class:meta",
 ) -> FormattedText:
-    out = FormattedText()
-    rule = "─" * width
-
-    def line(text: str = "", style: str = "") -> None:
-        if out:
-            out.append(("", "\n"))
-        out.append((style, theme.clip(text, width)))
-
-    def wrapped(text: str, style: str = "class:inspector", *, indent: int = 0) -> None:
-        wrapped_rows = _wrap_modal_lines(
-            FormattedText([(style, " " * indent + text)]), max(4, width)
-        )
-        for row in wrapped_rows:
-            if out:
-                out.append(("", "\n"))
-            out.extend(row)
-
-    def section(label: str, *, first: bool = False) -> None:
-        if height >= 32 and not first:
-            line()
-        if height >= 23:
-            line(rule, "class:rule")
-        wrapped(label, "class:inspector.heading")
-
-    line("ИНСПЕКТОР", "class:inspector.heading")
-    section("СЕССИЯ", first=True)
-    wrapped("Модель  " + snapshot.model)
+    """Single-line Hermes/DeepSeek-style bottom status bar: hints/activity left, telemetry right."""
     percent = int(snapshot.ratio * 100)
-    filled = min(10, percent // 10)
-    line(f"Запрос {percent:>3}% ", "class:meta")
-    out.extend(
-        [
-            ("class:warning" if percent >= 75 else "class:inspector.heading", "█" * filled),
-            ("class:rule", "░" * (10 - filled)),
-        ]
-    )
-    total = f"{snapshot.tokens:,}".replace(",", " ") if snapshot.tokens is not None else "—"
-    if snapshot.history_ratio is None:
-        line(f"Σ токенов {total}", "class:inspector")
-    else:
-        history = int(snapshot.history_ratio * 100)
-        line(
-            f"История {history}%  Σ {total}",
-            "class:warning" if history >= 75 else "class:inspector",
-        )
-    line("Режим   " + snapshot.mode, "class:inspector")
-    task_rows = max(1, min(5, height - 22))
-    budget = _tree_budget(height)
-    total_files = len(snapshot.files)
-    start = max(0, min(offset, max(0, total_files - budget)))
-    visible = snapshot.files[start : start + budget]
-    heading = "РАБОЧАЯ ПАПКА" + (f"  ({snapshot.root})" if snapshot.root else "")
-    if total_files > budget:
-        heading += f"  {start + 1}–{start + len(visible)}/{total_files}"
-    section(heading)
-    if not snapshot.files:
-        line("Пусто" if snapshot.root else "Отключено", "class:meta")
-    for rel_idx, (path, folder) in enumerate(visible):
-        idx = start + rel_idx
-        depth = path.count("/")
-        name = path.rsplit("/", 1)[-1]
-        marker = ("▾ " if path in expanded else "▸ ") if folder else "  "
-        raw = f"{'  ' * depth}{marker}{name}{'/' if folder else ''}"
-        is_touched = path in touched
-        is_selected = selected == idx
-        clipped = theme.clip(raw, max(4, width - 2)) if is_touched else theme.clip(raw, width)
-        pad = max(0, width - get_cwidth(clipped) - (2 if is_touched else 0)) if is_selected else 0
-        row_style = (
-            "class:inspector.tree.selected"
-            if is_selected
-            else "class:inspector.tree.touched"
-            if is_touched
-            else "class:inspector.tree.dir"
-            if folder
-            else "class:inspector.tree"
-        )
-        handler: Callable[[MouseEvent], None] | None = None
-        if on_click is not None or on_scroll is not None:
+    bar_len = 8 if width >= 88 else 6
+    filled = min(bar_len, percent * bar_len // 100)
+    req_warn = percent >= 75
+    history = int(snapshot.history_ratio * 100) if snapshot.history_ratio is not None else None
+    hist_warn = history is not None and history >= 75
+    right: list[tuple[str, str]] = [
+        ("class:warning" if req_warn else "class:meta", f"Запрос {percent}% "),
+        ("class:warning" if req_warn else "class:inspector.heading", "█" * filled),
+        ("class:rule", "░" * (bar_len - filled)),
+    ]
+    if history is not None:
+        right.append(("class:meta", " · "))
+        right.append(("class:warning" if hist_warn else "class:inspector", f"История {history}%"))
+    if req_warn or hist_warn:
+        right.append(("class:warning", " /compact"))
+    if snapshot.tokens is not None:
+        total = f"{snapshot.tokens:,}".replace(",", " ")
+        right.append(("class:meta", " · "))
+        right.append(("class:inspector", f"Σ {total}"))
+    right.append(("class:meta", " · "))
+    right.append(("class:warning" if snapshot.mode == "приватный" else "class:meta", snapshot.mode))
 
-            def _mouse(
-                event: MouseEvent,
-                *,
-                _path: str = path,
-                _folder: bool = folder,
-                _idx: int = idx,
-            ) -> None:
-                if (
-                    event.event_type == MouseEventType.MOUSE_UP
-                    and event.button == MouseButton.LEFT
-                    and on_click is not None
-                ):
-                    on_click(_path, _folder, _idx)
-                elif event.event_type == MouseEventType.SCROLL_UP and on_scroll is not None:
-                    on_scroll(-1)
-                elif event.event_type == MouseEventType.SCROLL_DOWN and on_scroll is not None:
-                    on_scroll(1)
+    inner = max(1, width - 2)
+    right_w = sum(get_cwidth(v) for _, v in right)
+    if right_w > inner:
+        hist_part = f" · Ист {history}%" if history is not None else ""
+        compact = f"Запрос {percent}%{hist_part} · {snapshot.mode}"
+        return FormattedText([("", " "), ("class:meta", theme.clip(compact, inner)), ("", " ")])
 
-            handler = _mouse
-        if out:
-            out.append(("", "\n"))
-        if handler is not None:
-            out.append((row_style, clipped, handler))
-            if is_touched:
-                out.append(
-                    (
-                        "class:inspector.tree.selected" if is_selected else "class:accent",
-                        " ●",
-                        handler,
-                    )
-                )
-            if pad:
-                out.append((row_style, " " * pad, handler))
+    avail = inner - right_w - 2
+    shown_left = ""
+    if avail >= 6:
+        if left_text:
+            shown_left = theme.clip(left_text, avail)
         else:
-            out.append((row_style, clipped))
-            if is_touched:
-                out.append(
-                    ("class:inspector.tree.selected" if is_selected else "class:accent", " ●")
-                )
-            if pad:
-                out.append((row_style, " " * pad))
-    if snapshot.plan:
-        done_steps = sum(st == "done" for st, _ in snapshot.plan)
-        section(f"ПЛАН РАБОТЫ  ({done_steps}/{len(snapshot.plan)})")
-        marks = {
-            "done": ("✓ ", "class:positive"),
-            "in_progress": ("● ", "class:accent"),
-            "pending": ("○ ", "class:inspector"),
-            "skipped": ("– ", "class:meta"),
-        }
-        for st, title in snapshot.plan:
-            mark, style = marks.get(st, ("○ ", "class:inspector"))
-            wrapped(mark + title, style)
-    section(f"ЗАДАЧИ  ({snapshot.count} открыто)")
-    if not snapshot.tasks:
-        line("Нет открытых задач", "class:meta")
-    for task in snapshot.tasks[:task_rows]:
-        high = "  [high" in task
-        label = task.replace("○ ", "[ ] ", 1).split("  [high", 1)[0]
-        wrapped(label + (" [high]" if high else ""))
-    section("ВОЗМОЖНОСТИ")
-    for i, name in enumerate(snapshot.capabilities):
-        out.extend(
-            [("class:positive", "\n● " if i % 2 == 0 else "  ● "), ("class:inspector", name)]
-        )
+            for candidate in ("/ команды · ^O мысли и шаги", "/ команды · ^O", "/ команды"):
+                if get_cwidth(candidate) <= avail:
+                    shown_left = candidate
+                    break
+
+    left_w = get_cwidth(shown_left)
+    gap = " " * max(1, inner - left_w - right_w)
+    out = FormattedText([("", " ")])
+    if shown_left:
+        out.append((left_style, shown_left))
+    out.append(("", gap))
+    out.extend(right)
+    out.append(("", " "))
     return out
 
 
@@ -540,7 +452,6 @@ class Cockpit(CockpitState):
             include_default_pygments_style=False,
             min_redraw_interval=0.03,
             refresh_interval=0.4,
-            before_render=self._sync_tree_viewport,
         )
 
         def _write_raw(seq: str) -> None:
@@ -558,110 +469,54 @@ class Cockpit(CockpitState):
     def width(self) -> int:
         return self.app.output.get_size().columns
 
-    @property
-    def panel_width(self) -> int:
-        return round(self.width * 0.28) if self.panel and self.width >= 96 else 0
-
     def _header(self) -> FormattedText:
-        width = self.width - self.panel_width - 3
+        width = max(12, self.width - 2)
         info = self.inspector
-        hint = "[Ctrl+B панель]" if self.width >= 96 else ""
         root = f"  ·  ~/{info.root}" if info.root else ""
-        body = theme.clip(f"Agent Smith  ·  {info.model}{root}", width - len(hint) - 3)
-        gap = " " * max(1, width - get_cwidth(body) - len(hint) - 2)
-        return FormattedText([("class:accent", "◆ "), ("bold", body), ("class:meta", gap + hint)])
+        body = theme.clip(f"Agent Smith  ·  {info.model}{root}", width - 2)
+        return FormattedText([("class:accent", "◆ "), ("bold", body)])
 
-    def _footer(self) -> str:
+    def _footer(self) -> FormattedText:
+        left_text = ""
+        left_style = "class:meta"
         if self.modal:
-            return " PgUp/PgDn прокрутка · Esc отмена"
-        if self.tree_focus and self.panel_width:
-            return " Дерево: ↑↓ выбор · →/Enter открыть или @путь · ← свернуть · Esc в чат"
-        if self.cancelled.is_set() and self.busy:
-            return " Отмена…  ·  ожидаю завершения текущего обращения"
-        if self.started:
-            queue = f"  ·  в очереди {len(self.pending)}" if self.pending else ""
-            return (
-                f" ◆ Модель · {time.monotonic() - self.started:.1f} с  ·  "
-                f"получено {self.stream_chars} симв.  ·  Ctrl+C отмена{queue}"
+            left_text = "PgUp/PgDn прокрутка · Esc отмена"
+        elif self.cancelled.is_set() and self.busy:
+            left_text = "Отмена… · ожидаю завершения"
+            left_style = "class:warning"
+        elif self.started:
+            queue = f" · в очереди {len(self.pending)}" if self.pending else ""
+            left_text = (
+                f"◆ Модель · {time.monotonic() - self.started:.1f} с · "
+                f"{self.stream_chars} симв.{queue}"
             )
-        if self.busy:
-            queue = f"  ·  в очереди {len(self.pending)}" if self.pending else ""
-            return " ◆ Выполняю…  ·  Ctrl+C отмена" + queue
-        if self.width < 96:
-            return " Enter отправить · Alt+Enter ↵ · / · @ · Ctrl+C×2 выход"
-        action = "скрыть" if self.panel_width else "показать"
-        if self.width < 125:
-            return (
-                " Enter отправить · Alt+Enter ↵ · / · @ · ^B панель · ^E файлы · ^O мысли · ^T шаги"
-            )
-        return (
-            " Enter отправить · Alt+Enter перенос · / команды · @ файлы · "
-            f"Ctrl+B {action} панель · Ctrl+E файлы · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
-        )
-
-    def _focus_tree(self, enabled: bool) -> None:
-        self.tree_focus = enabled
-        target = self.tree_window if enabled else self.editor
-        if self.app.layout.current_window is not target:
-            self.app.layout.focus(target)
-
-    def _sync_tree_viewport(self, app: Application[int]) -> None:
-        # The worker can dismiss the tree when opening a modal or changing sessions.
-        if not self.panel_width:
-            self._focus_tree(False)
-            return
-        if not self.tree_focus and app.layout.current_window is self.tree_window:
-            self._focus_tree(False)
-        page = _tree_budget(app.output.get_size().rows - 2)
-        if page != self._tree_page:
-            self._tree_page = page
-            self._sync_tree_cursor(page)
-
-    def _insert_at_path(self, path: str) -> None:
-        before = self.buffer.document.text_before_cursor
-        prefix = " " if before and not before[-1].isspace() else ""
-        self._focus_tree(False)
-        self.buffer.insert_text(f"{prefix}@{path} ")
-        self.invalidate()
-
-    def _on_tree_click(self, path: str, folder: bool, idx: int) -> None:
-        if self.modal or not self.panel_width:
-            return
-        # Mouse events can belong to the frame preceding a refresh.
-        files = self.inspector.files
-        if not (0 <= idx < len(files) and files[idx] == (path, folder)):
-            try:
-                idx = files.index((path, folder))
-            except ValueError:
-                return
-        self.tree_index = idx
-        if folder:
-            self.toggle_tree_dir(path, page=self._tree_page)
-        else:
-            self._insert_at_path(path)
+            left_style = "class:accent"
+        elif self.busy:
+            queue = f" · в очереди {len(self.pending)}" if self.pending else ""
+            left_text = "◆ Выполняю…" + queue
+            left_style = "class:accent"
+        return _status_bar(self.inspector, self.width, left_text=left_text, left_style=left_style)
 
     def _layout(self) -> HSplit:
         def rule() -> Window:
             return Window(height=1, char="─", style="class:rule")
 
-        def inspector() -> FormattedText:
-            height = self.app.output.get_size().rows - 2
-            return _inspector(
-                self.inspector,
-                self.panel_width - 3,
-                height,
-                self.touched,
-                expanded=self.expanded_dirs,
-                selected=self.tree_index if self.tree_focus else None,
-                offset=self.tree_offset,
-                on_click=self._on_tree_click,
-                on_scroll=None
-                if self.modal
-                else lambda delta: self.scroll_tree(delta, page=self._tree_page),
-            )
-
         def dock_width() -> int:
-            return max(20, self.width - self.panel_width - 2)
+            return max(20, self.width - 2)
+
+        def plan_rows() -> list[FormattedText]:
+            return _plan_rows(self.inspector.plan, dock_width())
+
+        def plan_content() -> FormattedText:
+            out = FormattedText()
+            for idx, row in enumerate(plan_rows()[:6]):
+                if idx:
+                    out.append(("", "\n"))
+                out.extend(row)
+            return out
+
+        def plan_height() -> int:
+            return max(1, min(6, len(plan_rows())))
 
         def preview_height() -> int:
             dialog = self.modal
@@ -688,6 +543,7 @@ class Cockpit(CockpitState):
             return VSplit([Window(width=1), window, Window(width=1)])
 
         active = Condition(lambda: self.modal is not None)
+        has_plan = Condition(lambda: bool(self.inspector.plan) and self.modal is None)
         has_call = Condition(lambda: bool(self.modal and self.modal.call))
         has_warning = Condition(lambda: bool(self.modal and self.modal.warning))
         prompt = Frame(
@@ -695,6 +551,16 @@ class Cockpit(CockpitState):
                 [Window(FormattedTextControl("❯ "), width=2, style="class:accent"), self.editor]
             ),
             style="class:input",
+        )
+        plan_dock = HSplit(
+            [
+                rule(),
+                Window(
+                    FormattedTextControl(plan_content),
+                    height=plan_height,
+                    always_hide_cursor=True,
+                ),
+            ]
         )
         dock = HSplit(
             [
@@ -748,43 +614,27 @@ class Cockpit(CockpitState):
                 Float(bottom=0, xcursor=True, attach_to_window=self.editor, content=menu),
             ],
         )
-        left = HSplit(
+        body = HSplit(
             [
                 Window(FormattedTextControl(self._header), height=1),
                 rule(),
                 transcript,
+                ConditionalContainer(plan_dock, has_plan),
                 ConditionalContainer(dock, active),
                 ConditionalContainer(prompt, ~active),
             ]
         )
-        self.tree_window = Window(
-            FormattedTextControl(inspector, focusable=True, show_cursor=False),
-            width=lambda: max(1, self.panel_width - 3),
-            always_hide_cursor=True,
-        )
-        right = ConditionalContainer(
-            VSplit(
-                [
-                    Window(width=1, char="│", style="class:rule"),
-                    Window(width=1),
-                    self.tree_window,
-                    Window(width=1),
-                ]
-            ),
-            Condition(lambda: bool(self.panel_width)),
-        )
-        center = VSplit([Window(width=1), left, Window(width=1), right])
+        center = VSplit([Window(width=1), body, Window(width=1)])
         return HSplit(
             [
                 center,
                 rule(),
-                Window(FormattedTextControl(self._footer), height=1, style="class:meta"),
+                Window(FormattedTextControl(self._footer), height=1),
             ]
         )
 
     def ask(self, dialog: Dialog) -> bool | Deny | str | None:
         self.check_cancel()
-        self.tree_focus = False
         self.preview.offset = 0
         self.modal = dialog
         self.invalidate()
@@ -851,7 +701,7 @@ class Cockpit(CockpitState):
         self.last_answer = safe(answer)
         render_markdown(
             self.last_answer,
-            width=max(16, self.width - self.panel_width - 2),
+            width=max(16, self.width - 2),
             image_renderer=prepare,
         )
         self.append(AssistantItem(self.last_answer, tuple(p for p in previews.values() if p)))
@@ -870,9 +720,7 @@ class Cockpit(CockpitState):
                 if not self.workspace or not raw_path:
                     self.notice("Укажите путь к изображению: /view путь/к/файлу.png")
                     return None
-                preview = self.images.prepare(
-                    "", raw_path, max(16, self.width - self.panel_width - 2)
-                )
+                preview = self.images.prepare("", raw_path, max(16, self.width - 2))
                 if preview is None:
                     self.notice("Файл не найден или не является PNG/JPEG/GIF/WEBP до 5 МБ.")
                     return None
@@ -992,7 +840,6 @@ class Cockpit(CockpitState):
     def _keys(self) -> KeyBindings:
         keys = KeyBindings()
         active = Condition(lambda: self.modal is not None)
-        tree_active = ~active & Condition(lambda: self.tree_focus and bool(self.panel_width))
 
         @keys.add("c-c")
         @keys.add("<sigint>")
@@ -1009,83 +856,9 @@ class Cockpit(CockpitState):
             target = self.preview if self.modal else self.feed
             target.scroll(target.page * (-1 if event.key_sequence[0].key == Keys.PageUp else 1))
 
-        @keys.add("c-b", filter=~active)
-        @keys.add("c-e", filter=~active)
         @keys.add("c-o", filter=~active)
-        @keys.add("c-t", filter=~active)
-        def toggle(event: KeyPressEvent) -> None:
-            key = event.key_sequence[0].key
-            if key == Keys.ControlB:
-                self.panel = not self.panel
-                if not self.panel:
-                    self._focus_tree(False)
-            elif key == Keys.ControlE:
-                if self.width < 96 or self.workspace is None:
-                    self.buffer.cursor_position += self.buffer.document.get_end_of_line_position()
-                    return
-                self.buffer.cancel_completion()
-                self.panel = True
-                self._focus_tree(not self.tree_focus)
-                if self.tree_focus:
-                    self._sync_tree_cursor(self._tree_page)
-            elif key == Keys.ControlO:
-                self.show_thinking = not self.show_thinking
-            else:
-                self.show_steps = not self.show_steps
-
-        @keys.add("up", filter=tree_active)
-        def tree_up(event: KeyPressEvent) -> None:
-            self.move_tree(-1, page=self._tree_page)
-
-        @keys.add("down", filter=tree_active)
-        def tree_down(event: KeyPressEvent) -> None:
-            self.move_tree(1, page=self._tree_page)
-
-        @keys.add("right", filter=tree_active)
-        def tree_right(event: KeyPressEvent) -> None:
-            files = self.inspector.files
-            if not files or not (0 <= self.tree_index < len(files)):
-                return
-            path, folder = files[self.tree_index]
-            if not folder:
-                return
-            if not self.expand_tree_dir(path, page=self._tree_page):
-                next_idx = self.tree_index + 1
-                if next_idx < len(files) and files[next_idx][0].startswith(path + "/"):
-                    self.move_tree(1, page=self._tree_page)
-
-        @keys.add("left", filter=tree_active)
-        def tree_left(event: KeyPressEvent) -> None:
-            files = self.inspector.files
-            if not files or not (0 <= self.tree_index < len(files)):
-                return
-            path, folder = files[self.tree_index]
-            if folder and self.collapse_tree_dir(path, page=self._tree_page):
-                return
-            parent, _, _ = path.rpartition("/")
-            if parent:
-                for idx, (candidate, _) in enumerate(files):
-                    if candidate == parent:
-                        self.tree_index = idx
-                        self._sync_tree_cursor(self._tree_page)
-                        self.invalidate()
-                        return
-
-        @keys.add("enter", filter=tree_active)
-        @keys.add(" ", filter=tree_active)
-        def tree_activate(event: KeyPressEvent) -> None:
-            files = self.inspector.files
-            if not files or not (0 <= self.tree_index < len(files)):
-                return
-            path, folder = files[self.tree_index]
-            if folder:
-                self.toggle_tree_dir(path, page=self._tree_page)
-            else:
-                self._insert_at_path(path)
-
-        @keys.add("escape", filter=tree_active, eager=True)
-        def tree_exit(event: KeyPressEvent) -> None:
-            self._focus_tree(False)
+        def toggle_thinking(event: KeyPressEvent) -> None:
+            self.show_thinking = not self.show_thinking
 
         @keys.add(Keys.Any, filter=active)
         @keys.add("enter", filter=active)
@@ -1107,20 +880,18 @@ class Cockpit(CockpitState):
             }
             self._choose(dialog, names.get(key, event.data or "unknown"))
 
-        @keys.add("escape", "enter", filter=~active & ~tree_active)
+        @keys.add("escape", "enter", filter=~active)
         def newline(event: KeyPressEvent) -> None:
             self.buffer.insert_text("\n")
 
-        @keys.add("escape", filter=~active & ~tree_active)
+        @keys.add("escape", filter=~active)
         def dismiss(event: KeyPressEvent) -> None:
             self.buffer.cancel_completion()
 
-        completing = (
-            ~active & ~tree_active & Condition(lambda: self.buffer.complete_state is not None)
-        )
+        completing = ~active & Condition(lambda: self.buffer.complete_state is not None)
 
         @keys.add("down", filter=completing)
-        @keys.add("tab", filter=~active & ~tree_active)
+        @keys.add("tab", filter=~active)
         def complete(event: KeyPressEvent) -> None:
             if self.buffer.complete_state:
                 self.buffer.complete_next()
@@ -1131,7 +902,7 @@ class Cockpit(CockpitState):
         def previous(event: KeyPressEvent) -> None:
             self.buffer.complete_previous()
 
-        @keys.add("enter", filter=~active & ~tree_active)
+        @keys.add("enter", filter=~active)
         def enter(event: KeyPressEvent) -> None:
             completion = self.buffer.complete_state
             if completion and completion.current_completion:

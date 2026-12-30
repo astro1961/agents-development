@@ -93,28 +93,30 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
                     self.fail(f"Unexpected exit: {self.running.result()}")
                 await asyncio.sleep(0.01)
 
-    async def test_responsive_panel_folds_no_color_scroll_and_multiline(self) -> None:
+    async def test_responsive_status_bar_unified_think_scroll_and_multiline(self) -> None:
         self.assertEqual(self.ui.app.color_depth, ColorDepth.DEPTH_1_BIT)
-        self.assertIn("ИНСПЕКТОР", self.screen())
-        for width, expected in ((60, 0), (95, 0), (96, 27), (100, 28), (140, 39)):
+        self.assertNotIn("ИНСПЕКТОР", self.screen())
+        self.assertNotIn("Ctrl+C", self.screen())
+        for width in (45, 60, 95, 140):
             self.term.width = width
             self.ui.invalidate()
-            await self.wait_for(lambda: ("ИНСПЕКТОР" in self.screen()) == bool(self.ui.panel_width))
-            self.assertEqual(self.ui.panel_width, expected)
+            await self.wait_for(lambda: "Запрос 0%" in self.screen() and "обычный" in self.screen())
+        self.assertIn("/ команды · ^O мысли и шаги", self.screen())
         self.ui.emit_reasoning("контроль мысли")
         self.ui.show_tool(ToolCall("calculate", {}), 27, False)
         await self.wait_for(
             lambda: "calculate" in self.screen() and "контроль мысли" in self.screen()
         )
-        self.pipe.send_text("\x02\x0f\x14")
+        # Single Ctrl+O hides both thoughts and tool step details.
+        self.pipe.send_text("\x0f")
         await self.wait_for(
-            lambda: all(
-                s not in self.screen() for s in ("ИНСПЕКТОР", "контроль мысли", "calculate")
-            )
+            lambda: "контроль мысли" not in self.screen() and "calculate" not in self.screen()
         )
         self.assertIn("Выполнено шагов", self.screen())
-        self.pipe.send_text("\x02\x0f\x14")
-        await self.wait_for(lambda: "ИНСПЕКТОР" in self.screen() and "calculate" in self.screen())
+        self.pipe.send_text("\x0f")
+        await self.wait_for(
+            lambda: "контроль мысли" in self.screen() and "calculate" in self.screen()
+        )
         self.ui.notice("\n".join(f"строка-{n}" for n in range(60)))
         await self.wait_for(lambda: "строка-59" in self.screen())
         self.pipe.send_text("\x1b[5~")
@@ -128,11 +130,15 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         data.mkdir()
         for name in (".env", ".env.test", "private.key", "file.PEM", "report.csv", "other.txt"):
             (data / name).write_text("test")
+        for ambiguous in (" notes.txt", "notes.txt ", "~notes.txt"):
+            (self.root / ambiguous).write_text("test")
         (self.root / "link").symlink_to(data)
         (data / "testlink").symlink_to(data / "report.csv")
         (data / "second").hardlink_to(data / "other.txt")
         completer = SmithCompleter(
-            {**COMMANDS, "/task": "задачи"}, self.ui.workspace, {"gemini": "Gemini"}
+            {**COMMANDS, "/task": "задачи", "/view": "изображение"},
+            self.ui.workspace,
+            {"gemini": "Gemini"},
         )
 
         def results(text: str) -> list[str]:
@@ -142,10 +148,16 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results("привет /mo"), [])
         self.assertEqual(results("/task do"), ["done"])
         self.assertEqual(results("/model g"), ["gemini"])
-        self.assertEqual(results("смотри @data/"), ["data/report.csv"])
+        # '@' is reserved for future subagents and must not autocomplete workspace files.
+        self.assertEqual(results("смотри @data/"), [])
+        self.assertEqual(results("@"), [])
+        # '/view ' completes only safe, unambiguous workspace entries.
+        self.assertEqual(results("/view data/"), ["data/report.csv"])
+        self.assertNotIn(" notes.txt", results("/view "))
+        self.assertNotIn("~notes.txt", results("/view "))
         for blocked in ("../", "/", "data/../", "data/.", "link/", "data/private.key"):
-            self.assertEqual(results("@" + blocked), [])
-        self.pipe.send_text("прочти @da")
+            self.assertEqual(results("/view " + blocked), [])
+        self.pipe.send_text("/view da")
         await self.wait_for(lambda: "data/report.csv" in self.screen() and "4 Б" in self.screen())
         self.pipe.send_text("\x15/mo")
         await self.wait_for(lambda: "/model" in self.screen())
@@ -259,9 +271,8 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             timer.cancel()
             await asyncio.gather(timer, return_exceptions=True)
 
-    async def test_worker_events_inspector_and_copy(self) -> None:
+    async def test_worker_events_status_bar_and_copy(self) -> None:
         (self.root / "seen.csv").write_text("x")
-        self.session.local("/task add отчёт !high")
         main_thread = threading.get_ident()
         identities: list[int] = []
         stats = Stats()
@@ -281,10 +292,8 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
 
         self.ui.handler = handler
         self.pipe.send_text("запуск\r")
-        await self.wait_for(lambda: "[high]" in self.screen() and "seen.csv ●" in self.screen())
+        await self.wait_for(lambda: "Σ 221" in self.screen() and "✓ file_read" in self.screen())
         self.assertNotEqual(identities, [main_thread])
-        self.assertIn("221", self.screen())
-        self.assertIn("✓ file_read", self.screen())
         self.assertIn("✗ task_list", self.screen())
         self.assertIn("18 ms", self.screen())
         self.assertIsInstance(self.ui.items[-1], AssistantItem)
@@ -341,7 +350,6 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("y")
         await self.wait_for(lambda: "1280×720" in self.screen() and not self.ui.busy)
         self.assertIn("тест 1.png", self.ui.last_answer)
-        self.assertIn("тест 1.png", self.ui.touched)
         self.assertEqual(model.complete.call_count, 2)
         self.assertNotIn("data:image", str(model.complete.call_args))
 
@@ -463,8 +471,8 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: "Разрешить веб-вызов?" in self.screen())
         screen = self.screen()
         self.assertIn("statistical", screen)
-        # Docked menu stays inside the chat pane above the input box so ИНСПЕКТОР remains visible.
-        self.assertIn("ИНСПЕКТОР", screen)
+        # Docked menu stays above the bottom status bar.
+        self.assertIn("Запрос 0%", screen)
         self.assertIn("❯ 1. Да, разрешить этот вызов", screen)
         self.assertIn("2. Разрешить веб на эту сессию", screen)
         self.assertIn("3. Нет, отклонить", screen)
@@ -483,32 +491,41 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result_box), 1)
         self.assertIsInstance(result_box[0], Deny)
 
-    def test_inspector_separates_request_history_and_cumulative_tokens(self) -> None:
-        from agent.ui.layout import _inspector
+    def test_status_bar_separates_request_history_and_cumulative_tokens(self) -> None:
+        from prompt_toolkit.utils import get_cwidth
+
+        from agent.ui.layout import _status_bar
         from agent.ui.state import Inspector
 
-        snap = Inspector("demo", "", "обычный", (), ratio=0.55, history_ratio=0.99, tokens=389692)
-        text = "".join(v for _, v, *_ in _inspector(snap, width=25, height=24, touched=set()))
-        self.assertIn("Запрос  55%", text)
+        snap = Inspector("demo", "", "приватный", ratio=0.55, history_ratio=0.99, tokens=389692)
+        fragments = _status_bar(snap, width=120)
+        text = "".join(v for _, v, *_ in fragments)
+        self.assertEqual(get_cwidth(text), 120)
+        self.assertIn("Запрос 55%", text)
         self.assertIn("История 99%", text)
+        self.assertIn("/compact", text)
         self.assertIn("Σ 389 692", text)
+        self.assertIn("приватный", text)
+        self.assertIn("/ команды · ^O мысли и шаги", text)
 
-    async def test_inspector_wraps_long_model_and_task_without_ellipsis(self) -> None:
-        from agent.ui.layout import _inspector
-        from agent.ui.state import Inspector
+        narrow = "".join(v for _, v, *_ in _status_bar(snap, width=42))
+        self.assertLessEqual(get_cwidth(narrow), 42)
+        self.assertIn("Запрос 55%", narrow)
 
-        snap = Inspector(
-            model="nvidia/nemotron-3.5-lightning-30b-a3b",
-            root="agents-development",
-            mode="обычный",
-            capabilities=("Файлы", "Таблицы", "Веб", "Память"),
-            tasks=("○ T1 Find statistical data on historical population trends",),
-            count=1,
+    async def test_plan_dock_appears_above_prompt_only_when_active(self) -> None:
+        from agent.capabilities import PlanCapability
+
+        self.assertNotIn("ПЛАН РАБОТЫ", self.screen())
+        cap = self.session.capabilities.get("plan")
+        assert isinstance(cap, PlanCapability)
+        cap.plan.tool_update({"steps": "[x] Шаг один\n[*] Шаг два\n[ ] Шаг три"}, 5.0)
+        self.ui.refresh()
+        await self.wait_for(
+            lambda: "ПЛАН РАБОТЫ  (1/3)" in self.screen() and "● Шаг два" in self.screen()
         )
-        rendered = "".join(v for _, v, *_ in _inspector(snap, width=28, height=34, touched=set()))
-        self.assertNotIn("…", rendered)
-        self.assertIn("g-30b-a3b", rendered)
-        self.assertIn("trends", rendered)
+        self.session.local("/plan clear")
+        self.ui.refresh()
+        await self.wait_for(lambda: "ПЛАН РАБОТЫ" not in self.screen())
 
     def test_wrap_modal_lines_respects_width_with_indent_and_drops_wrap_spaces(self) -> None:
         from prompt_toolkit.formatted_text import FormattedText
@@ -533,210 +550,3 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(get_cwidth(line), 16)
             self.assertTrue(line.startswith("  "))
             self.assertFalse(line.startswith("   "))
-
-    def test_inspector_headers_and_tree_layout_avoid_gaps_duplicates_and_wraps(self) -> None:
-        from prompt_toolkit.utils import get_cwidth
-
-        from agent.ui.layout import _inspector
-        from agent.ui.state import Inspector
-
-        long_name = "SheerID-Verification-Tool-Google-Gemini-Advanced-AI-"
-        snap = Inspector(
-            model="demo",
-            root="astro",
-            mode="обычный",
-            capabilities=("Файлы", "Таблицы", "Веб", "Память"),
-            files=(
-                ("Apps", True),
-                ("Apps/DrawMotion", True),
-                ("Apps/Pawnix", True),
-                (f"Apps/{long_name}", True),
-                ("Apps/Terrascope", True),
-                ("Apps/nuclei", True),
-                ("README.md", False),
-            ),
-            count=0,
-        )
-        fragments = _inspector(
-            snap,
-            width=28,
-            height=36,
-            touched={"README.md"},
-            expanded={"Apps"},
-        )
-        rendered = "".join(v for _, v, *_ in fragments)
-        lines = rendered.splitlines()
-
-        # Heading sits directly below its horizontal rule, never separated by an empty line.
-        for heading in ("СЕССИЯ", "РАБОЧАЯ ПАПКА  (astro)", "ЗАДАЧИ  (0 открыто)", "ВОЗМОЖНОСТИ"):
-            idx = lines.index(heading)
-            self.assertGreater(idx, 0)
-            self.assertTrue(lines[idx - 1].startswith("─"))
-
-        # Expanded parent appears once; long child stays on one clipped line without a lone arrow.
-        self.assertEqual(sum("Apps/" in row for row in lines), 1)
-        tree_rows = [row for row in lines if "▸" in row or "▾" in row or "README.md" in row]
-        self.assertEqual(len(tree_rows), 7)
-        for row in tree_rows:
-            self.assertLessEqual(get_cwidth(row), 28)
-            self.assertNotEqual(row.strip(), "▸")
-            self.assertNotEqual(row.strip(), "▾")
-        self.assertTrue(any("SheerID-" in row and "…" in row for row in tree_rows))
-        self.assertTrue(any("README.md ●" in row for row in tree_rows))
-
-        # Tree uses lighter dim token styles for directories and files.
-        styles = {style for style, text, *_ in fragments if "DrawMotion" in text or "Apps" in text}
-        self.assertIn("class:inspector.tree.dir", styles)
-
-    async def test_tree_keeps_draft_unchanged_until_file_activated(self) -> None:
-        (self.root / "file.txt").touch()
-        self.ui.refresh()
-        self.pipe.send_text("черновик\x05")
-        await self.wait_for(lambda: self.ui.tree_focus)
-        self.pipe.send_text("x\x7f\x15\x1b[200~вставка\x1b[201~м\x01\x1b")
-        await self.wait_for(lambda: not self.ui.tree_focus)
-        self.assertEqual(self.ui.buffer.text, "черновик")
-        self.assertEqual(self.lines, [])
-        self.pipe.send_text("\x05\r")
-        await self.wait_for(lambda: not self.ui.tree_focus and "file.txt" in self.ui.buffer.text)
-        self.assertEqual(self.ui.buffer.text, "черновик @file.txt ")
-
-    async def test_tree_wheel_keeps_enter_on_a_visible_file(self) -> None:
-        for i in range(24):
-            (self.root / f"report-{i:02}.txt").write_text("data")
-        self.ui.refresh()
-        self.pipe.send_text("\x05")
-        await self.wait_for(lambda: self.ui.tree_focus)
-        page = self.ui._tree_page
-        self.ui.scroll_tree(page, page=page)
-        self.assertEqual(self.ui.tree_offset, page)
-        self.assertGreaterEqual(self.ui.tree_index, page)
-        selected = self.ui.inspector.files[self.ui.tree_index][0]
-        self.pipe.send_text("\r")
-        await self.wait_for(lambda: not self.ui.tree_focus)
-        self.assertEqual(self.ui.buffer.text, f"@{selected} ")
-
-    async def test_tree_refresh_tracks_selected_path_across_insertions(self) -> None:
-        for filename in ("b.txt", "c.txt"):
-            (self.root / filename).touch()
-        self.ui.refresh()
-        self.pipe.send_text("\x05\x1b[B")
-        await self.wait_for(lambda: self.ui.tree_index == 1)
-        (self.root / "a.txt").touch()
-        self.ui.refresh()
-        self.pipe.send_text("\r")
-        await self.wait_for(lambda: not self.ui.tree_focus)
-        self.assertEqual(self.ui.buffer.text, "@c.txt ")
-
-    async def test_tree_never_lists_paths_that_resolve_to_a_different_file(self) -> None:
-        for filename in ("notes.txt", " notes.txt", "notes.txt ", "~notes.txt"):
-            (self.root / filename).touch()
-        self.ui.refresh()
-        self.assertEqual(self.ui.inspector.files, (("notes.txt", False),))
-        items = SmithCompleter({}, self.ui.workspace).get_completions(
-            Document("@"), CompleteEvent(completion_requested=True)
-        )
-        self.assertEqual([item.text for item in items], ["notes.txt"])
-
-    async def test_tree_focus_does_not_return_after_auto_hide(self) -> None:
-        (self.root / "a.txt").touch()
-        self.ui.refresh()
-        self.pipe.send_text("\x05")
-        await self.wait_for(lambda: self.ui.tree_focus)
-        self.term.width = 95
-        self.ui.invalidate()
-        await self.wait_for(lambda: "ИНСПЕКТОР" not in self.screen())
-        self.assertFalse(self.ui.tree_focus)
-        self.pipe.send_text("hell\x01\x05o")
-        await self.wait_for(lambda: self.ui.buffer.text == "hello")
-        self.term.width = 130
-        self.ui.invalidate()
-        await self.wait_for(lambda: "ИНСПЕКТОР" in self.screen())
-        self.pipe.send_text("\r")
-        await self.wait_for(lambda: self.lines == ["hello"])
-
-    async def test_tree_ignores_mouse_while_modal_and_stale_rows(self) -> None:
-        from agent.ui.modals import Dialog
-
-        (self.root / "notes.txt").touch()
-        self.ui.refresh()
-        self.ui.modal = Dialog("Подтвердить?")
-        try:
-            self.ui._on_tree_click("notes.txt", False, 0)
-            self.assertEqual(self.ui.buffer.text, "")
-        finally:
-            self.ui.modal = None
-        self.ui._on_tree_click("gone.txt", False, 0)
-        self.assertEqual(self.ui.buffer.text, "")
-
-    async def test_tree_refresh_skips_collapsed_subtree(self) -> None:
-        folder = self.root / "a" / "b"
-        folder.mkdir(parents=True)
-        (folder / "old.txt").touch()
-        self.ui.refresh()
-        self.ui.expand_tree_dir("a")
-        self.ui.expand_tree_dir("a/b")
-        self.ui.collapse_tree_dir("a")
-        (folder / "new.txt").touch()
-        from agent.ui.completer import dir_entries
-
-        with patch("agent.ui.state.dir_entries", wraps=dir_entries) as read:
-            self.ui.refresh()
-            self.assertEqual([c.args[1] for c in read.call_args_list], [""])
-        self.ui.expand_tree_dir("a")
-        self.assertIn(("a/b/new.txt", False), self.ui.inspector.files)
-
-    async def test_workspace_tree_interactive_keyboard_and_mouse(self) -> None:
-        from prompt_toolkit.data_structures import Point
-        from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
-
-        from agent.ui.layout import _inspector
-
-        apps = self.root / "Apps"
-        apps.mkdir()
-        (apps / "notes.md").write_text("hello")
-        (apps / "DrawMotion").mkdir()
-        (self.root / "top.txt").write_text("top")
-        self.ui.refresh()
-
-        # Initially collapsed: only root entries are shown.
-        self.assertEqual(self.ui.inspector.files, (("Apps", True), ("top.txt", False)))
-
-        # Ctrl+E enters tree focus; Right expands Apps/; Down selects DrawMotion, then notes.md.
-        self.pipe.send_text("\x05")
-        await self.wait_for(lambda: self.ui.tree_focus and "Дерево:" in self.screen())
-        self.pipe.send_text("\x1b[C")  # Right -> expand Apps/
-        await self.wait_for(lambda: "Apps" in self.ui.expanded_dirs)
-        self.assertEqual(
-            self.ui.inspector.files,
-            (
-                ("Apps", True),
-                ("Apps/DrawMotion", True),
-                ("Apps/notes.md", False),
-                ("top.txt", False),
-            ),
-        )
-        self.pipe.send_text("\x1b[B\x1b[B\r")  # Down, Down -> Apps/notes.md, Enter -> insert @path
-        await self.wait_for(
-            lambda: not self.ui.tree_focus and "@Apps/notes.md " in self.ui.buffer.text
-        )
-
-        # Mouse click on Apps/ collapses it; click on top.txt appends @top.txt.
-        fragments = _inspector(
-            self.ui.inspector,
-            width=30,
-            height=34,
-            touched=self.ui.touched,
-            expanded=self.ui.expanded_dirs,
-            on_click=self.ui._on_tree_click,
-            on_scroll=lambda d: self.ui.scroll_tree(d, page=self.ui._tree_page),
-        )
-        apps_handler = next(frag[2] for frag in fragments if len(frag) == 3 and "Apps/" in frag[1])
-        click = MouseEvent(Point(0, 0), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
-        apps_handler(click)
-        self.assertNotIn("Apps", self.ui.expanded_dirs)
-        self.assertEqual(self.ui.inspector.files, (("Apps", True), ("top.txt", False)))
-
-        top_handler = next(frag[2] for frag in fragments if len(frag) == 3 and "top.txt" in frag[1])
-        top_handler(click)
-        self.assertIn("@top.txt ", self.ui.buffer.text)
