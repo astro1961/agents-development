@@ -578,6 +578,91 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         styles = {style for style, text, *_ in fragments if "DrawMotion" in text or "Apps" in text}
         self.assertIn("class:inspector.tree.dir", styles)
 
+    async def test_tree_wheel_keeps_enter_on_a_visible_file(self) -> None:
+        for i in range(24):
+            (self.root / f"report-{i:02}.txt").write_text("data")
+        self.ui.refresh()
+        self.pipe.send_text("\x05")
+        await self.wait_for(lambda: self.ui.tree_focus)
+        page = self.ui._tree_page
+        self.ui.scroll_tree(page, page=page)
+        self.assertEqual(self.ui.tree_offset, page)
+        self.assertGreaterEqual(self.ui.tree_index, page)
+        selected = self.ui.inspector.files[self.ui.tree_index][0]
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: not self.ui.tree_focus)
+        self.assertEqual(self.ui.buffer.text, f"@{selected} ")
+
+    async def test_tree_refresh_tracks_selected_path_across_insertions(self) -> None:
+        for filename in ("b.txt", "c.txt"):
+            (self.root / filename).touch()
+        self.ui.refresh()
+        self.pipe.send_text("\x05\x1b[B")
+        await self.wait_for(lambda: self.ui.tree_index == 1)
+        (self.root / "a.txt").touch()
+        self.ui.refresh()
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: not self.ui.tree_focus)
+        self.assertEqual(self.ui.buffer.text, "@c.txt ")
+
+    async def test_tree_never_lists_paths_that_resolve_to_a_different_file(self) -> None:
+        for filename in ("notes.txt", " notes.txt", "notes.txt ", "~notes.txt"):
+            (self.root / filename).touch()
+        self.ui.refresh()
+        self.assertEqual(self.ui.inspector.files, (("notes.txt", False),))
+        items = SmithCompleter({}, self.ui.workspace).get_completions(
+            Document("@"), CompleteEvent(completion_requested=True)
+        )
+        self.assertEqual([item.text for item in items], ["notes.txt"])
+
+    async def test_tree_focus_does_not_return_after_auto_hide(self) -> None:
+        (self.root / "a.txt").touch()
+        self.ui.refresh()
+        self.pipe.send_text("\x05")
+        await self.wait_for(lambda: self.ui.tree_focus)
+        self.term.width = 95
+        self.ui.invalidate()
+        await self.wait_for(lambda: "ИНСПЕКТОР" not in self.screen())
+        self.assertFalse(self.ui.tree_focus)
+        self.pipe.send_text("hell\x01\x05o")
+        await self.wait_for(lambda: self.ui.buffer.text == "hello")
+        self.term.width = 130
+        self.ui.invalidate()
+        await self.wait_for(lambda: "ИНСПЕКТОР" in self.screen())
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: self.lines == ["hello"])
+
+    async def test_tree_ignores_mouse_while_modal_and_stale_rows(self) -> None:
+        from agent.ui.modals import Dialog
+
+        (self.root / "notes.txt").touch()
+        self.ui.refresh()
+        self.ui.modal = Dialog("Подтвердить?")
+        try:
+            self.ui._on_tree_click("notes.txt", False, 0)
+            self.assertEqual(self.ui.buffer.text, "")
+        finally:
+            self.ui.modal = None
+        self.ui._on_tree_click("gone.txt", False, 0)
+        self.assertEqual(self.ui.buffer.text, "")
+
+    async def test_tree_refresh_skips_collapsed_subtree(self) -> None:
+        folder = self.root / "a" / "b"
+        folder.mkdir(parents=True)
+        (folder / "old.txt").touch()
+        self.ui.refresh()
+        self.ui.expand_tree_dir("a")
+        self.ui.expand_tree_dir("a/b")
+        self.ui.collapse_tree_dir("a")
+        (folder / "new.txt").touch()
+        from agent.ui.completer import dir_entries
+
+        with patch("agent.ui.state.dir_entries", wraps=dir_entries) as read:
+            self.ui.refresh()
+            self.assertEqual([c.args[1] for c in read.call_args_list], [""])
+        self.ui.expand_tree_dir("a")
+        self.assertIn(("a/b/new.txt", False), self.ui.inspector.files)
+
     async def test_workspace_tree_interactive_keyboard_and_mouse(self) -> None:
         from prompt_toolkit.data_structures import Point
         from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType

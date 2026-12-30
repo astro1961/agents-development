@@ -1,6 +1,6 @@
 # Smith · передача работы
 
-**Ветка** `v2` · 30 декабря 2026 · код `7048364`. Сверь `git status -sb` и `git log -3 --oneline`. Правила в [AGENTS.md](../AGENTS.md).
+**Ветка** `v2` · 30 декабря 2026 · сверка после `f8add98`. Сверь `git status -sb` и `git log -3 --oneline`. Правила в [AGENTS.md](../AGENTS.md).
 
 ## Состояние
 

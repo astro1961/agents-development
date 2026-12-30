@@ -36,6 +36,14 @@ _SUBCOMMANDS = {
 }
 
 
+def _usable_path(path: str) -> bool:
+    """An inserted @path must resolve to the same workspace entry."""
+    try:
+        return "/".join(normalize_rel(path)) == path
+    except RejectedArguments:
+        return False
+
+
 def dir_entries(
     workspace: Workspace | None, folder: str = "", *, limit: int = 80
 ) -> list[tuple[str, bool]]:
@@ -53,11 +61,7 @@ def dir_entries(
         )
     except (OSError, TimeoutError, RejectedArguments):
         return []
-    items = [
-        (path, is_dir)
-        for path, is_dir, _ in rows
-        if path.isprintable() and "\\" not in path and ":" not in path
-    ]
+    items = [(path, is_dir) for path, is_dir, _ in rows if _usable_path(path)]
     items.sort(key=lambda item: (not item[1], item[0].rsplit("/", 1)[-1].casefold(), item[0]))
     return items
 
@@ -82,10 +86,7 @@ def entries(
         return [
             (path, folder, size)
             for path, folder, size in rows
-            if path.isprintable()
-            and "\\" not in path
-            and ":" not in path
-            and path.casefold().startswith(prefix.casefold())
+            if _usable_path(path) and path.casefold().startswith(prefix.casefold())
         ]
     except (OSError, TimeoutError, RejectedArguments):
         return []

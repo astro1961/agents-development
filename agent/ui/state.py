@@ -127,27 +127,27 @@ class CockpitState:
         root = safe(self.workspace.root.name) if self.workspace else ""
         return Inspector(model, root, mode, names)
 
-    def _load_tree_dir(self, folder: str = "") -> tuple[tuple[str, bool], ...]:
-        children = tuple(dir_entries(self.workspace, folder))
-        self._tree_cache[folder] = children
-        return children
-
-    def _build_tree_rows(self) -> tuple[tuple[str, bool], ...]:
+    def _build_tree_rows(self, *, refresh: bool = False) -> tuple[tuple[str, bool], ...]:
         if not self.workspace:
             return ()
+        # Only walk visible branches. Dropping hidden cache entries forces a fresh
+        # read when a collapsed parent with expanded children is opened again.
+        cached = {} if refresh else self._tree_cache
+        visible: dict[str, tuple[tuple[str, bool], ...]] = {}
         rows: list[tuple[str, bool]] = []
-        seen: set[str] = set()
 
         def walk(folder: str) -> None:
-            for path, is_dir in self._tree_cache.get(folder, ()):
-                if path in seen:
-                    continue
-                seen.add(path)
+            children = cached.get(folder)
+            if children is None:
+                children = tuple(dir_entries(self.workspace, folder))
+            visible[folder] = children
+            for path, is_dir in children:
                 rows.append((path, is_dir))
-                if is_dir and path in self.expanded_dirs:
+                if is_dir and path in self.expanded_dirs and path not in visible:
                     walk(path)
 
         walk("")
+        self._tree_cache = visible
         return tuple(rows)
 
     def _sync_tree_cursor(self, page: int = 10) -> None:
@@ -172,10 +172,9 @@ class CockpitState:
 
     def toggle_tree_dir(self, path: str, *, page: int = 10) -> None:
         if path in self.expanded_dirs:
-            self.expanded_dirs.discard(path)
+            self.expanded_dirs.remove(path)
         else:
             self.expanded_dirs.add(path)
-            self._load_tree_dir(path)
         self.inspector = replace(self.inspector, files=self._build_tree_rows())
         self._sync_tree_cursor(page)
         self.invalidate()
@@ -183,20 +182,13 @@ class CockpitState:
     def expand_tree_dir(self, path: str, *, page: int = 10) -> bool:
         if path in self.expanded_dirs:
             return False
-        self.expanded_dirs.add(path)
-        self._load_tree_dir(path)
-        self.inspector = replace(self.inspector, files=self._build_tree_rows())
-        self._sync_tree_cursor(page)
-        self.invalidate()
+        self.toggle_tree_dir(path, page=page)
         return True
 
     def collapse_tree_dir(self, path: str, *, page: int = 10) -> bool:
         if path not in self.expanded_dirs:
             return False
-        self.expanded_dirs.discard(path)
-        self.inspector = replace(self.inspector, files=self._build_tree_rows())
-        self._sync_tree_cursor(page)
-        self.invalidate()
+        self.toggle_tree_dir(path, page=page)
         return True
 
     def scroll_tree(self, delta: int, *, page: int = 10) -> None:
@@ -205,6 +197,8 @@ class CockpitState:
         updated = max(0, min(self.tree_offset + delta, max_offset))
         if updated != self.tree_offset:
             self.tree_offset = updated
+            # Enter must act on a visible row, even after scrolling with the mouse.
+            self.tree_index = max(updated, min(self.tree_index, updated + max(1, page) - 1))
             self.invalidate()
 
     def move_tree(self, delta: int, *, page: int = 10) -> None:
@@ -217,12 +211,6 @@ class CockpitState:
 
     def refresh(self) -> None:
         snapshot = self._snapshot()
-        self._tree_cache.clear()
-        if self.workspace:
-            self._load_tree_dir("")
-            for folder in sorted(self.expanded_dirs):
-                self._load_tree_dir(folder)
-        files = self._build_tree_rows()
         tasks = self.session.capabilities.get("tasks")
         if isinstance(tasks, TasksCapability):
             try:
@@ -235,10 +223,15 @@ class CockpitState:
         plan_cap = self.session.capabilities.get("plan")
         if isinstance(plan_cap, PlanCapability):
             snapshot = replace(snapshot, plan=plan_cap.plan.items())
+        files = self._build_tree_rows(refresh=True)
+        preferred = self._recent
+        previous = self.inspector.files
+        if self.tree_focus and 0 <= self.tree_index < len(previous):
+            preferred = previous[self.tree_index][0]
         self.inspector = replace(snapshot, files=files)
-        if self._recent and not self.tree_focus:
+        if preferred:
             for idx, (path, _) in enumerate(files):
-                if path == self._recent:
+                if path == preferred:
                     self.tree_index = idx
                     break
         self._sync_tree_cursor(self._tree_page)

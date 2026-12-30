@@ -35,7 +35,7 @@ from prompt_toolkit.layout import (
 )
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import ColorDepth, Output
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Frame
@@ -408,7 +408,11 @@ def _inspector(
                 _folder: bool = folder,
                 _idx: int = idx,
             ) -> None:
-                if event.event_type == MouseEventType.MOUSE_UP and on_click is not None:
+                if (
+                    event.event_type == MouseEventType.MOUSE_UP
+                    and event.button == MouseButton.LEFT
+                    and on_click is not None
+                ):
                     on_click(_path, _folder, _idx)
                 elif event.event_type == MouseEventType.SCROLL_UP and on_scroll is not None:
                     on_scroll(-1)
@@ -529,6 +533,7 @@ class Cockpit(CockpitState):
             include_default_pygments_style=False,
             min_redraw_interval=0.03,
             refresh_interval=0.4,
+            before_render=self._sync_tree_viewport,
         )
 
         def _write_raw(seq: str) -> None:
@@ -587,6 +592,15 @@ class Cockpit(CockpitState):
             f"Ctrl+B {action} панель · Ctrl+E файлы · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
         )
 
+    def _sync_tree_viewport(self, app: Application[int]) -> None:
+        if not self.panel_width:
+            self.tree_focus = False
+            return
+        page = _tree_budget(app.output.get_size().rows - 2)
+        if page != self._tree_page:
+            self._tree_page = page
+            self._sync_tree_cursor(page)
+
     def _insert_at_path(self, path: str) -> None:
         before = self.buffer.document.text_before_cursor
         prefix = " " if before and not before[-1].isspace() else ""
@@ -595,6 +609,15 @@ class Cockpit(CockpitState):
         self.invalidate()
 
     def _on_tree_click(self, path: str, folder: bool, idx: int) -> None:
+        if self.modal or not self.panel_width:
+            return
+        # Mouse events can belong to the frame preceding a refresh.
+        files = self.inspector.files
+        if not (0 <= idx < len(files) and files[idx] == (path, folder)):
+            try:
+                idx = files.index((path, folder))
+            except ValueError:
+                return
         self.tree_index = idx
         if folder:
             self.toggle_tree_dir(path, page=self._tree_page)
@@ -607,7 +630,6 @@ class Cockpit(CockpitState):
 
         def inspector() -> FormattedText:
             height = self.app.output.get_size().rows - 2
-            self._tree_page = _tree_budget(height)
             return _inspector(
                 self.inspector,
                 self.panel_width - 3,
@@ -617,7 +639,9 @@ class Cockpit(CockpitState):
                 selected=self.tree_index if self.tree_focus else None,
                 offset=self.tree_offset,
                 on_click=self._on_tree_click,
-                on_scroll=lambda delta: self.scroll_tree(delta, page=self._tree_page),
+                on_scroll=None
+                if self.modal
+                else lambda delta: self.scroll_tree(delta, page=self._tree_page),
             )
 
         def dock_width() -> int:
@@ -973,8 +997,10 @@ class Cockpit(CockpitState):
                 if not self.panel:
                     self.tree_focus = False
             elif key == Keys.ControlE:
-                if self.width < 96:
+                if self.width < 96 or self.workspace is None:
+                    self.buffer.cursor_position += self.buffer.document.get_end_of_line_position()
                     return
+                self.buffer.cancel_completion()
                 if not self.panel:
                     self.panel = True
                     self.tree_focus = True
