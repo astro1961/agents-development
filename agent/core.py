@@ -73,17 +73,38 @@ _SCRIPT_REQUEST = re.compile(
     r"(?i)(?:китайск|японск|корейск|арабск|иероглиф|кандзи|хангыль|"
     r"chinese|japanese|korean|arabic|kanji|hanzi|hangul|cjk)"
 )
+_CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+_LATIN = re.compile(r"[A-Za-z]")
+_ENGLISH_REQUEST = re.compile(
+    r"(?i)(?:английск|по-английски|на\s+английском|латиниц|english|translate|перевед)"
+)
+_FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE = re.compile(r"`[^`\n]+`")
+_URL_TEXT = re.compile(r"https?://\S+")
 
 
-def _has_stray_script(answer: str, question: str, context_texts: Sequence[str]) -> bool:
+def _has_language_drift(answer: str, question: str, context_texts: Sequence[str]) -> bool:
     found = _STRAY_SCRIPTS.findall(answer)
-    if not found or _SCRIPT_REQUEST.search(question):
-        return False
-    allowed = set(_STRAY_SCRIPTS.findall(question))
-    for text in context_texts:
-        if text:
-            allowed.update(_STRAY_SCRIPTS.findall(text))
-    return any(ch not in allowed for ch in found)
+    if found and not _SCRIPT_REQUEST.search(question):
+        allowed = set(_STRAY_SCRIPTS.findall(question))
+        for text in context_texts:
+            if text:
+                allowed.update(_STRAY_SCRIPTS.findall(text))
+        if any(ch not in allowed for ch in found):
+            return True
+    # Catch full drift from a Russian question into an English-only answer (e.g. after English web).
+    stripped = answer.lstrip()
+    if (
+        len(_CYRILLIC.findall(question)) >= 8
+        and not _ENGLISH_REQUEST.search(question)
+        and not stripped.startswith(("{", "["))
+    ):
+        prose = _URL_TEXT.sub(" ", _INLINE_CODE.sub(" ", _FENCED_CODE.sub(" ", answer)))
+        cyr = len(_CYRILLIC.findall(prose))
+        lat = len(_LATIN.findall(prose))
+        if cyr + lat >= 120 and cyr / (cyr + lat) < 0.15:
+            return True
+    return False
 
 
 def _truncate_result(text: str, limit: int) -> str:
@@ -450,7 +471,7 @@ def run_task(
                     req,
                     instructions=req.instructions
                     + "\nПерепиши ответ строго на языке вопроса пользователя, "
-                    "без посторонних алфавитов и иероглифов.",
+                    "без смены языка и посторонних алфавитов.",
                 )
             try:
                 fitted, ctx_chars = req.fit_context(limits.context_chars)
@@ -557,7 +578,7 @@ def run_task(
                     not script_retried
                     and steps < limits.max_steps
                     and budget.has_step()
-                    and _has_stray_script(
+                    and _has_language_drift(
                         decision.text,
                         text_q,
                         [

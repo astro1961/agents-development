@@ -468,3 +468,27 @@ class ModelTests(unittest.TestCase):
         result = run_task("q", self.session, llm)
         self.assertEqual(result.usage, {"prompt_tokens": 14, "completion_tokens": 7})
         self.assertEqual((result.finish_reason, result.reasoning_chars), ("stop", 26))
+
+    def test_cloud_headers_timeout_is_capped_and_retries_once_on_fresh_connection(self) -> None:
+        from agent.llm import _CLOUD_HEADERS_TIMEOUT
+
+        with patch("agent.llm.HTTPSConnection") as http:
+            first_conn = Mock()
+            first_conn.getresponse.side_effect = TimeoutError("stalled edge")
+            second_conn = Mock()
+            ok_reply = second_conn.getresponse.return_value
+            ok_reply.status = 200
+            ok_reply.read.return_value = response("stop", content="Готово")
+            http.side_effect = [first_conn, second_conn]
+
+            profile = replace(
+                self.profile, limits=replace(self.profile.limits, timeout_seconds=240)
+            )
+            with open_session(profile) as session:
+                res = run_task("привет", session, NVIDIAProvider("synthetic"))
+
+        self.assertEqual((res.status, res.answer), ("ok", "Готово"))
+        self.assertEqual(http.call_count, 2)
+        for call in http.call_args_list:
+            self.assertLessEqual(call.kwargs["timeout"], _CLOUD_HEADERS_TIMEOUT)
+        first_conn.close.assert_called()

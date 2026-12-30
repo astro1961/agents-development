@@ -567,6 +567,7 @@ def read_stream(
 _MAX_RETRIES = 2
 _RETRY_DELAYS = (0.4, 1.2)
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503})
+_CLOUD_HEADERS_TIMEOUT = 45.0
 
 
 def _retry_delay(response: HTTPResponse, attempt: int) -> float:
@@ -680,7 +681,12 @@ class OpenAICompatibleProvider:
             if cancel:
                 # HTTPConnection may detach the socket after reading Connection: close.
                 cancel.track(connection.sock)
-            _set_timeout(connection.sock, deadline)
+            headers_deadline = (
+                deadline
+                if self.ollama
+                else min(deadline, time.monotonic() + _CLOUD_HEADERS_TIMEOUT)
+            )
+            _set_timeout(connection.sock, headers_deadline)
             return connection.getresponse()
 
         LOG.info("model_request")
@@ -689,6 +695,7 @@ class OpenAICompatibleProvider:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
+                conn_timeout = remaining if self.ollama else min(remaining, _CLOUD_HEADERS_TIMEOUT)
                 status = 0
                 info.stage = "send"
                 cached: HTTPConnection | None = (
@@ -704,13 +711,13 @@ class OpenAICompatibleProvider:
                     assert cached is not None
                     self._local.conn = None
                     conn = cached
-                    conn.timeout = remaining
-                    _set_timeout(conn.sock, deadline)
+                    conn.timeout = conn_timeout
+                    _set_timeout(conn.sock, min(deadline, time.monotonic() + conn_timeout))
                 else:
                     if cached is not None:
                         self._local.conn = None
                         cached.close()
-                    conn = transport(self.url.netloc, timeout=remaining)
+                    conn = transport(self.url.netloc, timeout=conn_timeout)
                 keep_alive = False
                 try:
                     try:
@@ -727,11 +734,24 @@ class OpenAICompatibleProvider:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError from None
+                        conn_timeout = (
+                            remaining if self.ollama else min(remaining, _CLOUD_HEADERS_TIMEOUT)
+                        )
                         info.stage = "send"
-                        conn = transport(self.url.netloc, timeout=remaining)
+                        conn = transport(self.url.netloc, timeout=conn_timeout)
                         response = send(conn)
+                    except TimeoutError:
+                        if (
+                            not self.ollama
+                            and (reused or (info.stage == "headers" and attempt == 0))
+                            and deadline - time.monotonic() > 5.0
+                        ):
+                            LOG.warning("model_retry", extra={"status": 0})
+                            continue
+                        raise
                     status = response.status
                     info.stage = "http"
+                    _set_timeout(conn.sock, deadline)
                     if status in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
                         delay = _retry_delay(response, attempt)
                         if deadline - time.monotonic() > delay + 0.5:

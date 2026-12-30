@@ -437,7 +437,7 @@ class EngineTests(unittest.TestCase):
         res = run_task("Как дела?", self.new_session(), model)
         self.assertEqual((res.status, res.steps, res.answer), ("ok", 2, "Напиши, если нужно."))
         self.assertTrue(model.requests[1].final_only)
-        self.assertIn("без посторонних алфавитов", model.requests[1].instructions)
+        self.assertIn("посторонних алфавитов", model.requests[1].instructions)
 
         # 2. If retry still leaks, fail-open gracefully instead of dropping the answer.
         stubborn = Script(Answer("Слово 帮助"), Answer("Всё равно 帮助"))
@@ -453,3 +453,31 @@ class EngineTests(unittest.TestCase):
         from_tool = Script(CALL, Answer("В файле указан город 東京."))
         res4 = run_task("Прочитай город", self.new_session(), from_tool)
         self.assertEqual((res4.status, res4.steps), ("ok", 2))
+
+        # 4. Full drift from Russian question into English-only prose triggers a single retry.
+        english_prose = (
+            "Below is a compact overview of historical per-capita alcohol consumption trends "
+            "across the United States and the Soviet Union over the past century based on "
+            "open-access statistical reports and archival references."
+        )
+        en_drift = Script(Answer(english_prose), Answer("Вот сводка статистики на русском языке."))
+        res5 = run_task(
+            "Найди статистику потребления алкоголя за 100 лет", self.new_session(), en_drift
+        )
+        self.assertEqual(
+            (res5.status, res5.steps, res5.answer),
+            ("ok", 2, "Вот сводка статистики на русском языке."),
+        )
+
+        # 5. Explicit English request, JSON answers, and code-heavy answers do NOT trigger retry.
+        explicit_en = Script(Answer(english_prose))
+        res6 = run_task("Переведи этот абзац на английский язык", self.new_session(), explicit_en)
+        self.assertEqual((res6.status, res6.steps), ("ok", 1))
+
+        json_ans = Script(Answer('{"status": "completed", "summary": "' + "alpha " * 30 + '"}'))
+        res7 = run_task("Верни результат в формате JSON", self.new_session(), json_ans)
+        self.assertEqual((res7.status, res7.steps), ("ok", 1))
+
+        code_ans = Script(Answer("Готово:\n\n```python\n" + "print('hello world')\n" * 15 + "```"))
+        res8 = run_task("Напиши пример кода на Python", self.new_session(), code_ans)
+        self.assertEqual((res8.status, res8.steps), ("ok", 1))
