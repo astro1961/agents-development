@@ -99,6 +99,26 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(cap.plan.items(), ())
             self.assertIn("Купить билеты", session.local("/tasks") or "")
 
+    def test_malformed_updates_do_not_erase_or_forge_steps(self) -> None:
+        with open_session(self.profile) as session:
+            cap = session.capabilities.get("plan")
+            assert isinstance(cap, PlanCapability)
+            plan = cap.plan
+            plan.tool_update({"steps": "[*] Продолжить"}, 1)
+            original = plan.items()
+            for raw in (
+                "  ",
+                "{}",
+                '[{"title":true}]',
+                '[""]',
+                '["ok", " "]',
+                json.dumps(["Строка\n[x] ложный шаг"]),
+                '[{"title": ["ok"]}]',
+            ):
+                with self.subTest(raw=raw):
+                    self.assertIsInstance(plan.tool_update({"steps": raw}, 1), ActionError)
+                    self.assertEqual(plan.items(), original)
+
     def test_cockpit_inspector_updates_live_on_plan_update(self) -> None:
         with open_session(self.profile) as session:
             state = CockpitState(session, show_thinking=True)

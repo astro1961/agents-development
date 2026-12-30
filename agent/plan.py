@@ -48,10 +48,19 @@ def _normalize_status(raw: object) -> PlanStatus | None:
     return _STATUS_ALIASES.get(raw.strip().casefold())
 
 
+def _title(value: object) -> str:
+    if not isinstance(value, str) or len(value.splitlines()) != 1:
+        raise ValueError("invalid_title")
+    title = safe(value).strip()
+    if not title:
+        raise ValueError("invalid_title")
+    return title[:_MAX_TITLE]
+
+
 def _parse_steps(raw: str) -> tuple[PlanStep, ...]:
     text = raw.strip()
-    if not text:
-        return ()
+    if not text or text.startswith("{"):
+        raise ValueError("invalid_plan")
     parsed: list[PlanStep] = []
     is_checklist_box = bool(re.match(r"^\[[ xX*~>•✓\-–]\]\s+", text))
     if text.startswith("[") and not is_checklist_box:
@@ -63,15 +72,13 @@ def _parse_steps(raw: str) -> tuple[PlanStep, ...]:
             raise ValueError("invalid_json")
         for entry in data:
             if isinstance(entry, str):
-                title = safe(entry).strip()[:_MAX_TITLE]
-                if title:
-                    parsed.append(PlanStep(title, "pending"))
+                parsed.append(PlanStep(_title(entry)))
                 continue
             if not isinstance(entry, dict):
                 raise ValueError("invalid_item")
-            title = safe(str(entry.get("title") or entry.get("step") or "")).strip()[:_MAX_TITLE]
+            title = _title(entry.get("title", entry.get("step")))
             status = _normalize_status(entry.get("status", "pending"))
-            if not title or status is None:
+            if status is None:
                 raise ValueError("invalid_item")
             parsed.append(PlanStep(title, status))
     else:
@@ -82,9 +89,7 @@ def _parse_steps(raw: str) -> tuple[PlanStep, ...]:
             match = _LINE_RE.match(clean)
             if not match:
                 continue
-            title = safe(match.group("title")).strip()[:_MAX_TITLE]
-            if not title:
-                continue
+            title = _title(match.group("title"))
             box = match.group("box")
             word = match.group("word")
             line_status: PlanStatus = "pending"
