@@ -523,3 +523,112 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(get_cwidth(line), 16)
             self.assertTrue(line.startswith("  "))
             self.assertFalse(line.startswith("   "))
+
+    def test_inspector_headers_and_tree_layout_avoid_gaps_duplicates_and_wraps(self) -> None:
+        from prompt_toolkit.utils import get_cwidth
+
+        from agent.ui.layout import _inspector
+        from agent.ui.state import Inspector
+
+        long_name = "SheerID-Verification-Tool-Google-Gemini-Advanced-AI-"
+        snap = Inspector(
+            model="demo",
+            root="astro",
+            mode="обычный",
+            capabilities=("Файлы", "Таблицы", "Веб", "Память"),
+            files=(
+                ("Apps", True),
+                ("Apps/DrawMotion", True),
+                ("Apps/Pawnix", True),
+                (f"Apps/{long_name}", True),
+                ("Apps/Terrascope", True),
+                ("Apps/nuclei", True),
+                ("README.md", False),
+            ),
+            count=0,
+        )
+        fragments = _inspector(
+            snap,
+            width=28,
+            height=36,
+            touched={"README.md"},
+            expanded={"Apps"},
+        )
+        rendered = "".join(v for _, v, *_ in fragments)
+        lines = rendered.splitlines()
+
+        # Heading sits directly below its horizontal rule, never separated by an empty line.
+        for heading in ("СЕССИЯ", "РАБОЧАЯ ПАПКА  (astro)", "ЗАДАЧИ  (0 открыто)", "ВОЗМОЖНОСТИ"):
+            idx = lines.index(heading)
+            self.assertGreater(idx, 0)
+            self.assertTrue(lines[idx - 1].startswith("─"))
+
+        # Expanded parent appears once; long child stays on one clipped line without a lone arrow.
+        self.assertEqual(sum("Apps/" in row for row in lines), 1)
+        tree_rows = [row for row in lines if "▸" in row or "▾" in row or "README.md" in row]
+        self.assertEqual(len(tree_rows), 7)
+        for row in tree_rows:
+            self.assertLessEqual(get_cwidth(row), 28)
+            self.assertNotEqual(row.strip(), "▸")
+            self.assertNotEqual(row.strip(), "▾")
+        self.assertTrue(any("SheerID-" in row and "…" in row for row in tree_rows))
+        self.assertTrue(any("README.md ●" in row for row in tree_rows))
+
+        # Tree uses lighter dim token styles for directories and files.
+        styles = {style for style, text, *_ in fragments if "DrawMotion" in text or "Apps" in text}
+        self.assertIn("class:inspector.tree.dir", styles)
+
+    async def test_workspace_tree_interactive_keyboard_and_mouse(self) -> None:
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+
+        from agent.ui.layout import _inspector
+
+        apps = self.root / "Apps"
+        apps.mkdir()
+        (apps / "notes.md").write_text("hello")
+        (apps / "DrawMotion").mkdir()
+        (self.root / "top.txt").write_text("top")
+        self.ui.refresh()
+
+        # Initially collapsed: only root entries are shown.
+        self.assertEqual(self.ui.inspector.files, (("Apps", True), ("top.txt", False)))
+
+        # Ctrl+E enters tree focus; Right expands Apps/; Down selects DrawMotion, then notes.md.
+        self.pipe.send_text("\x05")
+        await self.wait_for(lambda: self.ui.tree_focus and "Дерево:" in self.screen())
+        self.pipe.send_text("\x1b[C")  # Right -> expand Apps/
+        await self.wait_for(lambda: "Apps" in self.ui.expanded_dirs)
+        self.assertEqual(
+            self.ui.inspector.files,
+            (
+                ("Apps", True),
+                ("Apps/DrawMotion", True),
+                ("Apps/notes.md", False),
+                ("top.txt", False),
+            ),
+        )
+        self.pipe.send_text("\x1b[B\x1b[B\r")  # Down, Down -> Apps/notes.md, Enter -> insert @path
+        await self.wait_for(
+            lambda: not self.ui.tree_focus and "@Apps/notes.md " in self.ui.buffer.text
+        )
+
+        # Mouse click on Apps/ collapses it; click on top.txt appends @top.txt.
+        fragments = _inspector(
+            self.ui.inspector,
+            width=30,
+            height=34,
+            touched=self.ui.touched,
+            expanded=self.ui.expanded_dirs,
+            on_click=self.ui._on_tree_click,
+            on_scroll=lambda d: self.ui.scroll_tree(d, page=self.ui._tree_page),
+        )
+        apps_handler = next(frag[2] for frag in fragments if len(frag) == 3 and "Apps/" in frag[1])
+        click = MouseEvent(Point(0, 0), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
+        apps_handler(click)
+        self.assertNotIn("Apps", self.ui.expanded_dirs)
+        self.assertEqual(self.ui.inspector.files, (("Apps", True), ("top.txt", False)))
+
+        top_handler = next(frag[2] for frag in fragments if len(frag) == 3 and "top.txt" in frag[1])
+        top_handler(click)
+        self.assertIn("@top.txt ", self.ui.buffer.text)

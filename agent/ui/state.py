@@ -15,7 +15,7 @@ from ..llm import RequestCancellation
 from ..observability import LOG, safe
 from ..storage import MemoryErrorLocal
 from ..tools import IMAGE_TOOLS, ToolCall
-from .completer import entries
+from .completer import dir_entries
 
 if TYPE_CHECKING:
     from ..chat import Stats
@@ -87,6 +87,12 @@ class CockpitState:
         self.last_answer = ""
         self.touched: set[str] = set()
         self._recent = ""
+        self.expanded_dirs: set[str] = set()
+        self._tree_cache: dict[str, tuple[tuple[str, bool], ...]] = {}
+        self.tree_focus = False
+        self.tree_index = 0
+        self.tree_offset = 0
+        self._tree_page = 10
         self.completed_mutations: list[str] = []
         self.web_approved_session = False
         self.show_thinking = show_thinking
@@ -121,15 +127,102 @@ class CockpitState:
         root = safe(self.workspace.root.name) if self.workspace else ""
         return Inspector(model, root, mode, names)
 
+    def _load_tree_dir(self, folder: str = "") -> tuple[tuple[str, bool], ...]:
+        children = tuple(dir_entries(self.workspace, folder))
+        self._tree_cache[folder] = children
+        return children
+
+    def _build_tree_rows(self) -> tuple[tuple[str, bool], ...]:
+        if not self.workspace:
+            return ()
+        rows: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+
+        def walk(folder: str) -> None:
+            for path, is_dir in self._tree_cache.get(folder, ()):
+                if path in seen:
+                    continue
+                seen.add(path)
+                rows.append((path, is_dir))
+                if is_dir and path in self.expanded_dirs:
+                    walk(path)
+
+        walk("")
+        return tuple(rows)
+
+    def _sync_tree_cursor(self, page: int = 10) -> None:
+        total = len(self.inspector.files)
+        if total == 0:
+            self.tree_index = 0
+            self.tree_offset = 0
+            return
+        self.tree_index = max(0, min(self.tree_index, total - 1))
+        visible = max(1, page)
+        max_offset = max(0, total - visible)
+        self.tree_offset = max(0, min(self.tree_offset, max_offset))
+        if self.tree_index < self.tree_offset:
+            self.tree_offset = self.tree_index
+        elif self.tree_index >= self.tree_offset + visible:
+            self.tree_offset = self.tree_index - visible + 1
+
+    def _expand_ancestors(self, path: str) -> None:
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            self.expanded_dirs.add("/".join(parts[:depth]))
+
+    def toggle_tree_dir(self, path: str, *, page: int = 10) -> None:
+        if path in self.expanded_dirs:
+            self.expanded_dirs.discard(path)
+        else:
+            self.expanded_dirs.add(path)
+            self._load_tree_dir(path)
+        self.inspector = replace(self.inspector, files=self._build_tree_rows())
+        self._sync_tree_cursor(page)
+        self.invalidate()
+
+    def expand_tree_dir(self, path: str, *, page: int = 10) -> bool:
+        if path in self.expanded_dirs:
+            return False
+        self.expanded_dirs.add(path)
+        self._load_tree_dir(path)
+        self.inspector = replace(self.inspector, files=self._build_tree_rows())
+        self._sync_tree_cursor(page)
+        self.invalidate()
+        return True
+
+    def collapse_tree_dir(self, path: str, *, page: int = 10) -> bool:
+        if path not in self.expanded_dirs:
+            return False
+        self.expanded_dirs.discard(path)
+        self.inspector = replace(self.inspector, files=self._build_tree_rows())
+        self._sync_tree_cursor(page)
+        self.invalidate()
+        return True
+
+    def scroll_tree(self, delta: int, *, page: int = 10) -> None:
+        total = len(self.inspector.files)
+        max_offset = max(0, total - max(1, page))
+        updated = max(0, min(self.tree_offset + delta, max_offset))
+        if updated != self.tree_offset:
+            self.tree_offset = updated
+            self.invalidate()
+
+    def move_tree(self, delta: int, *, page: int = 10) -> None:
+        total = len(self.inspector.files)
+        if not total:
+            return
+        self.tree_index = max(0, min(self.tree_index + delta, total - 1))
+        self._sync_tree_cursor(page)
+        self.invalidate()
+
     def refresh(self) -> None:
         snapshot = self._snapshot()
-        rows = [(path, folder) for path, folder, _ in entries(self.workspace)]
-        # A recently used nested file should remain visible even in a large tree.
-        paths = {path for path, _ in rows}
-        recent = self._recent
-        if recent and recent not in paths:
-            rows.extend((p, d) for p, d, _ in entries(self.workspace, recent) if p == recent)
-        rows.sort(key=lambda row: (row[0] != recent, row[0] not in self.touched, row[0].split("/")))
+        self._tree_cache.clear()
+        if self.workspace:
+            self._load_tree_dir("")
+            for folder in sorted(self.expanded_dirs):
+                self._load_tree_dir(folder)
+        files = self._build_tree_rows()
         tasks = self.session.capabilities.get("tasks")
         if isinstance(tasks, TasksCapability):
             try:
@@ -142,7 +235,13 @@ class CockpitState:
         plan_cap = self.session.capabilities.get("plan")
         if isinstance(plan_cap, PlanCapability):
             snapshot = replace(snapshot, plan=plan_cap.plan.items())
-        self.inspector = replace(snapshot, files=tuple(rows[:12]))
+        self.inspector = replace(snapshot, files=files)
+        if self._recent and not self.tree_focus:
+            for idx, (path, _) in enumerate(files):
+                if path == self._recent:
+                    self.tree_index = idx
+                    break
+        self._sync_tree_cursor(self._tree_page)
         self.update_metrics()
 
     def update_metrics(self) -> None:
@@ -175,6 +274,11 @@ class CockpitState:
         if session:
             self.touched.clear()
             self._recent = ""
+            self.expanded_dirs.clear()
+            self._tree_cache.clear()
+            self.tree_focus = False
+            self.tree_index = 0
+            self.tree_offset = 0
             self.web_approved_session = False
         self.invalidate()
 
@@ -245,6 +349,7 @@ class CockpitState:
             if not error and detail and call.name not in {"file_search", "file_list"}:
                 self._recent = detail.removeprefix("./")
                 self.touched.add(self._recent)
+                self._expand_ancestors(self._recent)
         elif call.name.startswith("task_"):
             detail = str(call.arguments.get("task_id", call.arguments.get("status", "")))
         elif call.name == "skill_load":

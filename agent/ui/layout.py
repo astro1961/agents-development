@@ -310,7 +310,25 @@ class Viewport(UIControl):
             self.scroll(3)
 
 
-def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) -> FormattedText:
+def _tree_budget(height: int) -> int:
+    task_rows = max(1, min(5, height - 22))
+    # Reserve headings, task rows and capability badges on short screens.
+    fixed = 11 + 4 * int(height >= 23) + 3 * int(height >= 32)
+    return max(1, min(10, height - fixed - task_rows))
+
+
+def _inspector(
+    snapshot: Inspector,
+    width: int,
+    height: int,
+    touched: set[str],
+    *,
+    expanded: set[str] | frozenset[str] = frozenset(),
+    selected: int | None = None,
+    offset: int = 0,
+    on_click: Callable[[str, bool, int], None] | None = None,
+    on_scroll: Callable[[int], None] | None = None,
+) -> FormattedText:
     out = FormattedText()
     rule = "─" * width
 
@@ -328,15 +346,15 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
                 out.append(("", "\n"))
             out.extend(row)
 
-    def section(label: str) -> None:
+    def section(label: str, *, first: bool = False) -> None:
+        if height >= 32 and not first:
+            line()
         if height >= 23:
             line(rule, "class:rule")
-        if height >= 32:
-            line()
         wrapped(label, "class:inspector.heading")
 
     line("ИНСПЕКТОР", "class:inspector.heading")
-    section("СЕССИЯ")
+    section("СЕССИЯ", first=True)
     wrapped("Модель  " + snapshot.model)
     percent = int(snapshot.ratio * 100)
     filled = min(10, percent // 10)
@@ -350,31 +368,76 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
     total = f"{snapshot.tokens:,}".replace(",", " ") if snapshot.tokens is not None else "—"
     line(f"Токены  {total}", "class:inspector")
     line("Режим   " + snapshot.mode, "class:inspector")
-    section("РАБОЧАЯ ПАПКА" + (f"  ({snapshot.root})" if snapshot.root else ""))
+    task_rows = max(1, min(5, height - 22))
+    budget = _tree_budget(height)
+    total_files = len(snapshot.files)
+    start = max(0, min(offset, max(0, total_files - budget)))
+    visible = snapshot.files[start : start + budget]
+    heading = "РАБОЧАЯ ПАПКА" + (f"  ({snapshot.root})" if snapshot.root else "")
+    if total_files > budget:
+        heading += f"  {start + 1}–{start + len(visible)}/{total_files}"
+    section(heading)
     if not snapshot.files:
         line("Пусто" if snapshot.root else "Отключено", "class:meta")
-    previous = ""
-    task_rows = max(1, min(5, height - 22))
-    # Reserve headings, task rows and capability badges on short screens.
-    fixed = 11 + 4 * int(height >= 23) + 4 * int(height >= 32)
-    budget = max(1, min(10, height - fixed - task_rows))
-    for path, folder in snapshot.files:
-        if budget <= 0:
-            break
-        parent, _, name = path.rpartition("/")
-        if parent and parent != previous and budget >= 2:
-            wrapped("▾ " + parent + "/", "class:meta")
-            previous = parent
-            budget -= 1
-        if folder and previous == path:
-            continue
-        if folder:
-            previous = path
-        label = (
-            ("▾ " if folder else "  ") + ("  " if parent else "") + name + ("/" if folder else "")
+    for rel_idx, (path, folder) in enumerate(visible):
+        idx = start + rel_idx
+        depth = path.count("/")
+        name = path.rsplit("/", 1)[-1]
+        marker = ("▾ " if path in expanded else "▸ ") if folder else "  "
+        raw = f"{'  ' * depth}{marker}{name}{'/' if folder else ''}"
+        is_touched = path in touched
+        is_selected = selected == idx
+        clipped = theme.clip(raw, max(4, width - 2)) if is_touched else theme.clip(raw, width)
+        pad = max(0, width - get_cwidth(clipped) - (2 if is_touched else 0)) if is_selected else 0
+        row_style = (
+            "class:inspector.tree.selected"
+            if is_selected
+            else "class:inspector.tree.touched"
+            if is_touched
+            else "class:inspector.tree.dir"
+            if folder
+            else "class:inspector.tree"
         )
-        wrapped(label + (" ●" if path in touched else ""))
-        budget -= 1
+        handler: Callable[[MouseEvent], None] | None = None
+        if on_click is not None or on_scroll is not None:
+
+            def _mouse(
+                event: MouseEvent,
+                *,
+                _path: str = path,
+                _folder: bool = folder,
+                _idx: int = idx,
+            ) -> None:
+                if event.event_type == MouseEventType.MOUSE_UP and on_click is not None:
+                    on_click(_path, _folder, _idx)
+                elif event.event_type == MouseEventType.SCROLL_UP and on_scroll is not None:
+                    on_scroll(-1)
+                elif event.event_type == MouseEventType.SCROLL_DOWN and on_scroll is not None:
+                    on_scroll(1)
+
+            handler = _mouse
+        if out:
+            out.append(("", "\n"))
+        if handler is not None:
+            out.append((row_style, clipped, handler))
+            if is_touched:
+                out.append(
+                    (
+                        "class:inspector.tree.selected" if is_selected else "class:accent",
+                        " ●",
+                        handler,
+                    )
+                )
+            if pad:
+                out.append((row_style, " " * pad, handler))
+        else:
+            out.append((row_style, clipped))
+            if is_touched:
+                out.append(
+                    ("class:inspector.tree.selected" if is_selected else "class:accent", " ●")
+                )
+            if pad:
+                out.append((row_style, " " * pad))
     if snapshot.plan:
         done_steps = sum(st == "done" for st, _ in snapshot.plan)
         section(f"ПЛАН РАБОТЫ  ({done_steps}/{len(snapshot.plan)})")
@@ -499,6 +562,8 @@ class Cockpit(CockpitState):
     def _footer(self) -> str:
         if self.modal:
             return " PgUp/PgDn прокрутка · Esc отмена"
+        if self.tree_focus and self.panel_width:
+            return " Дерево: ↑↓ выбор · →/Enter открыть или @путь · ← свернуть · Esc в чат"
         if self.cancelled.is_set() and self.busy:
             return " Отмена…  ·  ожидаю завершения текущего обращения"
         if self.started:
@@ -514,22 +579,45 @@ class Cockpit(CockpitState):
             return " Enter отправить · Alt+Enter ↵ · / · @ · Ctrl+C×2 выход"
         action = "скрыть" if self.panel_width else "показать"
         if self.width < 125:
-            return " Enter отправить · Alt+Enter ↵ · / · @ · ^B панель · ^O мысли · ^T шаги · ^C×2"
+            return (
+                " Enter отправить · Alt+Enter ↵ · / · @ · ^B панель · ^E файлы · ^O мысли · ^T шаги"
+            )
         return (
             " Enter отправить · Alt+Enter перенос · / команды · @ файлы · "
-            f"Ctrl+B {action} панель · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
+            f"Ctrl+B {action} панель · Ctrl+E файлы · Ctrl+O мысли · Ctrl+T шаги · Ctrl+C×2 выход"
         )
+
+    def _insert_at_path(self, path: str) -> None:
+        before = self.buffer.document.text_before_cursor
+        prefix = " " if before and not before[-1].isspace() else ""
+        self.buffer.insert_text(f"{prefix}@{path} ")
+        self.tree_focus = False
+        self.invalidate()
+
+    def _on_tree_click(self, path: str, folder: bool, idx: int) -> None:
+        self.tree_index = idx
+        if folder:
+            self.toggle_tree_dir(path, page=self._tree_page)
+        else:
+            self._insert_at_path(path)
 
     def _layout(self) -> HSplit:
         def rule() -> Window:
             return Window(height=1, char="─", style="class:rule")
 
         def inspector() -> FormattedText:
+            height = self.app.output.get_size().rows - 2
+            self._tree_page = _tree_budget(height)
             return _inspector(
                 self.inspector,
                 self.panel_width - 3,
-                self.app.output.get_size().rows - 2,
+                height,
                 self.touched,
+                expanded=self.expanded_dirs,
+                selected=self.tree_index if self.tree_focus else None,
+                offset=self.tree_offset,
+                on_click=self._on_tree_click,
+                on_scroll=lambda delta: self.scroll_tree(delta, page=self._tree_page),
             )
 
         def dock_width() -> int:
@@ -653,6 +741,7 @@ class Cockpit(CockpitState):
 
     def ask(self, dialog: Dialog) -> bool | Deny | str | None:
         self.check_cancel()
+        self.tree_focus = False
         self.preview.offset = 0
         self.modal = dialog
         self.invalidate()
@@ -856,6 +945,7 @@ class Cockpit(CockpitState):
     def _keys(self) -> KeyBindings:
         keys = KeyBindings()
         active = Condition(lambda: self.modal is not None)
+        tree_active = ~active & Condition(lambda: self.tree_focus and bool(self.panel_width))
 
         @keys.add("c-c")
         @keys.add("<sigint>")
@@ -873,16 +963,83 @@ class Cockpit(CockpitState):
             target.scroll(target.page * (-1 if event.key_sequence[0].key == Keys.PageUp else 1))
 
         @keys.add("c-b", filter=~active)
+        @keys.add("c-e", filter=~active)
         @keys.add("c-o", filter=~active)
         @keys.add("c-t", filter=~active)
         def toggle(event: KeyPressEvent) -> None:
             key = event.key_sequence[0].key
             if key == Keys.ControlB:
                 self.panel = not self.panel
+                if not self.panel:
+                    self.tree_focus = False
+            elif key == Keys.ControlE:
+                if self.width < 96:
+                    return
+                if not self.panel:
+                    self.panel = True
+                    self.tree_focus = True
+                else:
+                    self.tree_focus = not self.tree_focus
+                if self.tree_focus:
+                    self._sync_tree_cursor(self._tree_page)
             elif key == Keys.ControlO:
                 self.show_thinking = not self.show_thinking
             else:
                 self.show_steps = not self.show_steps
+
+        @keys.add("up", filter=tree_active)
+        def tree_up(event: KeyPressEvent) -> None:
+            self.move_tree(-1, page=self._tree_page)
+
+        @keys.add("down", filter=tree_active)
+        def tree_down(event: KeyPressEvent) -> None:
+            self.move_tree(1, page=self._tree_page)
+
+        @keys.add("right", filter=tree_active)
+        def tree_right(event: KeyPressEvent) -> None:
+            files = self.inspector.files
+            if not files or not (0 <= self.tree_index < len(files)):
+                return
+            path, folder = files[self.tree_index]
+            if not folder:
+                return
+            if not self.expand_tree_dir(path, page=self._tree_page):
+                next_idx = self.tree_index + 1
+                if next_idx < len(files) and files[next_idx][0].startswith(path + "/"):
+                    self.move_tree(1, page=self._tree_page)
+
+        @keys.add("left", filter=tree_active)
+        def tree_left(event: KeyPressEvent) -> None:
+            files = self.inspector.files
+            if not files or not (0 <= self.tree_index < len(files)):
+                return
+            path, folder = files[self.tree_index]
+            if folder and self.collapse_tree_dir(path, page=self._tree_page):
+                return
+            parent, _, _ = path.rpartition("/")
+            if parent:
+                for idx, (candidate, _) in enumerate(files):
+                    if candidate == parent:
+                        self.tree_index = idx
+                        self._sync_tree_cursor(self._tree_page)
+                        self.invalidate()
+                        return
+
+        @keys.add("enter", filter=tree_active)
+        @keys.add(" ", filter=tree_active)
+        def tree_activate(event: KeyPressEvent) -> None:
+            files = self.inspector.files
+            if not files or not (0 <= self.tree_index < len(files)):
+                return
+            path, folder = files[self.tree_index]
+            if folder:
+                self.toggle_tree_dir(path, page=self._tree_page)
+            else:
+                self._insert_at_path(path)
+
+        @keys.add("escape", filter=tree_active, eager=True)
+        def tree_exit(event: KeyPressEvent) -> None:
+            self.tree_focus = False
 
         @keys.add(Keys.Any, filter=active)
         @keys.add("enter", filter=active)
@@ -904,29 +1061,31 @@ class Cockpit(CockpitState):
             }
             self._choose(dialog, names.get(key, event.data or "unknown"))
 
-        @keys.add("escape", "enter", filter=~active)
+        @keys.add("escape", "enter", filter=~active & ~tree_active)
         def newline(event: KeyPressEvent) -> None:
             self.buffer.insert_text("\n")
 
-        @keys.add("escape", filter=~active)
+        @keys.add("escape", filter=~active & ~tree_active)
         def dismiss(event: KeyPressEvent) -> None:
             self.buffer.cancel_completion()
 
-        @keys.add(
-            "down", filter=~active & Condition(lambda: self.buffer.complete_state is not None)
+        completing = (
+            ~active & ~tree_active & Condition(lambda: self.buffer.complete_state is not None)
         )
-        @keys.add("tab", filter=~active)
+
+        @keys.add("down", filter=completing)
+        @keys.add("tab", filter=~active & ~tree_active)
         def complete(event: KeyPressEvent) -> None:
             if self.buffer.complete_state:
                 self.buffer.complete_next()
             else:
                 self.buffer.start_completion(select_first=True)
 
-        @keys.add("up", filter=~active & Condition(lambda: self.buffer.complete_state is not None))
+        @keys.add("up", filter=completing)
         def previous(event: KeyPressEvent) -> None:
             self.buffer.complete_previous()
 
-        @keys.add("enter", filter=~active)
+        @keys.add("enter", filter=~active & ~tree_active)
         def enter(event: KeyPressEvent) -> None:
             completion = self.buffer.complete_state
             if completion and completion.current_completion:

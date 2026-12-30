@@ -36,6 +36,32 @@ _SUBCOMMANDS = {
 }
 
 
+def dir_entries(
+    workspace: Workspace | None, folder: str = "", *, limit: int = 80
+) -> list[tuple[str, bool]]:
+    """Return sorted direct children of a permitted Workspace directory (folders first)."""
+    if not workspace or folder.startswith(("/", "~")) or ".." in folder.split("/"):
+        return []
+    try:
+        parts = normalize_rel(folder, allow_root=True)
+        rows, _ = workspace.list_entries(
+            parts,
+            pattern="*",
+            max_entries=limit,
+            max_depth=0,
+            deadline=time.monotonic() + 0.15,
+        )
+    except (OSError, TimeoutError, RejectedArguments):
+        return []
+    items = [
+        (path, is_dir)
+        for path, is_dir, _ in rows
+        if path.isprintable() and "\\" not in path and ":" not in path
+    ]
+    items.sort(key=lambda item: (not item[1], item[0].rsplit("/", 1)[-1].casefold(), item[0]))
+    return items
+
+
 def entries(
     workspace: Workspace | None, prefix: str = "", *, limit: int = 80
 ) -> list[tuple[str, bool, int]]:
