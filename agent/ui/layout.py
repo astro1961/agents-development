@@ -1,4 +1,4 @@
-"""Cockpit Split. Only the prompt-toolkit event loop owns keyboard input."""
+"""Full-width Cockpit. Only the prompt-toolkit event loop owns keyboard input."""
 
 from __future__ import annotations
 
@@ -35,10 +35,10 @@ from prompt_toolkit.layout import (
 )
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.menus import CompletionsMenu
+from prompt_toolkit.layout.processors import AfterInput
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.output import ColorDepth, Output
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Frame
 
 from ..capabilities import TasksCapability
 from ..config import load_models
@@ -167,33 +167,44 @@ def _wrap_modal_lines(text: FormattedText, width: int) -> list[FormattedText]:
     return out
 
 
+def _step_count(n: int) -> str:
+    if 11 <= n % 100 <= 14:
+        return f"{n} шагов"
+    return f"{n} " + {1: "шаг", 2: "шага", 3: "шага", 4: "шага"}.get(n % 10, "шагов")
+
+
 def _tool_group(item: ToolGroupItem, width: int, expanded: bool) -> FormattedText:
     mark = "▾" if expanded else "▸"
     total = sum(s.ms for s in item.steps)
-    title = f" {mark} Выполнено шагов: {len(item.steps)} ({total:.0f} ms)"
-    out = FormattedText([("class:step", theme.clip(title, width).ljust(width))])
+    elapsed = f"{total:.0f} мс" if total < 100 else f"{total / 1000:.1f} с".replace(".", ",")
+    title = f"  {mark} {_step_count(len(item.steps))} · {elapsed}"
+    if not item.steps and item.plan:
+        title = f"  {mark} В плане {_step_count(len(item.plan))}"
+    failures = sum(step.error for step in item.steps)
+    if failures:
+        title += f" · Ошибок {failures}"
+    out = FormattedText(
+        [("class:negative" if failures else "class:meta", theme.clip(title, width))]
+    )
     if not expanded:
         return out
     for step in item.steps:
-        timing = f"  {step.ms:.0f} ms"
+        timing = f"  {step.ms:.0f} мс"
         label = theme.clip(step.name, width - 7 - len(timing))
-        padding = " " * max(0, width - 6 - get_cwidth(label) - len(timing))
         out.extend(
             [
-                ("class:rule", "\n│  "),
+                ("class:rule", "\n  │ "),
                 ("class:negative", "✗ ") if step.error else ("class:positive", "✓ "),
                 ("", label),
                 ("class:meta", timing),
-                ("class:rule", padding + "│"),
             ]
         )
     if item.plan and not item.outcomes:
-        out.append(("class:meta", "\n│  План · " + " → ".join(item.plan)))
+        out.append(("class:meta", "\n  │ План · " + " → ".join(item.plan)))
     for name, status in zip(item.plan, item.outcomes, strict=False):
         if status in {"skipped", "unconfirmed"}:
             desc = "пропущен" if status == "skipped" else "не подтверждён"
-            out.append(("class:warning", f"\n│  · {name} · {desc}"))
-    out.append(("class:rule", "\n╰" + "─" * max(0, width - 2) + "╯"))
+            out.append(("class:warning", f"\n  │ · {name} · {desc}"))
     return out
 
 
@@ -221,12 +232,38 @@ def _render_item(state: CockpitState, item: Item, width: int) -> FormattedText:
         out.append(("class:meta", item.text))
     elif isinstance(item, ThinkingItem):
         mark = "▾" if state.show_thinking else "▸"
-        out.append(("class:meta", f"{mark} Мысли · {len(item.text)} симв. · ^O"))
+        out.append(("class:meta", f"  {mark} Мысли · {len(item.text)} симв. · Ctrl+O"))
         if state.show_thinking:
             out.append(("class:meta italic", "\n" + item.text))
     elif isinstance(item, ToolGroupItem):
         out.extend(_tool_group(item, width, state.show_thinking))
     return out
+
+
+def _cells(row: FormattedText) -> int:
+    return sum(get_cwidth(text) for _, text, *_ in row)
+
+
+def _answer_width(width: int) -> int:
+    return width - 4 if width >= 16 else max(1, width)
+
+
+def _answer_rows(state: CockpitState, item: AssistantItem, width: int) -> list[FormattedText]:
+    """Keep borders out of the Markdown, image grid, transcript and clipboard."""
+    inner = _answer_width(width)
+    rows = _lines(_render_item(state, item, inner), inner)
+    if inner >= width:
+        return rows
+    label = " ✦ Smith "
+    rule = "class:rule"
+    top = FormattedText(
+        [(rule, "╭─"), ("class:accent", label), (rule, "─" * (width - get_cwidth(label) - 3) + "╮")]
+    )
+    for row in rows:
+        pad = " " * (inner - _cells(row))
+        row.insert(0, (rule, "│ "))
+        row.append((rule, pad + " │"))
+    return [top, *rows, FormattedText([(rule, "╰" + "─" * (width - 2) + "╯")])]
 
 
 class Viewport(UIControl):
@@ -246,13 +283,12 @@ class Viewport(UIControl):
         for item in items:
             cached = self._rows.get(item)
             if cached is None:
-                rendered = _render_item(self.state, item, width)
-                wrapper = (
-                    _wrap_modal_lines
-                    if isinstance(item, (UserItem, NoticeItem, ThinkingItem))
-                    else _lines
-                )
-                cached = wrapper(rendered, max(1, width))
+                if isinstance(item, AssistantItem):
+                    cached = _answer_rows(self.state, item, width)
+                else:
+                    rendered = _render_item(self.state, item, width)
+                    wrapper = _lines if isinstance(item, ToolGroupItem) else _wrap_modal_lines
+                    cached = wrapper(rendered, max(1, width))
             current[item] = cached
             if rows:
                 rows.append(FormattedText())
@@ -332,60 +368,64 @@ def _status_bar(
     snapshot: Inspector,
     width: int,
     *,
-    left_text: str = "",
-    left_style: str = "class:meta",
+    activity: str = "● Готов",
+    attention: bool = False,
+    detail: str = "",
 ) -> FormattedText:
-    """Single-line Hermes/DeepSeek-style bottom status bar: hints/activity left, telemetry right."""
+    """Spend cells on state, privacy and both percentages before optional details."""
+    inner = max(0, width - 2)
     percent = int(snapshot.ratio * 100)
-    bar_len = 8 if width >= 88 else 6
-    filled = min(bar_len, percent * bar_len // 100)
-    req_warn = percent >= 75
     history = int(snapshot.history_ratio * 100) if snapshot.history_ratio is not None else None
-    hist_warn = history is not None and history >= 75
-    right: list[tuple[str, str]] = [
-        ("class:warning" if req_warn else "class:meta", f"Запрос {percent}% "),
-        ("class:warning" if req_warn else "class:inspector.heading", "█" * filled),
-        ("class:rule", "░" * (bar_len - filled)),
-    ]
+    mode = {"приватный": "Приватно", "демо": "Демо"}.get(snapshot.mode, "")
+    mode_part = f"  {mode}" if mode else ""
+    if get_cwidth(activity + mode_part) > inner:
+        activity = theme.clip(activity, max(1, inner - get_cwidth(mode_part)))
+        mode_part = theme.clip(mode_part, inner - get_cwidth(activity))
+    left = FormattedText(
+        [
+            ("class:warning" if attention else "class:positive bold", activity),
+            ("class:warning", mode_part),
+        ]
+    )
+    available = inner - _cells(left) - 2
+    request = "class:warning" if percent >= 75 else ""
+    right = FormattedText([(request, f"Запрос {percent}%")])
     if history is not None:
-        right.append(("class:meta", " · "))
-        right.append(("class:warning" if hist_warn else "class:inspector", f"История {history}%"))
-    if req_warn or hist_warn:
-        right.append(("class:warning", " /compact"))
+        right.append(("class:warning" if history >= 75 else "", f"  История {history}%"))
+    if _cells(right) > available:
+        hist = f"  Ист {history}%" if history is not None else ""
+        compact = f"Запрос {percent}%{hist}"
+        if get_cwidth(compact) > available:
+            compact = f"З {percent}%" + (f"  И {history}%" if history is not None else "")
+        right = (
+            FormattedText([("class:meta", compact)])
+            if get_cwidth(compact) <= available
+            else FormattedText()
+        )
+
+    spare = available - _cells(right)
+    if detail and get_cwidth(detail) + 2 <= spare:
+        left.append(("class:meta", "  " + detail))
+        spare -= get_cwidth(detail) + 2
     if snapshot.tokens is not None:
-        total = f"{snapshot.tokens:,}".replace(",", " ")
-        right.append(("class:meta", " · "))
-        right.append(("class:inspector", f"Σ {total}"))
-    right.append(("class:meta", " · "))
-    right.append(("class:warning" if snapshot.mode == "приватный" else "class:meta", snapshot.mode))
-
-    inner = max(1, width - 2)
-    right_w = sum(get_cwidth(v) for _, v in right)
-    if right_w > inner:
-        hist_part = f" · Ист {history}%" if history is not None else ""
-        compact = f"Запрос {percent}%{hist_part} · {snapshot.mode}"
-        return FormattedText([("", " "), ("class:meta", theme.clip(compact, inner)), ("", " ")])
-
-    avail = inner - right_w - 2
-    shown_left = ""
-    if avail >= 6:
-        if left_text:
-            shown_left = theme.clip(left_text, avail)
-        else:
-            for candidate in ("/ команды · ^O мысли и шаги", "/ команды · ^O", "/ команды"):
-                if get_cwidth(candidate) <= avail:
-                    shown_left = candidate
-                    break
-
-    left_w = get_cwidth(shown_left)
-    gap = " " * max(1, inner - left_w - right_w)
-    out = FormattedText([("", " ")])
-    if shown_left:
-        out.append((left_style, shown_left))
-    out.append(("", gap))
-    out.extend(right)
-    out.append(("", " "))
-    return out
+        total = f"  {snapshot.tokens:,} ток.".replace(",", " ")
+        if get_cwidth(total) <= spare:
+            right.append(("", total))
+            spare -= get_cwidth(total)
+    if snapshot.model and spare >= 10:
+        model = "  " + theme.clip(snapshot.model, spare - 2)
+        left.append(("class:accent", model))
+        spare -= get_cwidth(model)
+    if spare >= 9 and right and right[0][1].startswith("Запрос"):
+        filled = min(8, max(0, round(percent * 8 / 100)))
+        right[:1] = [
+            (request, "Запрос "),
+            (request or "class:positive", "█" * filled),
+            ("class:meta", "░" * (8 - filled)),
+            (request, f" {percent}%"),
+        ]
+    gap = " " * (inner - _cells(left) - _cells(right))
+    return FormattedText([("", " "), *left, ("", gap), *right, ("", " ")])
 
 
 class Cockpit(CockpitState):
@@ -427,7 +467,10 @@ class Cockpit(CockpitState):
             completer=ThreadedCompleter(SmithCompleter(commands, self.workspace, models)),
         )
         self.editor = Window(
-            BufferControl(buffer=self.buffer),
+            BufferControl(
+                buffer=self.buffer,
+                input_processors=[AfterInput(self._placeholder, style="class:meta")],
+            ),
             height=Dimension(min=1, max=5),
             dont_extend_height=True,
             wrap_lines=True,
@@ -470,32 +513,83 @@ class Cockpit(CockpitState):
         return self.app.output.get_size().columns
 
     def _header(self) -> FormattedText:
-        width = max(12, self.width - 2)
-        info = self.inspector
-        root = f"  ·  ~/{info.root}" if info.root else ""
-        body = theme.clip(f"Agent Smith  ·  {info.model}{root}", width - 2)
-        return FormattedText([("class:accent", "◆ "), ("bold", body)])
+        width = max(1, self.width - 2)
+        name = theme.clip("✦ Agent Smith", width)
+        room = width - get_cwidth(name)
+        root = (
+            theme.clip(f"~/{self.inspector.root}", room - 2)
+            if self.inspector.root and room >= 6
+            else ""
+        )
+        return FormattedText(
+            [
+                ("class:accent", name),
+                ("class:meta", " " * (room - get_cwidth(root)) + root),
+            ]
+        )
 
     def _footer(self) -> FormattedText:
-        left_text = ""
-        left_style = "class:meta"
+        activity, detail, attention = "● Готов", "", False
         if self.modal:
-            left_text = "PgUp/PgDn прокрутка · Esc отмена"
-        elif self.cancelled.is_set() and self.busy:
-            left_text = "Отмена… · ожидаю завершения"
-            left_style = "class:warning"
-        elif self.started:
-            queue = f" · в очереди {len(self.pending)}" if self.pending else ""
-            left_text = (
-                f"◆ Модель · {time.monotonic() - self.started:.1f} с · "
-                f"{self.stream_chars} симв.{queue}"
-            )
-            left_style = "class:accent"
-        elif self.busy:
-            queue = f" · в очереди {len(self.pending)}" if self.pending else ""
-            left_text = "◆ Выполняю…" + queue
-            left_style = "class:accent"
-        return _status_bar(self.inspector, self.width, left_text=left_text, left_style=left_style)
+            activity = "◆ Жду решения" if self.modal.call else "◆ Выбор"
+            attention = True
+        elif self.busy and self.cancelled.is_set():
+            activity, attention = "◌ Останавливаю…", True
+        elif self.busy or self.started:
+            activity = "◉ Выполняю"
+            if self.started:
+                activity = "◉ Пишу ответ" if self.stream_chars else "◉ Жду ответа"
+                detail = f"{time.monotonic() - self.started:.1f} с".replace(".", ",")
+            if self.pending:
+                activity += f"  В очереди {len(self.pending)}"
+        elif self.buffer.text:
+            activity = "● Ввод"
+        return _status_bar(
+            self.inspector, self.width, activity=activity, attention=attention, detail=detail
+        )
+
+    def _placeholder(self) -> str:
+        if self.buffer.text:
+            return ""
+        if self.busy and self.cancelled.is_set():
+            return ""
+        return "Добавить сообщение в очередь" if self.busy else "Чем помочь?"
+
+    def _hints(self) -> FormattedText:
+        """Fit whole key/action pairs, keeping cancellation and confirmation first."""
+        pairs: list[tuple[str, str]]
+        if self.modal:
+            pairs = self.modal.hints
+        elif self.busy and self.cancelled.is_set():
+            return FormattedText()
+        elif self.busy or self.started:
+            pairs = [("Ctrl+C", "Остановить"), ("Enter", "В очередь")]
+        elif self.buffer.complete_state:
+            pairs = [("↑↓", "Выбор"), ("Tab", "Дополнить"), ("Esc", "Закрыть")]
+        elif self.buffer.text:
+            pairs = [("Enter", "Отправить"), ("Alt+Enter", "Новая строка")]
+        else:
+            pairs = [
+                ("/", "Команды"),
+                ("Ctrl+O", "Скрыть шаги" if self.show_thinking else "Показать шаги"),
+            ]
+            if max(self.inspector.ratio, self.inspector.history_ratio or 0) >= 0.75:
+                pairs.insert(0, ("/compact", "Сжать историю"))
+
+        hints = FormattedText()
+        for key, action in pairs:
+            gap = "  " if hints else ""
+            if _cells(hints) + get_cwidth(f"{gap}{key} {action}") > self.width - 4:
+                break
+            hints.extend([("class:accent", gap + key), ("class:meta", " " + action)])
+        return hints
+
+    def _stack_hints(self) -> bool:
+        text = self.buffer.text
+        if len(text) > self.width or "\n" in text or "\t" in text:
+            return True
+        used = get_cwidth(text or self._placeholder())
+        return used + _cells(self._hints()) + 7 > self.width
 
     def _layout(self) -> HSplit:
         def rule() -> Window:
@@ -546,11 +640,30 @@ class Cockpit(CockpitState):
         has_plan = Condition(lambda: bool(self.inspector.plan) and self.modal is None)
         has_call = Condition(lambda: bool(self.modal and self.modal.call))
         has_warning = Condition(lambda: bool(self.modal and self.modal.warning))
-        prompt = Frame(
-            VSplit(
-                [Window(FormattedTextControl("❯ "), width=2, style="class:accent"), self.editor]
-            ),
-            style="class:input",
+        stacked = Condition(self._stack_hints)
+        prompt = HSplit(
+            [
+                rule(),
+                VSplit(
+                    [
+                        Window(FormattedTextControl("❯ "), width=2, style="class:accent"),
+                        self.editor,
+                        ConditionalContainer(
+                            Window(
+                                FormattedTextControl(self._hints),
+                                width=lambda: _cells(self._hints()),
+                                height=1,
+                                always_hide_cursor=True,
+                            ),
+                            ~stacked,
+                        ),
+                    ]
+                ),
+                ConditionalContainer(
+                    Window(FormattedTextControl(self._hints), height=1, always_hide_cursor=True),
+                    stacked,
+                ),
+            ]
         )
         plan_dock = HSplit(
             [
@@ -600,7 +713,7 @@ class Cockpit(CockpitState):
                 ),
                 padded(
                     Window(
-                        FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
+                        FormattedTextControl(self._hints),
                         height=1,
                         style="class:meta",
                     )
@@ -617,7 +730,6 @@ class Cockpit(CockpitState):
         body = HSplit(
             [
                 Window(FormattedTextControl(self._header), height=1),
-                rule(),
                 transcript,
                 ConditionalContainer(plan_dock, has_plan),
                 ConditionalContainer(dock, active),
@@ -628,8 +740,7 @@ class Cockpit(CockpitState):
         return HSplit(
             [
                 center,
-                rule(),
-                Window(FormattedTextControl(self._footer), height=1),
+                Window(FormattedTextControl(self._footer), height=1, style="class:status"),
             ]
         )
 
@@ -645,13 +756,11 @@ class Cockpit(CockpitState):
 
     def approve(self, call: ToolCall) -> bool | Deny:
         self.check_cancel()
-        web = call.name in {"web_search", "web_extract"}
-        if web and self.web_approved_session:
+        dialog = Dialog.approval(call)
+        if dialog.web and self.web_approved_session:
             return True
-        result = self.ask(
-            Dialog("Разрешить веб-вызов?" if web else "Разрешить действие?", call=call)
-        )
-        if web and result == "session":
+        result = self.ask(dialog)
+        if dialog.web and result == "session":
             self.web_approved_session = True
             self.notice("Веб разрешён до /new или /private.")
             return True
@@ -701,7 +810,7 @@ class Cockpit(CockpitState):
         self.last_answer = safe(answer)
         render_markdown(
             self.last_answer,
-            width=max(16, self.width - 2),
+            width=_answer_width(self.width - 2),
             image_renderer=prepare,
         )
         self.append(AssistantItem(self.last_answer, tuple(p for p in previews.values() if p)))
@@ -720,7 +829,7 @@ class Cockpit(CockpitState):
                 if not self.workspace or not raw_path:
                     self.notice("Укажите путь к изображению: /view путь/к/файлу.png")
                     return None
-                preview = self.images.prepare("", raw_path, max(16, self.width - 2))
+                preview = self.images.prepare("", raw_path, _answer_width(self.width - 2))
                 if preview is None:
                     self.notice("Файл не найден или не является PNG/JPEG/GIF/WEBP до 5 МБ.")
                     return None

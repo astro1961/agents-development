@@ -5,31 +5,31 @@ import os
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
+# Inline Markdown colours are shared with --classic.
 ACCENT = "#58cfc0"
 AMBER = "#e0af68"
-RULE = "#3b5563"
-META = "#7c8b9c"
-GREEN = "#9ece6a"
+GOLD = "#ffca67"
+RULE = "#b78146"
+META = "#cbc0b1"
+GREEN = "#8bdac1"
 RED = "#f7768e"
 TOKENS = {
-    "": "bg:#13171e #e6edf3",
-    "accent": "bold " + ACCENT,
-    "inspector": "#b8c4d0",
-    "inspector.heading": ACCENT,
+    "": "bg:#1e1c20 #fff3de",
+    "accent": "bold " + GOLD,
+    "inspector": META,
+    "inspector.heading": GOLD,
     "meta": META,
     "rule": RULE,
     "positive": GREEN,
     "negative": RED,
     "warning": AMBER,
-    "frame.border": RULE,
-    "frame.label": "bold " + ACCENT,
-    "completion-menu": "bg:#1c2330 #e6edf3",
-    "completion-menu.completion": "bg:#1c2330 #e6edf3",
-    "completion-menu.completion.current": "bg:#334452 bold #e6edf3",
-    "completion-menu.meta.completion": "bg:#1c2330 " + META,
-    "completion-menu.meta.completion.current": "bg:#334452 " + ACCENT,
-    "selected": "bg:#334452 bold " + ACCENT,
-    "step": "bg:#1c2330",
+    "status": "bg:#2c2c3d #fff3de",
+    "completion-menu": "bg:#2c2c3d #fff3de",
+    "completion-menu.completion": "bg:#2c2c3d #fff3de",
+    "completion-menu.completion.current": "bg:#493b2c bold #fff3de",
+    "completion-menu.meta.completion": "bg:#2c2c3d " + META,
+    "completion-menu.meta.completion.current": "bg:#493b2c " + GOLD,
+    "selected": "bg:#493b2c bold " + GOLD,
 }
 
 

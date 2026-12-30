@@ -18,6 +18,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import ColorDepth, DummyOutput
+from prompt_toolkit.utils import get_cwidth
 
 from agent.chat import COMMANDS, Stats, _ChatApp
 from agent.cli import _ERRORS, _is_chat_invocation
@@ -97,11 +98,23 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ui.app.color_depth, ColorDepth.DEPTH_1_BIT)
         self.assertNotIn("ИНСПЕКТОР", self.screen())
         self.assertNotIn("Ctrl+C", self.screen())
+        self.ui.refresh()
         for width in (45, 60, 95, 140):
             self.term.width = width
             self.ui.invalidate()
-            await self.wait_for(lambda: "Запрос 0%" in self.screen() and "обычный" in self.screen())
-        self.assertIn("/ команды · ^O мысли и шаги", self.screen())
+            await self.wait_for(
+                lambda: (
+                    "Готов" in self.screen()
+                    and "История 0%" in self.screen()
+                    and get_cwidth(self.screen().splitlines()[0].rstrip()) == self.term.width - 1
+                )
+            )
+            self.assertIn("Чем помочь?", self.screen())
+            self.assertIn("/ Команды", self.screen())
+            self.assertIn("Ctrl+O Скрыть шаги", self.screen())
+        self.assertIn("✦ Agent Smith", self.screen().splitlines()[0])
+        self.assertIn("~/work", self.screen().splitlines()[0])
+        self.assertIn(self.ui.inspector.model, self.screen().splitlines()[-1])
         self.ui.emit_reasoning("контроль мысли")
         self.ui.show_tool(ToolCall("calculate", {}), 27, False)
         await self.wait_for(
@@ -112,7 +125,8 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(
             lambda: "контроль мысли" not in self.screen() and "calculate" not in self.screen()
         )
-        self.assertIn("Выполнено шагов", self.screen())
+        self.assertIn("1 шаг", self.screen())
+        self.assertIn("Ctrl+O Показать шаги", self.screen())
         self.pipe.send_text("\x0f")
         await self.wait_for(
             lambda: "контроль мысли" in self.screen() and "calculate" in self.screen()
@@ -178,6 +192,10 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         for key in ("y", "д", "\r", "n", "н", "\x1b"):
             self.pipe.send_text("patch\r")
             await self.wait_for(lambda: self.ui.modal is not None and "sha256:" in self.screen())
+            self.assertIn("Сохранить изменения?", self.screen())
+            self.assertIn("❯ 1. Сохранить", self.screen())
+            self.assertIn("2. Отказаться", self.screen())
+            self.assertIn("П Весь текст", self.screen())
             self.pipe.send_text("s")
             await self.wait_for(lambda: "Ответ не распознан" in self.screen())
             self.assertIn("- было", self.screen())
@@ -187,7 +205,7 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: not self.ui.busy and "Подтверждение" not in self.screen())
         self.assertEqual(answers[:3], [True, True, True])
         self.assertEqual(sum(isinstance(v, Deny) for v in answers[3:]), 3)
-        # Arrow down selects "Нет, отклонить" and Enter confirms that choice.
+        # Arrow down selects the refusal and Enter confirms that choice.
         self.pipe.send_text("patch\r")
         await self.wait_for(lambda: self.ui.modal is not None)
         self.pipe.send_text("\x1b[B\r")
@@ -292,10 +310,11 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
 
         self.ui.handler = handler
         self.pipe.send_text("запуск\r")
-        await self.wait_for(lambda: "Σ 221" in self.screen() and "✓ file_read" in self.screen())
+        await self.wait_for(lambda: "221 ток." in self.screen() and "✓ file_read" in self.screen())
         self.assertNotEqual(identities, [main_thread])
         self.assertIn("✗ task_list", self.screen())
-        self.assertIn("18 ms", self.screen())
+        self.assertIn("18 мс", self.screen())
+        self.assertIn("✦ Smith", self.screen())
         self.assertIsInstance(self.ui.items[-1], AssistantItem)
         with patch("agent.ui.layout.shutil.which", return_value=None):
             self.pipe.send_text("/copy\r")
@@ -472,16 +491,16 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         screen = self.screen()
         self.assertIn("statistical", screen)
         # Docked menu stays above the bottom status bar.
-        self.assertIn("Запрос 0%", screen)
+        self.assertIn("Жду решения", screen)
+        self.assertIn("Запрос", screen)
         self.assertIn("❯ 1. Да, разрешить этот вызов", screen)
         self.assertIn("2. Разрешить веб на эту сессию", screen)
         self.assertIn("3. Нет, отклонить", screen)
         lines = screen.splitlines()
         top_i = next(i for i, ln in enumerate(lines) if "Разрешить веб-вызов?" in ln)
-        bot_i = next(i for i, ln in enumerate(lines) if "↑↓ выбор" in ln)
+        bot_i = next(i for i, ln in enumerate(lines) if "↑↓ Выбор" in ln)
         self.assertLessEqual(bot_i - top_i, 9)
-        # Dock sits at the bottom of the chat pane (directly above the footer rule).
-        self.assertEqual(len(lines) - 3, bot_i)
+        self.assertEqual(len(lines) - 2, bot_i)
         # Move down twice to "3. Нет, отклонить" and confirm with Enter.
         self.pipe.send_text("\x1b[B\x1b[B")
         await self.wait_for(lambda: "❯ 3. Нет, отклонить" in self.screen())
@@ -492,8 +511,6 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(result_box[0], Deny)
 
     def test_status_bar_separates_request_history_and_cumulative_tokens(self) -> None:
-        from prompt_toolkit.utils import get_cwidth
-
         from agent.ui.layout import _status_bar
         from agent.ui.state import Inspector
 
@@ -501,16 +518,57 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
         fragments = _status_bar(snap, width=120)
         text = "".join(v for _, v, *_ in fragments)
         self.assertEqual(get_cwidth(text), 120)
-        self.assertIn("Запрос 55%", text)
+        self.assertIn("Запрос ████░░░░ 55%", text)
         self.assertIn("История 99%", text)
-        self.assertIn("/compact", text)
-        self.assertIn("Σ 389 692", text)
-        self.assertIn("приватный", text)
-        self.assertIn("/ команды · ^O мысли и шаги", text)
+        self.assertIn("389 692 ток.", text)
+        self.assertIn("Приватно", text)
+        self.assertIn("● Готов", text)
+        self.assertIn("demo", text)
+        self.ui.inspector = snap
+        self.assertIn("/compact Сжать историю", "".join(v for _, v, *_ in self.ui._hints()))
 
         narrow = "".join(v for _, v, *_ in _status_bar(snap, width=42))
         self.assertLessEqual(get_cwidth(narrow), 42)
         self.assertIn("Запрос 55%", narrow)
+        self.assertIn("Приватно", narrow)
+        for width in range(12, 141):
+            raw = _status_bar(replace(snap, model="模型" * 70), width)
+            self.assertEqual(get_cwidth("".join(v for _, v, *_ in raw)), width)
+
+    async def test_contextual_hints_never_become_input(self) -> None:
+        self.assertEqual(self.ui.buffer.text, "")
+        self.pipe.send_text("Привет")
+        await self.wait_for(lambda: "Alt+Enter Новая строка" in self.screen())
+        self.assertNotIn("Чем помочь?", self.screen())
+        self.assertIn("Enter Отправить", self.screen())
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: "Чем помочь?" in self.screen())
+        self.assertEqual(self.lines, ["Привет"])
+        self.ui.busy = True
+        self.ui.start_wait()
+        self.ui.note_stream_chunk("часть ответа")
+        self.ui.pending.append("позже")
+        await self.wait_for(lambda: "Ctrl+C Остановить" in self.screen())
+        self.assertIn("Пишу ответ", self.screen())
+        self.assertIn("В очереди 1", self.screen())
+        self.ui.cancelled.set()
+        self.ui.invalidate()
+        await self.wait_for(lambda: "Останавливаю" in self.screen())
+        self.assertNotIn("Ctrl+C Остановить", self.screen())
+
+    def test_response_frame_respects_cells_and_keeps_raw_markdown(self) -> None:
+        answer = "**Ответ** на 中文 " + "длинный" * 14
+        self.ui.render_answer(answer)
+        for width in (22, 41, 96):
+            content = self.ui.feed.create_content(width, 30)
+            rows = [
+                "".join(v for _, v, *_ in content.get_line(i)) for i in range(content.line_count)
+            ]
+            self.assertTrue(rows[0].startswith("╭─ ✦ Smith "))
+            self.assertTrue(rows[-1].endswith("╯"))
+            self.assertTrue(all(get_cwidth(row) == width for row in rows))
+            self.assertIn("中文", "".join(rows))
+        self.assertEqual(self.ui.last_answer, answer)
 
     async def test_plan_dock_appears_above_prompt_only_when_active(self) -> None:
         from agent.capabilities import PlanCapability

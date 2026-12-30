@@ -209,6 +209,20 @@ class Dialog:
     def web(self) -> bool:
         return bool(self.call and self.call.name in {"web_search", "web_extract"})
 
+    @classmethod
+    def approval(cls, call: ToolCall) -> "Dialog":
+        if call.name in {"file_write", "table_write"}:
+            mode = str(call.arguments.get("mode", "create"))
+            verb = {"create": "Создать", "overwrite": "Перезаписать", "append": "Дополнить"}
+            title = f"{verb.get(mode, 'Сохранить')} файл?"
+        elif call.name == "file_patch":
+            title = "Сохранить изменения?"
+        elif call.name in {"web_search", "web_extract"}:
+            title = "Разрешить веб-вызов?"
+        else:
+            title = "Разрешить действие?"
+        return cls(title, call=call)
+
     def choices(self) -> list[tuple[str, str, bool | Deny | str]]:
         if not self.call:
             return []
@@ -218,17 +232,27 @@ class Dialog:
                 ("2. Разрешить веб на эту сессию", "s/с", "session"),
                 ("3. Нет, отклонить", "n/н", Deny()),
             ]
+        if self.call.name in {"file_write", "file_patch", "table_write"}:
+            return [
+                ("1. Сохранить", "д/y", True),
+                ("2. Отказаться", "н/n", Deny()),
+            ]
         return [
             ("1. Да, разрешить действие", "y/д", True),
             ("2. Нет, отклонить", "n/н", Deny()),
         ]
 
     @property
-    def hint(self) -> str:
-        if self.options:
-            return "↑↓ выбор · Enter открыть · Esc отмена"
-        nums = "1–3" if self.web else "1–2"
-        return f"↑↓ выбор · Enter подтвердить · {nums} · f/п полностью · Esc отмена"
+    def hints(self) -> list[tuple[str, str]]:
+        pairs = [
+            ("↑↓", "Выбор"),
+            ("Enter", "Подтвердить" if self.call else "Открыть"),
+            ("Esc", "Отмена"),
+        ]
+        if self.call and not self.full:
+            pairs.append(("П", "Весь текст"))
+        pairs.append(("PgUp/PgDn", "Прокрутка"))
+        return pairs
 
     def choice_lines(self, width: int = 96) -> FormattedText:
         items = self.choices()
