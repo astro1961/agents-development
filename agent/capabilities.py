@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Protocol
 from .config import Profile
 from .files import Workspace, resolve_workspace
 from .memory import Memory, MemoryErrorLocal
+from .plan import WorkPlan
 from .providers import Answer
 from .skills import Skills
 from .tables import Tables
@@ -210,6 +211,25 @@ class TasksCapability(Capability):
         return f"Задачи: открыто {open_count} из {total}"
 
 
+class PlanCapability(Capability):
+    commands = {
+        "/plan": "показать текущий чеклист выполнения или /plan clear",
+    }
+    hints: tuple[str, ...] = ()
+
+    def __init__(self, profile: Profile, stack: ExitStack) -> None:
+        self.plan = WorkPlan()
+
+    def tools(self) -> tuple[Tool, ...]:
+        return self.plan.tools()
+
+    def local(self, session: "Session", line: str) -> str | None:
+        return self.plan.command(line)
+
+    def reset(self) -> None:
+        self.plan.reset()
+
+
 class Basic(Capability):
     title = "◆ Agent · локальные инструменты"
     walkthrough = (
@@ -232,4 +252,5 @@ BUILTINS: dict[str, Factory] = {
     "skills": SkillCapability,
     "files": FilesCapability,
     "tasks": TasksCapability,
+    "plan": PlanCapability,
 }

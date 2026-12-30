@@ -358,6 +358,18 @@ def _inspector(snapshot: Inspector, width: int, height: int, touched: set[str]) 
         )
         wrapped(label + (" ●" if path in touched else ""))
         budget -= 1
+    if snapshot.plan:
+        done_steps = sum(st == "done" for st, _ in snapshot.plan)
+        section(f"ПЛАН РАБОТЫ  ({done_steps}/{len(snapshot.plan)})")
+        marks = {
+            "done": ("✓ ", "class:positive"),
+            "in_progress": ("● ", "class:accent"),
+            "pending": ("○ ", "class:inspector"),
+            "skipped": ("– ", "class:meta"),
+        }
+        for st, title in snapshot.plan:
+            mark, style = marks.get(st, ("○ ", "class:inspector"))
+            wrapped(mark + title, style)
     section(f"ЗАДАЧИ  ({snapshot.count} открыто)")
     if not snapshot.tasks:
         line("Нет открытых задач", "class:meta")

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from ..capabilities import FilesCapability, TasksCapability
+from ..capabilities import FilesCapability, PlanCapability, TasksCapability
 from ..files import Workspace
 from ..guard import StepStatus, TaskEvents
 from ..harness import Session
@@ -67,6 +67,7 @@ class Inspector:
     ratio: float = 0.0
     tokens: int | None = None
     files: tuple[tuple[str, bool], ...] = ()
+    plan: tuple[tuple[str, str], ...] = ()
     tasks: tuple[str, ...] = ()
     count: int = 0
 
@@ -136,6 +137,9 @@ class CockpitState:
             except (OSError, MemoryErrorLocal):
                 LOG.warning("inspector_tasks_unavailable")
                 snapshot = replace(snapshot, tasks=("Задачи недоступны",))
+        plan_cap = self.session.capabilities.get("plan")
+        if isinstance(plan_cap, PlanCapability):
+            snapshot = replace(snapshot, plan=plan_cap.plan.items())
         self.inspector = replace(snapshot, files=tuple(rows[:12]))
         self.update_metrics()
 
@@ -243,6 +247,13 @@ class CockpitState:
             detail = str(call.arguments.get("task_id", call.arguments.get("status", "")))
         elif call.name == "skill_load":
             detail = str(call.arguments.get("name", ""))
+        elif call.name == "plan_update" and not error:
+            plan_cap = self.session.capabilities.get("plan")
+            if isinstance(plan_cap, PlanCapability):
+                steps = plan_cap.plan.items()
+                done = sum(st == "done" for st, _ in steps)
+                detail = f"{done}/{len(steps)}"
+                self.inspector = replace(self.inspector, plan=steps)
         label = safe(f"{call.name} {detail}".strip())
         if not error and any(t.mutating and t.name == call.name for t in self.session.tools):
             self.completed_mutations.append(label)
