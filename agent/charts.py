@@ -113,7 +113,10 @@ def _fmt_num(val: float, unit: str = "") -> str:
         text = f"{val:.1f}"
     else:
         text = f"{val:.2f}".rstrip("0").rstrip(".")
-    return f"{text}{unit}" if unit else text
+    if not unit:
+        return text
+    sep = " " if unit[0].isalnum() else ""
+    return f"{text}{sep}{unit}"
 
 
 def _draw_segment(

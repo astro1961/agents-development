@@ -189,12 +189,38 @@ class Dialog:
     def web(self) -> bool:
         return bool(self.call and self.call.name in {"web_search", "web_extract"})
 
+    def choices(self) -> list[tuple[str, str, bool | Deny | str]]:
+        if not self.call:
+            return []
+        if self.web:
+            return [
+                ("1. Да, разрешить этот вызов", "y/д", True),
+                ("2. Разрешить веб на эту сессию", "s/с", "session"),
+                ("3. Нет, отклонить", "n/н", Deny()),
+            ]
+        return [
+            ("1. Да, разрешить действие", "y/д", True),
+            ("2. Нет, отклонить", "n/н", Deny()),
+        ]
+
     @property
     def hint(self) -> str:
         if self.options:
             return "↑↓ выбор · Enter открыть · Esc отмена"
-        session = " · s/с сессия" if self.web else ""
-        return f"y/д да{session} · n/н/Enter нет · f/п полностью"
+        nums = "1–3" if self.web else "1–2"
+        return f"↑↓ выбор · Enter подтвердить · {nums} · f/п полностью · Esc отмена"
+
+    def choice_lines(self, width: int = 96) -> FormattedText:
+        items = self.choices()
+        lines = FormattedText()
+        for i, (label, keys, _) in enumerate(items):
+            if i:
+                lines.append(("", "\n"))
+            prefix = " ❯ " if i == self.index else "   "
+            style = "class:selected" if i == self.index else ""
+            shown = clip(f"{label}  [{keys}]", max(12, width - 3))
+            lines.append((style, prefix + shown))
+        return lines
 
     def preview(self, width: int = 96) -> FormattedText:
         if self.call:
@@ -225,6 +251,17 @@ class Dialog:
                 self.result = self.options[self.index][1]
                 return True
             return False
+        items = self.choices()
+        if key in ("up", "down") and items:
+            self.index = (self.index + (1 if key == "down" else -1)) % len(items)
+            self.warning = ""
+            return False
+        if key == "enter" and items:
+            self.result = items[self.index][2]
+            return True
+        if key.isdigit() and 1 <= int(key) <= len(items):
+            self.result = items[int(key) - 1][2]
+            return True
         key = key.casefold()
         if key in {"f", "п"}:
             self.full = True
@@ -233,7 +270,7 @@ class Dialog:
         if self.web and key in {"s", "с"}:
             self.result = "session"
             return True
-        verdict = approval_answer("" if key == "enter" else key)
+        verdict = approval_answer(key)
         if verdict is not None:
             self.result = verdict
             return True

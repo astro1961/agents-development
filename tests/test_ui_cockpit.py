@@ -161,7 +161,7 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             answers.append(self.ui.approve(call))
 
         self.ui.handler = handler
-        for key in ("y", "д", "n", "н", "\r"):
+        for key in ("y", "д", "\r", "n", "н", "\x1b"):
             self.pipe.send_text("patch\r")
             await self.wait_for(lambda: self.ui.modal is not None and "sha256:" in self.screen())
             self.pipe.send_text("s")
@@ -171,13 +171,25 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: "конец" in self.screen())
             self.pipe.send_text(key)
             await self.wait_for(lambda: not self.ui.busy and "Подтверждение" not in self.screen())
-        self.assertEqual(answers[:2], [True, True])
-        self.assertEqual(sum(isinstance(v, Deny) for v in answers), 3)
+        self.assertEqual(answers[:3], [True, True, True])
+        self.assertEqual(sum(isinstance(v, Deny) for v in answers[3:]), 3)
+        # Arrow down selects "Нет, отклонить" and Enter confirms that choice.
+        self.pipe.send_text("patch\r")
+        await self.wait_for(lambda: self.ui.modal is not None)
+        self.pipe.send_text("\x1b[B\r")
+        await self.wait_for(lambda: not self.ui.busy and self.ui.modal is None)
+        self.assertIsInstance(answers[-1], Deny)
+        # Digit hotkey "1" approves directly.
+        self.pipe.send_text("patch\r")
+        await self.wait_for(lambda: self.ui.modal is not None)
+        self.pipe.send_text("1")
+        await self.wait_for(lambda: not self.ui.busy and self.ui.modal is None)
+        self.assertIs(answers[-1], True)
         self.pipe.send_text("patch\r")
         await self.wait_for(lambda: self.ui.modal is not None)
         self.pipe.send_text("\x03")
         await self.wait_for(lambda: not self.ui.busy)
-        self.assertEqual(len(answers), 5)
+        self.assertEqual(len(answers), 8)
 
     async def test_web_session_approval_and_reset(self) -> None:
         answers: list[bool | Deny] = []
@@ -188,7 +200,7 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
 
         self.ui.handler = handler
         self.pipe.send_text("web\r")
-        await self.wait_for(lambda: "сессия" in self.screen())
+        await self.wait_for(lambda: "сессию" in self.screen())
         self.pipe.send_text("дв\r")
         await self.wait_for(lambda: "не распознан" in self.screen())
         self.assertEqual(answers, [])
@@ -370,21 +382,34 @@ class CockpitTests(unittest.IsolatedAsyncioTestCase):
     async def test_web_approval_modal_is_compact_word_wrapped_and_inside_chat_pane(self) -> None:
         query = "ethnic composition Tajikistan territories 1900 present statistical data historical"
         call = ToolCall("web_search", {"query": query})
-        worker = threading.Thread(target=self.ui.approve, args=(call,), daemon=True)
+        result_box: list[bool | Deny] = []
+        worker = threading.Thread(
+            target=lambda: result_box.append(self.ui.approve(call)), daemon=True
+        )
         worker.start()
         await self.wait_for(lambda: self.ui.modal is not None)
         await self.wait_for(lambda: "Разрешить веб-вызов?" in self.screen())
         screen = self.screen()
         self.assertIn("statistical", screen)
-        # Modal stays strictly inside the chat pane so ИНСПЕКТОР remains fully visible.
+        # Docked menu stays inside the chat pane above the input box so ИНСПЕКТОР remains visible.
         self.assertIn("ИНСПЕКТОР", screen)
+        self.assertIn("❯ 1. Да, разрешить этот вызов", screen)
+        self.assertIn("2. Разрешить веб на эту сессию", screen)
+        self.assertIn("3. Нет, отклонить", screen)
         lines = screen.splitlines()
         top_i = next(i for i, ln in enumerate(lines) if "Разрешить веб-вызов?" in ln)
-        bot_i = next(i for i, ln in enumerate(lines) if "y/д да" in ln)
-        self.assertLessEqual(bot_i - top_i, 8)
-        self.pipe.send_text("n")
+        bot_i = next(i for i, ln in enumerate(lines) if "↑↓ выбор" in ln)
+        self.assertLessEqual(bot_i - top_i, 9)
+        # Dock sits at the bottom of the chat pane (directly above the footer rule).
+        self.assertEqual(len(lines) - 3, bot_i)
+        # Move down twice to "3. Нет, отклонить" and confirm with Enter.
+        self.pipe.send_text("\x1b[B\x1b[B")
+        await self.wait_for(lambda: "❯ 3. Нет, отклонить" in self.screen())
+        self.pipe.send_text("\r")
         await self.wait_for(lambda: self.ui.modal is None)
         worker.join(timeout=2)
+        self.assertEqual(len(result_box), 1)
+        self.assertIsInstance(result_box[0], Deny)
 
     async def test_inspector_wraps_long_model_and_task_without_ellipsis(self) -> None:
         from agent.ui.layout import _inspector

@@ -102,3 +102,17 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(len(bar_lines), 2)
         axis_cols = [get_cwidth(line.split("│", 1)[0]) for line in bar_lines]
         self.assertEqual(axis_cols[0], axis_cols[1])
+
+        # Word units get a separating space ("15 литры"), symbolic units stay attached ("84.3%").
+        word_unit_spec = {
+            "type": "line",
+            "title": "Алкоголь",
+            "unit": "литры",
+            "x": ["1905", "2024"],
+            "series": [{"name": "РФ", "values": [3.5, 15.0]}],
+        }
+        wu_rows = render_chart(json.dumps(word_unit_spec, ensure_ascii=False), width=64)
+        assert wu_rows is not None
+        wu_text = "\n".join("".join(v for _, v in row) for row in wu_rows)
+        self.assertIn("15 литры", wu_text)
+        self.assertNotIn("15литры", wu_text)

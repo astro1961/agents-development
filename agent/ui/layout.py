@@ -483,25 +483,35 @@ class Cockpit(CockpitState):
                 self.touched,
             )
 
-        def modal_width() -> int:
-            chat_w = max(20, self.width - self.panel_width - 2)
-            return max(20, min(84, chat_w - 4))
+        def dock_width() -> int:
+            return max(20, self.width - self.panel_width - 2)
 
-        def modal_height() -> int:
+        def preview_height() -> int:
             dialog = self.modal
             if dialog is None:
                 return 1
-            inner_w = max(1, modal_width() - 4)
+            inner_w = max(12, dock_width() - 2)
             rows_needed = len(_wrap_modal_lines(dialog.preview(inner_w), inner_w))
-            warning_row = 1 if dialog.warning else 0
-            # Frame borders (2) + rule (1) + hint (1) + optional warning row + content.
-            cap = min(22, max(6, self.app.output.get_size().rows - 6))
-            return max(6, min(cap, rows_needed + 4 + warning_row))
+            chrome = 6 + len(dialog.choices()) + (1 if dialog.warning else 0)
+            max_cap = 26 if dialog.full else 14
+            cap = min(max_cap, max(3, self.app.output.get_size().rows - chrome - 2))
+            return max(1, min(cap, rows_needed))
+
+        def choice_height() -> int:
+            dialog = self.modal
+            return max(1, len(dialog.choices())) if dialog and dialog.call else 1
+
+        def choice_rows() -> FormattedText:
+            dialog = self.modal
+            if not dialog or not dialog.call:
+                return FormattedText()
+            return dialog.choice_lines(max(16, dock_width() - 2))
 
         def padded(window: Window) -> VSplit:
             return VSplit([Window(width=1), window, Window(width=1)])
 
         active = Condition(lambda: self.modal is not None)
+        has_call = Condition(lambda: bool(self.modal and self.modal.call))
         has_warning = Condition(lambda: bool(self.modal and self.modal.warning))
         prompt = Frame(
             VSplit(
@@ -509,49 +519,66 @@ class Cockpit(CockpitState):
             ),
             style="class:input",
         )
-        overlay = Frame(
-            HSplit(
-                [
-                    padded(Window(self.preview, always_hide_cursor=True)),
-                    rule(),
-                    ConditionalContainer(
-                        padded(
-                            Window(
-                                FormattedTextControl(
-                                    lambda: self.modal.warning if self.modal else ""
-                                ),
-                                height=1,
-                                style="class:warning",
+        dock = HSplit(
+            [
+                Window(height=1, char="─", style="class:accent"),
+                padded(
+                    Window(
+                        FormattedTextControl(
+                            lambda: (
+                                [("class:accent bold", f"◆ {self.modal.title}")]
+                                if self.modal
+                                else []
                             )
                         ),
-                        has_warning,
-                    ),
+                        height=1,
+                    )
+                ),
+                padded(Window(self.preview, height=preview_height, always_hide_cursor=True)),
+                ConditionalContainer(
                     padded(
                         Window(
-                            FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
-                            height=1,
-                            style="class:accent",
+                            FormattedTextControl(choice_rows),
+                            height=choice_height,
+                            always_hide_cursor=True,
                         )
                     ),
-                ]
-            ),
-            title=lambda: self.modal.title if self.modal else "",
+                    has_call,
+                ),
+                ConditionalContainer(
+                    padded(
+                        Window(
+                            FormattedTextControl(lambda: self.modal.warning if self.modal else ""),
+                            height=1,
+                            style="class:warning",
+                        )
+                    ),
+                    has_warning,
+                ),
+                padded(
+                    Window(
+                        FormattedTextControl(lambda: self.modal.hint if self.modal else ""),
+                        height=1,
+                        style="class:meta",
+                    )
+                ),
+            ]
         )
         menu = CompletionsMenu(max_height=6, extra_filter=~active)
         transcript = FloatContainer(
             content=Window(self.feed, always_hide_cursor=True),
             floats=[
                 Float(bottom=0, xcursor=True, attach_to_window=self.editor, content=menu),
-                Float(
-                    content=ConditionalContainer(overlay, active),
-                    width=modal_width,
-                    height=modal_height,
-                    z_index=100,
-                ),
             ],
         )
         left = HSplit(
-            [Window(FormattedTextControl(self._header), height=1), rule(), transcript, prompt]
+            [
+                Window(FormattedTextControl(self._header), height=1),
+                rule(),
+                transcript,
+                ConditionalContainer(dock, active),
+                ConditionalContainer(prompt, ~active),
+            ]
         )
         right = ConditionalContainer(
             VSplit(
@@ -725,7 +752,7 @@ class Cockpit(CockpitState):
             # Don't mistake the leading д in a word or typo such as "дв" for consent.
             if key == "enter" and self._answer:
                 key = self._answer
-            elif key not in {"escape", "paste"} and (
+            elif key not in {"escape", "paste", "up", "down", "enter"} and (
                 self._answer or key.casefold() in {"д", "y", "с", "s"}
             ):
                 self._answer = (self._answer + key)[:12]
@@ -740,6 +767,12 @@ class Cockpit(CockpitState):
             dialog.done.set()
         elif dialog.full:
             self.preview.offset = 0
+        elif dialog.options and key in ("up", "down"):
+            page = max(1, self.preview.page)
+            if dialog.index < self.preview.offset:
+                self.preview.offset = dialog.index
+            elif dialog.index >= self.preview.offset + page:
+                self.preview.offset = dialog.index - page + 1
         self.invalidate()
 
     def _keys(self) -> KeyBindings:
