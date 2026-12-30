@@ -200,6 +200,8 @@ flowchart TD
 
 ## Проверка и сопровождение
 
+В `tests/test_guardrails.py` предел CPU-времени для проверки каждого из четырёх длинных входов `has_secret` составляет 250 мс.
+
 - [Тесты Cockpit](tests/test_ui_cockpit.py) выполняются в `make check` с `create_pipe_input` и `DummyOutput`. Ручная проверка в TTY — `smith --demo` и `smith --demo --classic`.
 
 - `make check` — автономные юнит-тесты (`unittest`), `ruff check`, `ruff format --check`, `mypy --strict` (включая `evals/`).

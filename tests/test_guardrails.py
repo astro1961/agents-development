@@ -127,9 +127,10 @@ class Guardrails(unittest.TestCase):
             "-----BEGIN " * 2000,
             "bearer " + "a" * 20000 + " ",
         ):
-            t0 = time.monotonic()
+            # Measure regex work without charging time spent waiting for CPU on busy runners.
+            started = time.thread_time()
             has_secret(sample)
-            self.assertLess(time.monotonic() - t0, 0.25)
+            self.assertLess(time.thread_time() - started, 0.25)
 
     def test_public_url_blocks_idna_ipv6_embedded_and_mismatched_ports(self) -> None:
         for bad in (
