@@ -4,7 +4,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
-from .capabilities import BUILTINS, Factory
+from .capabilities import BUILTINS, Factory, FilesCapability, GraphicsCapability
 from .config import Profile
 from .conversation import Archive
 from .credentials import NVIDIA, credential
@@ -38,7 +38,8 @@ def open_session(
 ) -> Iterator[Session]:
     selected = set(profile.toolsets)
     extra = capabilities or {}
-    if extra.keys() & BUILTINS.keys() or selected - BUILTINS.keys() - extra.keys():
+    groups = BUILTINS.keys() | {"graphics"}
+    if extra.keys() & groups or selected - groups - extra.keys():
         raise ValueError("Unknown or duplicate capability")
     enabled = selected | {"basic"}
     with ExitStack() as stack:
@@ -51,6 +52,11 @@ def open_session(
             }
         except (OSError, UnicodeError) as exc:
             raise MemoryErrorLocal("Ошибка загрузки профиля") from exc
+        if "graphics" in selected:
+            files = active.get("files")
+            if not isinstance(files, FilesCapability):
+                raise ValueError("graphics requires files")
+            active["graphics"] = GraphicsCapability(files.workspace)
         allowed = set(profile.tools)
         tools: list[Tool] = []
         commands: set[str] = set()

@@ -15,12 +15,11 @@ from dataclasses import dataclass
 
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
-from .files import Workspace
+from .files import MAX_IMAGE_BYTES, Workspace
 from .observability import LOG, safe
 from .tools import InvalidArguments, RejectedArguments
 from .ui import theme
 
-_MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _MAX_CHAFA_STDOUT = 512 * 1024
 _KITTY_PLACEHOLDER = "\U0010eeee"
 # Official Kitty Graphics Protocol row/column diacritics (indices 0..63).
@@ -129,7 +128,7 @@ def load_workspace_image(workspace: Workspace, raw_path: str) -> ImageMeta | Non
     if not cleaned or "://" in cleaned:
         return None
     try:
-        rel, data = workspace.open_read_bytes(cleaned, max_bytes=_MAX_IMAGE_BYTES)
+        rel, data = workspace.open_read_bytes(cleaned, max_bytes=MAX_IMAGE_BYTES)
     except (OSError, ValueError, InvalidArguments, RejectedArguments):
         return None
     detected = _detect_image(data)

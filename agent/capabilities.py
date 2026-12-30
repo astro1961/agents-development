@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
 from .files import Workspace, resolve_workspace
+from .graphics import Graphics
 from .memory import Memory, MemoryErrorLocal
 from .plan import WorkPlan
 from .providers import Answer
@@ -187,6 +188,14 @@ class FilesCapability(Capability):
 
     def context(self) -> str:
         return f"Рабочая папка: {self.workspace.root}"
+
+
+class GraphicsCapability(Capability):
+    def __init__(self, workspace: Workspace) -> None:
+        self.graphics = Graphics(workspace)
+
+    def tools(self) -> tuple[Tool, ...]:
+        return self.graphics.tools()
 
 
 class TasksCapability(Capability):

@@ -1,0 +1,218 @@
+"""Bounded drawing vocabulary. Only Smith constructs SVG elements and attributes."""
+
+import json
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping
+
+from .storage import has_secret
+from .tools import InvalidArguments, RejectedArguments
+
+MAX_SPEC = 24576
+MAX_SIDE = 2048
+INK = "#172C42"
+PAPER = "#F7F9FC"
+_COLOR = re.compile(r"#[0-9a-fA-F]{6}|none")
+Layer = Mapping[str, object]
+
+
+def _numeric(
+    layer: Layer, key: str, lo: int = -4096, hi: int = 4096, default: float | None = None
+) -> float:
+    n = layer.get(key, default)
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or not lo <= n <= hi:
+        raise InvalidArguments(f"{key} должно быть числом от {lo} до {hi}")
+    return float(n)
+
+
+def _color(layer: Layer, key: str, default: str) -> str:
+    value = layer.get(key, default)
+    if not isinstance(value, str) or not _COLOR.fullmatch(value):
+        raise InvalidArguments(f"{key} требует цвет #RRGGBB или none")
+    return value
+
+
+def _keys(layer: Layer, allowed: str) -> None:
+    unknown = layer.keys() - set(allowed.split())
+    if unknown:
+        raise InvalidArguments("Неизвестные поля макета. Проверьте формат слоёв.")
+
+
+def _check_strings(value: object) -> None:
+    if isinstance(value, str):
+        if has_secret(value):
+            raise RejectedArguments
+        if not value.isprintable():
+            raise InvalidArguments("Подписи должны быть однострочными")
+    elif isinstance(value, list):
+        for item in value:
+            _check_strings(item)
+    elif isinstance(value, dict):
+        for key, v in value.items():
+            _check_strings(key)
+            _check_strings(v)
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise InvalidArguments("В JSON повторяются ключи")
+    return result
+
+
+def parse_spec(raw: str) -> dict[str, object]:
+    if not raw or len(raw) > MAX_SPEC or len(raw.encode("utf-8", errors="replace")) > MAX_SPEC:
+        raise InvalidArguments("Размер spec должен быть от 1 до 24 КиБ")
+    try:
+        value = json.loads(raw, object_pairs_hook=_unique)
+        _check_strings(value)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidArguments("Нужна корректная строка JSON в spec") from exc
+    if not isinstance(value, dict):
+        raise InvalidArguments("В spec нужен объект JSON")
+    return value
+
+
+def element(parent: ET.Element, tag: str, **fields: object) -> ET.Element:
+    return ET.SubElement(parent, tag, {k.replace("_", "-"): str(v) for k, v in fields.items()})
+
+
+def canvas(width: int, height: int, background: str) -> ET.Element:
+    root = ET.Element(
+        "svg", xmlns="http://www.w3.org/2000/svg", width=str(width), height=str(height)
+    )
+    element(root, "rect", width=width, height=height, fill=background)
+    return root
+
+
+def label(
+    root: ET.Element,
+    text: str,
+    x: float,
+    y: float,
+    size: float,
+    color: str = INK,
+    *,
+    anchor: str = "start",
+    weight: int = 400,
+) -> None:
+    element(
+        root,
+        "text",
+        x=x,
+        y=y,
+        font_family="DejaVu Sans",
+        font_weight=weight,
+        font_size=size,
+        fill=color,
+        text_anchor=anchor,
+    ).text = text
+
+
+def _shape(root: ET.Element, layer: Layer) -> None:
+    kind = layer.get("type")
+    fill = _color(layer, "fill", INK)
+    stroke = _color(layer, "stroke", "none")
+    sw = _numeric(layer, "stroke_width", 0, 100, 2)
+    if kind in ("polygon", "polyline"):
+        _keys(layer, "type points fill stroke stroke_width")
+        points = layer.get("points")
+        if not isinstance(points, list) or not 2 <= len(points) <= 200:
+            raise InvalidArguments("points требует от 2 до 200 пар [x,y]")
+        coords = []
+        for point in points:
+            if not isinstance(point, list) or len(point) != 2:
+                raise InvalidArguments("Нужны пары [x,y]")
+            x, y = (_numeric({"coordinate": v}, "coordinate") for v in point)
+            coords.append(f"{x},{y}")
+        element(
+            root,
+            str(kind),
+            points=" ".join(coords),
+            fill=fill if kind == "polygon" else "none",
+            stroke=stroke if kind == "polygon" else _color(layer, "stroke", INK),
+            stroke_width=sw,
+            stroke_linejoin="round",
+        )
+        return
+    x, y = _numeric(layer, "x"), _numeric(layer, "y")
+    if kind == "rect":
+        _keys(layer, "type x y width height fill radius stroke stroke_width")
+        element(
+            root,
+            "rect",
+            x=x,
+            y=y,
+            width=_numeric(layer, "width", 1),
+            height=_numeric(layer, "height", 1),
+            rx=_numeric(layer, "radius", 0, 2048, 0),
+            fill=fill,
+            stroke=stroke,
+            stroke_width=sw,
+        )
+    elif kind == "circle":
+        _keys(layer, "type x y radius fill stroke stroke_width")
+        element(
+            root,
+            "circle",
+            cx=x,
+            cy=y,
+            r=_numeric(layer, "radius", 1),
+            fill=fill,
+            stroke=stroke,
+            stroke_width=sw,
+        )
+    elif kind == "line":
+        _keys(layer, "type x y x2 y2 stroke stroke_width")
+        element(
+            root,
+            "line",
+            x1=x,
+            y1=y,
+            x2=_numeric(layer, "x2"),
+            y2=_numeric(layer, "y2"),
+            stroke=_color(layer, "stroke", INK),
+            stroke_width=sw,
+            stroke_linecap="round",
+        )
+    elif kind == "text":
+        _keys(layer, "type x y text size weight anchor fill")
+        text = layer.get("text")
+        anchor = layer.get("anchor", "start")
+        weight = layer.get("weight", 400)
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300:
+            raise InvalidArguments("text требует строку длиной 1–300 символов")
+        if anchor not in ("start", "middle", "end") or weight not in (400, 700):
+            raise InvalidArguments("anchor=start|middle|end, weight=400|700")
+        label(
+            root,
+            text,
+            x,
+            y,
+            _numeric(layer, "size", 6, 300, 32),
+            fill,
+            anchor=str(anchor),
+            weight=700 if weight == 700 else 400,
+        )
+    else:
+        raise InvalidArguments("Нужен type rect, circle, line, polygon, polyline или text")
+
+
+def draw(spec: Layer) -> ET.Element:
+    _keys(spec, "width height background layers")
+    w, h = spec.get("width", 1200), spec.get("height", 720)
+    if (
+        type(w) is not int
+        or type(h) is not int
+        or not (64 <= w <= MAX_SIDE and 64 <= h <= MAX_SIDE)
+    ):
+        raise InvalidArguments("width и height — целые от 64 до 2048")
+    layers = spec.get("layers")
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 160:
+        raise InvalidArguments("В layers нужен список из 1–160 слоёв")
+    root = canvas(w, h, _color(spec, "background", PAPER))
+    for layer in layers:
+        if not isinstance(layer, dict):
+            raise InvalidArguments("Каждый слой должен быть объектом")
+        _shape(root, layer)
+    return root

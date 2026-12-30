@@ -20,6 +20,7 @@ from .checkpoint import (
     _workspace,
     session_tasks,
 )
+from .graphics import validate_request
 from .guard import Approval, Deny, TaskEvents
 from .harness import Session
 from .observability import LOG, public_status, safe
@@ -35,6 +36,7 @@ from .providers import (
 )
 from .storage import MemoryErrorLocal, mask_secrets
 from .tools import (
+    IMAGE_TOOLS,
     ActionError,
     InvalidArguments,
     RejectedArguments,
@@ -181,7 +183,12 @@ def run_task(
         cleaned = clean_optional_args(spec, call.arguments)
         call = replace(call, arguments=MappingProxyType(cleaned))
         try:
-            return call, session.resolve(call)
+            tool = session.resolve(call)
+            if call.name in IMAGE_TOOLS:
+                validate_request(call.name, call.arguments)
+            return call, tool
+        except RejectedArguments:
+            return "Ошибка: аргументы запрещены политикой."
         except InvalidArguments as exc:
             reason = safe(str(exc))[:180] or "недопустимые аргументы"
             return f"Ошибка аргументов ({reason}). Исправь параметры по описанию."

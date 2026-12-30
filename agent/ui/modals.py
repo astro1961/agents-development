@@ -11,7 +11,7 @@ from ..config import load_models
 from ..guard import Deny, approval_answer
 from ..harness import Session
 from ..observability import safe
-from ..tools import ToolCall
+from ..tools import IMAGE_TOOLS, ToolCall
 from .theme import clip
 
 
@@ -40,6 +40,16 @@ def format_approval_preview(
     name = call.name
     frags: list[tuple[str, str]] = [("bold #e0af68", f"  Подтверждение · {name}")]
     truncated = False
+
+    if name in IMAGE_TOOLS:
+        path = safe(str(args.get("path", "")))
+        frags.append(("bold", f"\n  Новый PNG · {path}"))
+        value = safe(str(args.get("spec", "")))
+        shown, clipped = (value, False) if full else _clip_line(value, 300)
+        frags.append(("", f"\n  Локальная отрисовка · {shown}"))
+        if clipped:
+            frags.append(("italic", f"\n  sha256:{_payload_digest(call)} · {full_hint}"))
+        return FormattedText(frags)
 
     if name == "file_patch":
         path = safe(str(args.get("path", "")))

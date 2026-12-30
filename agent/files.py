@@ -41,6 +41,7 @@ MAX_PDF_BYTES = 5 * 1024 * 1024
 MAX_PDF_TIMEOUT = 15.0
 MAX_DOCX_XML_BYTES = 10 * 1024 * 1024
 MAX_DOCX_ENTRIES = 200
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_WRITE_BYTES = 128 * 1024
 MAX_SEARCH_FILES = 200
 MAX_LIST_DEPTH = 4
@@ -693,6 +694,26 @@ class Workspace:
         if text is None:
             raise ValueError("binary_file")
         return rel, text
+
+    def check_new_file(self, parts: tuple[str, ...]) -> None:
+        """Preflight expensive generation. Publication still uses exclusive creation."""
+        try:
+            with self._open_dir(parts[:-1]) as fd:
+                os.lstat(parts[-1], dir_fd=fd)
+        except FileNotFoundError:
+            return
+        raise FileExistsError
+
+    def create_png(self, parts: tuple[str, ...], data: bytes) -> str:
+        rel = "/".join(parts)
+        if self.normalize_path(rel) != parts or not rel.lower().endswith(".png"):
+            raise RejectedArguments
+        if len(data) > MAX_IMAGE_BYTES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise InvalidArguments("Нужен PNG не больше 5 МиБ")
+        with self._open_dir(parts[:-1], create=True) as fd, self._lock_dir(fd):
+            self._publish_bytes(fd, parts[-1], data, create_only=True, target_mode=None)
+            self.last_write = (rel, sha256(data).hexdigest())
+        return rel
 
     def write_text(
         self,

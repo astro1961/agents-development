@@ -41,7 +41,7 @@ class _Series:
 
 
 @dataclass(frozen=True)
-class _ChartSpec:
+class ChartSpec:
     kind: str
     title: str
     unit: str
@@ -61,7 +61,7 @@ def _finite_number(value: object) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def _parse_spec(raw: str) -> _ChartSpec | None:
+def parse_chart(raw: str) -> ChartSpec | None:
     if not raw or len(raw.encode("utf-8")) > _MAX_CHART_BYTES:
         return None
     try:
@@ -113,10 +113,10 @@ def _parse_spec(raw: str) -> _ChartSpec | None:
         return None
     if kind == "bar" and (len(series) != 1 or min(values) < 0 or y_min not in (None, 0)):
         return None
-    return _ChartSpec(kind, title, unit, labels, tuple(series), y_min, y_max)
+    return ChartSpec(kind, title, unit, labels, tuple(series), y_min, y_max)
 
 
-def _fmt_num(val: float, unit: str = "") -> str:
+def format_number(val: float, unit: str = "") -> str:
     if 0 < abs(val) < 0.01:
         text = f"{val:.3g}"
     elif val.is_integer():
@@ -230,7 +230,7 @@ def _render_x_axis(labels: tuple[str, ...], plot_cols: int, pad_left: int) -> st
     return " " * pad_left + "".join(c for c in canvas if c is not None).rstrip()
 
 
-def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
+def _render_line(spec: ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     all_vals = [v for s in spec.series for v in s.values if v is not None]
     lo = spec.y_min if spec.y_min is not None else min(all_vals)
     hi = spec.y_max if spec.y_max is not None else max(all_vals)
@@ -239,9 +239,9 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     if lo == hi:
         lo -= 1.0
         hi += 1.0
-    tick_hi = _fmt_num(hi, spec.unit)
-    tick_mid = _fmt_num((lo + hi) / 2, spec.unit)
-    tick_lo = _fmt_num(lo, spec.unit)
+    tick_hi = format_number(hi, spec.unit)
+    tick_mid = format_number((lo + hi) / 2, spec.unit)
+    tick_lo = format_number(lo, spec.unit)
     label_w = max(get_cwidth(tick_hi), get_cwidth(tick_mid), get_cwidth(tick_lo), 4)
     plot_cols = max(16, min(68, width - label_w - 4))
     plot_rows = max(6, min(14, round(plot_cols * 0.24)))
@@ -337,9 +337,9 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     for s_idx, s in enumerate(spec.series):
         valid = [v for v in s.values if v is not None]
         summary = (
-            f"{_fmt_num(valid[0], spec.unit)} → {_fmt_num(valid[-1], spec.unit)}"
+            f"{format_number(valid[0], spec.unit)} → {format_number(valid[-1], spec.unit)}"
             if len(valid) >= 2
-            else _fmt_num(valid[0], spec.unit)
+            else format_number(valid[0], spec.unit)
         )
         color = _SERIES_STYLES[s_idx % len(_SERIES_STYLES)]
         item_spans = [
@@ -364,12 +364,12 @@ def _render_line(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     return lines
 
 
-def _render_bar(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
+def _render_bar(spec: ChartSpec, width: int) -> list[list[tuple[str, str]]]:
     s = spec.series[0]
     valid = [v for v in s.values if v is not None]
     hi = spec.y_max or max(valid) or 1.0
     label_w = min(24, max(get_cwidth(x) for x in spec.labels))
-    val_strs = [_fmt_num(v, spec.unit) if v is not None else "—" for v in s.values]
+    val_strs = [format_number(v, spec.unit) if v is not None else "—" for v in s.values]
     val_w = max(get_cwidth(v) for v in val_strs)
     bar_w = max(10, min(48, width - label_w - val_w - 8))
     lines: list[list[tuple[str, str]]] = []
@@ -392,7 +392,7 @@ def _render_bar(spec: _ChartSpec, width: int) -> list[list[tuple[str, str]]]:
 
 def render_chart(raw: str, width: int) -> list[list[tuple[str, str]]] | None:
     """Return styled chart lines for a ```chart JSON block, or None if invalid."""
-    spec = _parse_spec(raw)
+    spec = parse_chart(raw)
     if spec is None:
         return None
     safe_width = max(32, width)

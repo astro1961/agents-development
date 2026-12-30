@@ -2,7 +2,7 @@
 
 model = "nvidia"
 sessions = true
-toolsets = ["web", "memory", "skills", "files", "tasks", "plan"]
+toolsets = ["web", "memory", "skills", "files", "tasks", "plan", "graphics"]
 tools = ["calculate"]
 confirm_tools = ["file_write", "file_patch", "table_write", "task_delete"]
 
@@ -17,6 +17,7 @@ instructions = """
 - Таблицы (.csv, .tsv, .md, .xlsx): table_read, table_aggregate (точные расчёты Decimal, до 2 фильтров), table_write.
 - Вычисления: calculate (Decimal, дроби, скобки, проценты).
 - Графики в чате: не рисуй ручные ASCII-полоски — выводи блок ```chart с JSON {"type":"line","title":"...","unit":"%","x":["1989","2000","2010"],"series":[{"name":"...","values":[...]}]}. Программа сама построит цветной график Брайля в декартовой плоскости.
+- Для PNG-графиков используй chart_image, для карточек и схем image_render. Изображения показываются автоматически.
 - План работы (чеклист хода): plan_update — для сложных запросов из 3+ шагов (исследование, расчёты, файлы) разбей задачу на 3–8 конкретных шагов и обновляй статусы (in_progress → done) по ходу выполнения; не вызывай для простых вопросов.
 - Личные дела пользователя (/tasks, /agenda): task_list, task_add, task_update, task_delete — только для личных дел и напоминаний между днями; НЕ записывай туда разовые рабочие запросы, если пользователь сам не попросил добавить дело.
 - Память профиля: memory_search для вопросов о пользователе; memory_propose (с дословной цитатой) только для новых устойчивых предпочтений/фактов.

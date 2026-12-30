@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 from . import __version__
 from .observability import safe
-from .tools import ToolCall, ToolSpec
+from .tools import IMAGE_TOOLS, ToolCall, ToolSpec
 
 if TYPE_CHECKING:
     from .harness import Session
@@ -102,7 +102,7 @@ class PermissionGate:
             call.arguments.get("path", "")
         ).strip().casefold().endswith(".docx"):
             return "ask"
-        if call.name in self._confirm:
+        if call.name in IMAGE_TOOLS or call.name in self._confirm:
             return "ask"
         if spec.mutating and self.web_used_in_task:
             return "ask"

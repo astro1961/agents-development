@@ -7,17 +7,17 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .files import Workspace, normalize_rel, resolve_workspace
+from .files import MAX_IMAGE_BYTES, MAX_READ_BYTES, Workspace, normalize_rel, resolve_workspace
 from .observability import LOG
 from .providers import Turn
 from .storage import MemoryErrorLocal
 from .tasks import Tasks
-from .tools import ToolCall
+from .tools import IMAGE_TOOLS, ToolCall
 
 if TYPE_CHECKING:
     from .harness import Session
 
-FILE_TOOLS = frozenset({"file_write", "file_patch", "table_write"})
+FILE_TOOLS = IMAGE_TOOLS | frozenset({"file_write", "file_patch", "table_write"})
 TASK_TOOLS = frozenset({"task_add", "task_update", "task_delete"})
 _HEX = re.compile("[a-f0-9]{64}")
 _CONFLICT = "Состояние записи изменилось. Проверьте результат и начните новый диалог через /new."
@@ -113,7 +113,8 @@ class Receipt:
             ws = _workspace(session)
             if not ws or self.target != "/".join(normalize_rel(self.target)):
                 raise CheckpointConflict(_CONFLICT)
-            _, raw = ws.open_read_bytes(self.target)
+            size = MAX_IMAGE_BYTES if self.name in IMAGE_TOOLS else MAX_READ_BYTES
+            _, raw = ws.open_read_bytes(self.target, max_bytes=size)
             actual = sha256(raw).hexdigest()
         else:
             tasks = session_tasks(session)

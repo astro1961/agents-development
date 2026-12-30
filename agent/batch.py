@@ -9,10 +9,13 @@ from .conversation import Transcript
 from .guard import StepStatus, TaskEvents
 from .observability import safe
 from .providers import Message
-from .tools import ToolCall
+from .tools import IMAGE_TOOLS, ToolCall
 
 
 def mutation_target(call: ToolCall) -> tuple[tuple[str, ...], str]:
+    if call.name in IMAGE_TOOLS:
+        path = str(call.arguments.get("path", "")).strip()
+        return (call.name, Path(path).as_posix()), f"{call.name} {safe(path)[:80]}"
     if call.name in {"file_write", "file_patch", "table_write"} and "path" in call.arguments:
         raw_path = str(call.arguments["path"]).strip()
         norm = Path(raw_path).as_posix() if raw_path else ""
