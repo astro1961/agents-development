@@ -1,4 +1,49 @@
-# Model registry: transport and generation parameters only (no agent instructions or tools).
+# Unified registry of providers, chat models, image models, and defaults.
+# Model names, provider URLs, and credential env/file names live only here.
+
+[defaults]
+chat_model = "nvidia"
+image_model = "cloudflare"
+
+[providers.nvidia]
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+key_file = "llm/providers.env"
+protocol = "openai_chat"
+thinking_style = "chat_template"
+
+[providers.alibaba]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+api_key_env = "ALIBABA_API_KEY"
+key_file = "alibaba"
+protocol = "openai_chat"
+thinking_style = "reasoning_effort"
+
+[providers.cloudflare]
+base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "CLOUDFLARE_API_TOKEN"
+key_file = "cloudflare-workers"
+account_id_env = "CLOUDFLARE_ACCOUNT_ID"
+protocol = "openai_chat"
+thinking_style = "reasoning_effort"
+single_tool_call = true
+numeric_workaround = true
+
+[providers.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GOOGLE_API_KEY"
+key_file = "geminiapikey-*"
+protocol = "openai_chat"
+thinking_style = "reasoning_effort"
+thought_signature = true
+
+[providers.local]
+base_url = "http://127.0.0.1:11434/v1"
+protocol = "openai_chat"
+thinking_style = "reasoning_effort"
+
+[providers.demo]
+protocol = "demo"
 
 [models.nvidia]
 provider = "nvidia"
@@ -7,42 +52,36 @@ max_tokens = 8192
 final_thinking = false
 
 [models.alibaba]
-provider = "openai_compatible"
+provider = "alibaba"
 name = "qwen-flash"
-base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-api_key_env = "ALIBABA_API_KEY"
 max_tokens = 8192
 temperature = 0
 
 [models.cloudflare]
-provider = "openai_compatible"
+provider = "cloudflare"
 name = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-api_key_env = "CLOUDFLARE_API_TOKEN"
 max_tokens = 8192
 temperature = 0
+image_model = "cloudflare"
 
 [models.gemini]
-provider = "openai_compatible"
+provider = "gemini"
 name = "gemini-3.1-flash-lite"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-api_key_env = "GOOGLE_API_KEY"
 final_thinking = "auto"
 max_tokens = 8192
+image_model = "gemini"
 
 [models.gemini35]
-provider = "openai_compatible"
+provider = "gemini"
 name = "gemini-3.5-flash-lite"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-api_key_env = "GOOGLE_API_KEY"
 final_thinking = "auto"
 max_tokens = 8192
+image_model = "gemini"
 
 [models.local]
 ollama = true
-provider = "openai_compatible"
+provider = "local"
 name = "qwen3:8b"
-base_url = "http://127.0.0.1:11434/v1"
 max_tokens = 4096
 temperature = 0
 thinking = false
@@ -50,3 +89,17 @@ thinking = false
 [models.demo]
 provider = "demo"
 name = "demo"
+
+[image_models.cloudflare]
+provider = "cloudflare"
+protocol = "cloudflare_run"
+name = "@cf/black-forest-labs/flux-1-schnell"
+free = true
+aspect_ratios = ["1:1"]
+
+[image_models.gemini]
+provider = "gemini"
+protocol = "gemini_interactions"
+name = "gemini-3.1-flash-image"
+free = false
+aspect_ratios = ["1:1", "3:4", "4:3", "9:16", "16:9"]
