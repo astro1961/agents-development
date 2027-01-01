@@ -10,7 +10,7 @@ from functools import partial
 from .chart_image import chart_svg
 from .drawing import draw, parse_spec
 from .files import MAX_IMAGE_BYTES, Workspace
-from .image_generation import GenerationError, generate, providers, validate_prompt
+from .image_generation import GenerationError, generate, validate_prompt
 from .observability import LOG
 from .raster import normalize_png
 from .storage import has_secret
@@ -123,8 +123,9 @@ def validate_request(name: str, args: Arguments) -> None:
 
 
 class Graphics:
-    def __init__(self, workspace: Workspace) -> None:
+    def __init__(self, workspace: Workspace, *, image_enabled: bool = True) -> None:
         self.workspace = workspace
+        self.image_enabled = image_enabled
 
     def compose(self, spec: dict[str, object], deadline: float) -> ET.Element:
         total = 0
@@ -205,24 +206,7 @@ class Graphics:
             "Слои rect, circle (x,y,radius), line, polygon, polyline, "
             "text (size, weight 400/700, fill #RRGGBB).",
         }
-        cloud = Tool(
-            ToolSpec(
-                "image_generate",
-                "Создать PNG по описанию во внешнем сервисе. Только по запросу пользователя.",
-                {
-                    "path": Parameter(description="Новый .png"),
-                    "prompt": Parameter(description="Публичное описание в одну строку"),
-                    "provider": Parameter(
-                        "enum", "По умолчанию cloudflare", required=False, choices=providers()
-                    ),
-                },
-                mutating=True,
-                sends_external=True,
-                domain="files",
-            ),
-            partial(self.create, "image_generate"),
-        )
-        return (cloud,) + tuple(
+        local = tuple(
             Tool(
                 ToolSpec(
                     name,
@@ -239,3 +223,25 @@ class Graphics:
             )
             for name, description in descriptions.items()
         )
+        if not self.image_enabled:
+            return local
+        cloud = Tool(
+            ToolSpec(
+                "image_generate",
+                "Создать PNG по описанию во внешнем сервисе. Только по запросу пользователя.",
+                {
+                    "path": Parameter(description="Новый .png"),
+                    "prompt": Parameter(description="Публичное описание"),
+                    "provider": Parameter(
+                        "str",
+                        "Модель генерации из настроек",
+                        required=False,
+                    ),
+                },
+                mutating=True,
+                sends_external=True,
+                domain="files",
+            ),
+            partial(self.create, "image_generate"),
+        )
+        return (cloud,) + local

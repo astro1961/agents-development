@@ -2,7 +2,6 @@
 
 import base64
 import json
-import os
 import re
 import time
 from http.client import HTTPException, HTTPSConnection
@@ -11,7 +10,7 @@ from .config import ImageModelConfig, ProviderConfig, endpoint, load_registry
 from .credentials import credential
 from .files import MAX_IMAGE_BYTES
 from .observability import LOG
-from .storage import has_secret
+from .storage import has_secret, load_settings
 from .tools import Arguments, InvalidArguments, RejectedArguments, text_arg
 
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -21,22 +20,70 @@ class GenerationError(Exception):
     """Public explanation, never includes URLs, response bodies or credentials."""
 
 
-def providers() -> tuple[str, ...]:
+def is_configured(model_key: str) -> bool:
     registry = load_registry()
-    allow_paid = os.environ.get("AGENT_GEMINI_IMAGES") == "1"
-    return tuple(key for key, cfg in registry.image_models.items() if cfg.free or allow_paid)
+    img = registry.image_models.get(model_key)
+    if img is None:
+        return False
+    prov = registry.providers.get(img.provider)
+    if prov is None or not prov.base_url:
+        return False
+    if img.protocol == "cloudflare_run":
+        account = credential(prov.base_url, prov.account_id_env) if prov.account_id_env else ""
+        token = credential(prov.base_url, prov.api_key_env) if prov.api_key_env else ""
+        return bool(re.fullmatch("[a-fA-F0-9]{32}", account) and token)
+    if img.protocol == "gemini_interactions":
+        key = credential(prov.base_url, prov.api_key_env) if prov.api_key_env else ""
+        return bool(key)
+    return False
+
+
+def available_image_models() -> tuple[str, ...]:
+    registry = load_registry()
+    return tuple(key for key in registry.image_models if is_configured(key))
+
+
+def resolve_image_model(
+    *,
+    settings_image_model: str | None = None,
+    chat_model_key: str = "",
+) -> str | None:
+    """Resolve active image model: settings -> chat preset (free only) -> defaults (free only)."""
+    registry = load_registry()
+    if settings_image_model and settings_image_model != "auto":
+        if settings_image_model in registry.image_models and is_configured(settings_image_model):
+            return settings_image_model
+        return None
+    preset = registry.models.get(chat_model_key)
+    if preset and preset.image_model:
+        img = registry.image_models.get(preset.image_model)
+        if img and img.free and is_configured(img.key):
+            return img.key
+    default_key = registry.defaults.image_model
+    default_img = registry.image_models.get(default_key)
+    if default_img and default_img.free and is_configured(default_key):
+        return default_key
+    return None
+
+
+def resolve_for_profile(profile_id: str, chat_model_key: str = "") -> str | None:
+    setting = load_settings(profile_id).get("image_model")
+    return resolve_image_model(
+        settings_image_model=setting if isinstance(setting, str) else None,
+        chat_model_key=chat_model_key,
+    )
 
 
 def validate_prompt(args: Arguments) -> tuple[str, str]:
-    registry = load_registry()
-    provider = text_arg(args, "provider", registry.defaults.image_model)
     prompt = text_arg(args, "prompt")
-    if provider not in providers():
-        raise InvalidArguments("Провайдер генерации отключён")
     if has_secret(prompt):
         raise RejectedArguments
     if not prompt.strip() or not prompt.isprintable() or len(prompt) > 2048:
         raise InvalidArguments("Нужно однострочное описание длиной 1–2048 символов")
+    registry = load_registry()
+    provider = text_arg(args, "provider", registry.defaults.image_model)
+    if provider not in registry.image_models:
+        raise InvalidArguments("Неизвестная модель генерации изображений")
     return provider, prompt
 
 

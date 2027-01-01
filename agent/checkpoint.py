@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .config import load_registry
 from .files import MAX_IMAGE_BYTES, MAX_READ_BYTES, Workspace, normalize_rel, resolve_workspace
 from .observability import LOG
 from .providers import Turn
@@ -60,7 +61,7 @@ def operation_key(call: ToolCall, workspace: Workspace | None = None) -> str:
         if call.name != "file_patch":
             args.setdefault("mode", "create")
         if call.name == "image_generate":
-            args.setdefault("provider", "cloudflare")
+            args.setdefault("provider", load_registry().defaults.image_model)
         if call.name == "table_write":
             args.setdefault("format", Path(str(args["path"])).suffix[1:].casefold())
             args["format"] = str(args["format"]).strip().casefold()

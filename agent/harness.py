@@ -8,6 +8,7 @@ from .checkpoint import Checkpoint
 from .config import Model, Profile
 from .conversation import Archive, Transcript
 from .guard import PermissionGate, build_system_prompt
+from .image_generation import resolve_for_profile
 from .observability import LOG
 from .providers import Answer, Message, Request, Turn
 from .storage import MemoryErrorLocal
@@ -108,6 +109,11 @@ class Session:
             if spec.name == "web_search" and self.web is not None and self.web.searches >= 2:
                 continue
             if spec.name == "web_extract" and self.web is not None and self.web.extracts >= 2:
+                continue
+            if (
+                spec.name == "image_generate"
+                and resolve_for_profile(self._profile.profile_id, self._profile.model_key) is None
+            ):
                 continue
             out.append(spec)
         return tuple(out)

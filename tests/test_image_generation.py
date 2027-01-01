@@ -31,7 +31,6 @@ class ImageGenerationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(isolated_home(self.root))
-        self.enterContext(patch.dict(os.environ, {"AGENT_GEMINI_IMAGES": "0"}))
         self.profile = replace(
             load_profile(),
             workspace=self.root,
@@ -66,11 +65,11 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer test-credential")
         self.conn.close.assert_called_once()
 
-    def test_disabled_gemini_and_stateless_explicit_request(self) -> None:
-        args = {**CALL.arguments, "provider": "gemini"}
+    def test_unknown_provider_and_stateless_explicit_request(self) -> None:
         with self.assertRaises(InvalidArguments):
-            generate(args, time.monotonic() + 5)
+            generate({**CALL.arguments, "provider": "unknown"}, time.monotonic() + 5)
         self.keys.assert_not_called()
+        args = {**CALL.arguments, "provider": "gemini"}
         self.reply(
             {
                 "steps": [
@@ -79,8 +78,7 @@ class ImageGenerationTests(unittest.TestCase):
                 ]
             }
         )
-        with patch.dict(os.environ, {"AGENT_GEMINI_IMAGES": "1"}):
-            self.assertEqual(generate(args, time.monotonic() + 5), RASTER)
+        self.assertEqual(generate(args, time.monotonic() + 5), RASTER)
         self.assertEqual(self.transport.call_args.args[0], "generativelanguage.googleapis.com")
         _, path, raw, headers = self.conn.request.call_args.args
         self.assertEqual(path, "/v1beta/interactions")
@@ -143,7 +141,6 @@ class ImageGenerationTests(unittest.TestCase):
                 on_image.assert_not_called()
         self.assertEqual((self.root / "private-name.png").read_bytes(), b"old")
         self.transport.assert_not_called()
-        self.keys.assert_not_called()
 
     def test_protocol_dispatch_and_custom_registry_image_models(self) -> None:
         import agent.config as cfg
@@ -215,3 +212,130 @@ aspect_ratios = ["1:1", "16:9"]
             self.assertEqual(path, "/v1beta/interactions")
             self.assertEqual(json.loads(raw)["model"], "acme-image-v2")
             self.assertEqual(headers["x-goog-api-key"], "acme-token")
+
+    def test_single_resolver_priority_paid_guard_and_no_agent_gemini_images(self) -> None:
+        import agent.config as cfg
+        from agent.image_generation import available_image_models, resolve_image_model
+
+        custom = self.root / "models.toml"
+        custom.write_text(
+            """
+[defaults]
+chat_model = "free_chat"
+image_model = "def_img"
+
+[providers.p1]
+base_url = "https://p1.example/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "P1_TOKEN"
+account_id_env = "P1_ACCOUNT_ID"
+protocol = "openai_chat"
+
+[providers.p2]
+base_url = "https://p2.example/v1beta/openai"
+api_key_env = "P2_KEY"
+protocol = "openai_chat"
+
+[models.free_chat]
+provider = "p1"
+name = "chat-free"
+image_model = "preset_free"
+
+[models.paid_chat]
+provider = "p2"
+name = "chat-paid"
+image_model = "preset_paid"
+
+[image_models.def_img]
+provider = "p1"
+protocol = "cloudflare_run"
+name = "def/flux"
+free = true
+aspect_ratios = ["1:1"]
+
+[image_models.preset_free]
+provider = "p2"
+protocol = "gemini_interactions"
+name = "free-art"
+free = true
+aspect_ratios = ["1:1"]
+
+[image_models.preset_paid]
+provider = "p2"
+protocol = "gemini_interactions"
+name = "paid-art"
+free = false
+aspect_ratios = ["1:1"]
+""",
+            encoding="utf-8",
+        )
+        with patch.object(cfg, "MODELS_FILE", custom):
+            # All keys present: settings > free preset > default; paid preset never auto-selected.
+            self.assertEqual(
+                resolve_image_model(settings_image_model="preset_paid", chat_model_key="free_chat"),
+                "preset_paid",
+            )
+            self.assertEqual(
+                resolve_image_model(settings_image_model=None, chat_model_key="free_chat"),
+                "preset_free",
+            )
+            self.assertEqual(
+                resolve_image_model(settings_image_model=None, chat_model_key="paid_chat"),
+                "def_img",
+            )
+            self.assertEqual(available_image_models(), ("def_img", "preset_free", "preset_paid"))
+            # Only p2 key present: paid_chat cannot auto-select preset_paid, def_img has no key.
+            self.keys.side_effect = lambda url, name: "p2-key" if name == "P2_KEY" else ""
+            with patch.dict(os.environ, {"AGENT_GEMINI_IMAGES": "1"}):
+                self.assertIsNone(
+                    resolve_image_model(settings_image_model=None, chat_model_key="paid_chat")
+                )
+            # Selected model missing key never silently falls back to another model.
+            self.assertIsNone(
+                resolve_image_model(settings_image_model="def_img", chat_model_key="free_chat")
+            )
+
+    def test_no_keys_omits_tool_even_with_confirm_tools_and_never_approves(self) -> None:
+        self.keys.side_effect = None
+        self.keys.return_value = ""
+        profile = replace(self.profile, confirm_tools=frozenset({"image_generate"}))
+        with open_session(profile) as session:
+            self.assertNotIn("image_generate", {t.name for t in session.tools})
+            approve = Mock(return_value=True)
+            model = Mock()
+            model.complete.side_effect = [CALL, Answer("нет ключа")]
+            run_task("нарисуй", session, model, approve=approve)
+            approve.assert_not_called()
+            self.transport.assert_not_called()
+
+    def test_resolved_image_model_written_before_approval_matches_preview_and_key(self) -> None:
+        from agent.checkpoint import operation_key
+
+        self.reply(
+            {"steps": [{"type": "model_output", "content": [{"type": "image", "data": ENCODED}]}]}
+        )
+        seen_calls: list[ToolCall] = []
+
+        def approve_cb(call: ToolCall) -> bool:
+            seen_calls.append(call)
+            return True
+
+        with (
+            patch("agent.image_generation.load_settings", return_value={"image_model": "gemini"}),
+            patch("agent.graphics.normalize_png", side_effect=lambda data, _t: data),
+            open_session(self.profile) as session,
+        ):
+            model = Mock()
+            model.complete.side_effect = [CALL, Answer("готово")]
+            run_task("нарисуй", session, model, approve=approve_cb)
+
+        self.assertEqual(len(seen_calls), 1)
+        approved_call = seen_calls[0]
+        self.assertEqual(approved_call.arguments.get("provider"), "gemini")
+        preview = "".join(v for _, v, *_ in format_approval_preview(approved_call))
+        self.assertIn("gemini", preview)
+        self.assertIn("gemini-3.1-flash-image", preview)
+        expected_call = ToolCall(
+            "image_generate", {"path": "private-name.png", "prompt": PROMPT, "provider": "gemini"}
+        )
+        self.assertEqual(operation_key(approved_call), operation_key(expected_call))
+        self.assertEqual(self.transport.call_args.args[0], "generativelanguage.googleapis.com")

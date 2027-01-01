@@ -62,7 +62,7 @@ def open_session(
             files = active.get("files")
             if not isinstance(files, FilesCapability):
                 raise ValueError("graphics requires files")
-            active["graphics"] = GraphicsCapability(files.workspace)
+            active["graphics"] = GraphicsCapability(files.workspace, profile)
         allowed = set(profile.tools)
         tools: list[Tool] = []
         commands: set[str] = set()
@@ -74,6 +74,11 @@ def open_session(
             tools.extend(group)
             if name in selected:
                 allowed.update(tool.spec.name for tool in group)
-        bound = replace(profile, tools=frozenset(allowed))
+        registered = {tool.spec.name for tool in tools}
+        confirm_tools = profile.confirm_tools
+        if "graphics" in selected and "image_generate" not in registered:
+            allowed.discard("image_generate")
+            confirm_tools = confirm_tools - {"image_generate"}
+        bound = replace(profile, tools=frozenset(allowed), confirm_tools=confirm_tools)
         LOG.info("toolsets_ready", extra={"rows": len(allowed)})
         yield Session(bound, Registry(*tools), archive=archive, capabilities=active)

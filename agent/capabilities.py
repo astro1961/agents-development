@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Protocol
 from .config import Profile
 from .files import Workspace, resolve_workspace
 from .graphics import Graphics
+from .image_generation import available_image_models, resolve_for_profile
 from .memory import Memory, MemoryErrorLocal
 from .plan import WorkPlan
 from .providers import Answer
@@ -191,8 +192,13 @@ class FilesCapability(Capability):
 
 
 class GraphicsCapability(Capability):
-    def __init__(self, workspace: Workspace) -> None:
-        self.graphics = Graphics(workspace)
+    def __init__(self, workspace: Workspace, profile: Profile | None = None) -> None:
+        enabled = (
+            resolve_for_profile(profile.profile_id, profile.model_key) is not None
+            if profile is not None
+            else bool(available_image_models())
+        )
+        self.graphics = Graphics(workspace, image_enabled=enabled)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.graphics.tools()
