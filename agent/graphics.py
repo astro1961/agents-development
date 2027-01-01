@@ -91,6 +91,10 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
+def has_magick() -> bool:
+    return bool(shutil.which("magick", path="/usr/local/bin:/usr/bin:/bin"))
+
+
 def render_png(root: ET.Element, deadline: float) -> bytes:
     binary = shutil.which("rsvg-convert", path="/usr/local/bin:/usr/bin:/bin")
     if not binary:
@@ -223,7 +227,7 @@ class Graphics:
             )
             for name, description in descriptions.items()
         )
-        if not self.image_enabled:
+        if not self.image_enabled or not has_magick():
             return local
         cloud = Tool(
             ToolSpec(

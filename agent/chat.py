@@ -42,6 +42,7 @@ from .config import (
 )
 from .core import run_task
 from .demo import DemoProvider
+from .graphics import has_magick
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
 from .image_generation import is_configured, resolve_image_model
@@ -998,8 +999,13 @@ class _ChatApp:
             settings_image_model=current_setting,
             chat_model_key=self.session.profile.model_key,
         )
+        magick_ok = has_magick()
         if not arg:
             mode = current_setting or "auto"
+            if not magick_ok:
+                self._say(
+                    "Инструмент image_generate отключён: не найдена утилита magick (ImageMagick 7)."
+                )
             if active and active in models:
                 cfg = models[active]
                 tier = "free" if cfg.free else "paid"

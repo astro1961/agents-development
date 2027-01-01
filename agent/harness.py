@@ -8,6 +8,7 @@ from .capabilities import Capability
 from .checkpoint import Checkpoint
 from .config import Model, Profile
 from .conversation import Archive, Transcript
+from .graphics import has_magick
 from .guard import PermissionGate, build_system_prompt
 from .image_generation import resolve_for_profile
 from .observability import LOG
@@ -60,7 +61,10 @@ class Session:
         graphics = getattr(cap, "graphics", None)
         if graphics is None:
             return
-        enabled = resolve_for_profile(self._profile.profile_id, self._profile.model_key) is not None
+        enabled = (
+            has_magick()
+            and resolve_for_profile(self._profile.profile_id, self._profile.model_key) is not None
+        )
         if graphics.image_enabled == enabled:
             return
         graphics.image_enabled = enabled
@@ -135,9 +139,9 @@ class Session:
                 continue
             if spec.name == "web_extract" and self.web is not None and self.web.extracts >= 2:
                 continue
-            if (
-                spec.name == "image_generate"
-                and resolve_for_profile(self._profile.profile_id, self._profile.model_key) is None
+            if spec.name == "image_generate" and (
+                not has_magick()
+                or resolve_for_profile(self._profile.profile_id, self._profile.model_key) is None
             ):
                 continue
             out.append(spec)

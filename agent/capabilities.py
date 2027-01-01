@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from .config import Profile
 from .files import Workspace, resolve_workspace
-from .graphics import Graphics
+from .graphics import Graphics, has_magick
 from .image_generation import available_image_models, resolve_for_profile
 from .memory import Memory, MemoryErrorLocal
 from .plan import WorkPlan
@@ -193,12 +193,12 @@ class FilesCapability(Capability):
 
 class GraphicsCapability(Capability):
     def __init__(self, workspace: Workspace, profile: Profile | None = None) -> None:
-        enabled = (
+        has_model = (
             resolve_for_profile(profile.profile_id, profile.model_key) is not None
             if profile is not None
             else bool(available_image_models())
         )
-        self.graphics = Graphics(workspace, image_enabled=enabled)
+        self.graphics = Graphics(workspace, image_enabled=has_magick() and has_model)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.graphics.tools()

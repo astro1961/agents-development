@@ -453,3 +453,22 @@ aspect_ratios = ["1:1"]
         sent = json.loads(self.conn.request.call_args.args[2])
         self.assertEqual(sent["response_format"]["aspect_ratio"], "16:9")
         self.assertEqual(sent["input"][0]["text"], multiline)
+
+    def test_missing_magick_omits_image_generate_and_explains_in_image_model_cmd(self) -> None:
+        from contextlib import redirect_stdout
+
+        from agent.chat import chat_loop
+        from agent.demo import DemoProvider
+
+        with patch("agent.graphics.shutil.which", return_value=None):
+            profile = replace(self.profile, confirm_tools=frozenset({"image_generate"}))
+            with open_session(profile) as session:
+                self.assertNotIn("image_generate", {t.name for t in session.tools})
+                out = io.StringIO()
+                with (
+                    patch("agent.chat._build_provider", return_value=DemoProvider()),
+                    patch("sys.stdin", io.StringIO("/image-model\n/exit\n")),
+                    redirect_stdout(out),
+                ):
+                    self.assertEqual(chat_loop(session, {}), 0)
+            self.assertIn("magick", out.getvalue().casefold())
