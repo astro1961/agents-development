@@ -8,12 +8,12 @@
 - **F1 (единый реестр):** в `agent/models.toml` введены `[defaults]`, `[providers.*]`, `[models.*]`, `[image_models.*]` ([ADR-0028](adr/0028-provider-model-registry.md)). Удалены `DEFAULT_MODEL`, `MODEL`, `NVIDIAProvider`, тип `provider="nvidia"`, жёсткие URL/хосты/имена моделей и чтение `~/.hermes/.env`. Единый `build_provider()` в `agent/runtime.py`; `credentials.py` строит привязки и `_RESERVED` из реестра с нормализацией URL.
 - **F2 (генерация изображений):** адаптеры выбираются по протоколу (`cloudflare_run`, `gemini_interactions`), единый резолвер (`settings.image_model` → бесплатная `image_model` пресета → `defaults.image_model`) пишется в аргументы до `confirm()`. Удалён `AGENT_GEMINI_IMAGES`, добавлен `/image-model [имя|auto]` (`free`/`paid`), валидация `aspect_ratio`, многострочные промпты, выбор последнего изображения, отключение `image_generate` без ключей или `magick`.
 - **F3 (ядро):** повтор `file_write` решается по факту отсутствия успешного `file_write` и отказа пользователя (без эвристики по слову «не»); проверка `max_tool_calls` перенесена до `confirm()`.
-- **F4 (защита и документация):** добавлен `tests/test_no_hardcoded_models.py`, оформлен [ADR-0028](adr/0028-provider-model-registry.md), обновлены `AGENTS.md`, `PROVIDERS.md`, `RELEASE_PLAN.md`, `DESIGN.md`, `ARCHITECTURE.md`.
+- **F4 (защита и документация):** добавлен `tests/test_no_hardcoded_models.py`, оформлен [ADR-0028](adr/0028-provider-model-registry.md), обновлены `AGENTS.md`, `PROVIDERS.md`, `RELEASE_PLAN.md`, `DESIGN.md`, `ARCHITECTURE.md`. По итогам ревью закрыты 1 BLOCKER (`session_private` в `sync_image_tool`) и 3 MAJOR (`with_model`, `/image-model`, подкаталожный `key_file` с `*`).
 - Файлы пользователя вне Git в корне не трогать. Живые облачные запросы не запускались.
 
 ## Проверки
 
-- `make check` (399 тестов, 0 skip, `ruff check`, `ruff format --check`, `mypy`) и `make eval` (20/20) — зелёные.
+- `make check` (402 теста, 0 skip, `ruff check`, `ruff format --check`, `mypy`) и `make eval` (20/20) — зелёные. GitHub Actions `Check` на `v2` зелёный.
 - Живые модели, пересборка wheel `0.1.0` и визуальная проверка в Herdr/Ghostty на новой сборке не выполнялись.
 
 ## Следующий шаг

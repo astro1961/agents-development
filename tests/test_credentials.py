@@ -204,3 +204,46 @@ aspect_ratios = ["1:1"]
             )
             os.environ["TAVILY_API_KEY"] = "tvly-secret"
             self.assertEqual(credential("https://api.acme.example/v1", "TAVILY_API_KEY"), "")
+
+    def test_subdirectory_wildcard_key_file_and_symlink_rejection(self) -> None:
+        import agent.config as cfg
+
+        custom_models = self.root / "models_nested.toml"
+        custom_models.write_text(
+            """
+[defaults]
+chat_model = "acme"
+image_model = "acme_img"
+
+[providers.acme]
+base_url = "https://api.acme.example/v1"
+api_key_env = "ACME_API_KEY"
+key_file = "nested/acme-*"
+protocol = "openai_chat"
+
+[models.acme]
+provider = "acme"
+name = "acme-chat"
+
+[image_models.acme_img]
+provider = "acme"
+protocol = "cloudflare_run"
+name = "acme-img"
+free = true
+aspect_ratios = ["1:1"]
+""",
+            encoding="utf-8",
+        )
+        nested = self.directory / "nested"
+        nested.mkdir()
+        (nested / "acme-2").write_text("ACME_API_KEY=second\n")
+        (nested / "acme-1").write_text("ACME_API_KEY=first\n")
+        os.environ["AGENT_ENV_DIR"] = str(self.directory)
+        with patch.object(cfg, "MODELS_FILE", custom_models):
+            self.assertEqual(credential("https://api.acme.example/v1", "ACME_API_KEY"), "first")
+            # Symlinked subdirectory must be refused via O_NOFOLLOW.
+            alt = self.root / "alt_env"
+            alt.mkdir()
+            (alt / "nested").symlink_to(nested)
+            os.environ["AGENT_ENV_DIR"] = str(alt)
+            self.assertEqual(credential("https://api.acme.example/v1", "ACME_API_KEY"), "")

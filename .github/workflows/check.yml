@@ -15,10 +15,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends librsvg2-bin poppler-utils chafa imagemagick
-          if ! command -v magick >/dev/null 2>&1; then
-            brew install imagemagick
-            sudo ln -sf "$(brew --prefix)/bin/magick" /usr/local/bin/magick
-          fi
           for bin in rsvg-convert pdftotext chafa magick; do
             command -v "$bin"
           done
