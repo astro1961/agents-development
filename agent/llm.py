@@ -17,8 +17,8 @@ from http.client import (
 )
 from typing import Any
 
-from .config import Model, endpoint, load_registry
-from .credentials import credential, normalize_url
+from .config import Model, endpoint
+from .credentials import credential
 from .observability import LOG
 from .ollama import Ollama
 from .providers import Answer, EmptyCompletion, ModelResponse, ProviderFailure, Request, ToolBatch
@@ -44,8 +44,8 @@ def _wire_arguments(call: ToolCall) -> str:
 
 def _serialize_messages(request: Request) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [{"role": "system", "content": request.instructions}]
-    # Workers Llama can request a batch but rejects multi-call tool turns in follow-up prompts.
-    single = request.model.name == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    # Some providers reject multi-call assistant turns in follow-up history.
+    single = request.model.single_tool_call
     src = request.messages
     i = 0
     while i < len(src):
@@ -96,10 +96,7 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                     }
                     for idx, call in enumerate(msg.tool_calls)
                 ]
-                gemini_url = load_registry().providers["gemini"].base_url or ""
-                if request.model.base_url and normalize_url(
-                    request.model.base_url
-                ) == normalize_url(gemini_url):
+                if request.model.thought_signature:
                     for action, call in zip(actions, msg.tool_calls, strict=True):
                         if call.google_thought_signature:
                             action["extra_content"] = {
@@ -143,7 +140,7 @@ def _base_payload(request: Request) -> dict[str, Any]:
         else model.thinking
     )
     if thinking is not None and thinking != "auto":
-        if model.thinking_style == "chat_template" or model.base_url is None:
+        if model.thinking_style == "chat_template":
             body["chat_template_kwargs"] = {"enable_thinking": thinking not in (False, "off")}
         else:
             body["reasoning_effort"] = (
@@ -796,7 +793,7 @@ class OpenAICompatibleProvider:
                         raise TimeoutError
                     if status != 200:
                         raise ProviderFailure("provider_error")
-                    workers_ai = self.url.hostname == "api.cloudflare.com"
+                    workers_ai = request.model.numeric_workaround
                     tail_ok = True
                     if streaming:
                         result = read_stream(

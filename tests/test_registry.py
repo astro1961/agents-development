@@ -393,3 +393,96 @@ aspect_ratios = ["1:1"]
             with self.assertRaises(ValueError):
                 session.set_model("nvidia", preset.model, "nvidia")
         del DemoProvider
+
+    def test_llm_transport_uses_provider_flags_not_hardcoded_names_or_hosts(self) -> None:
+        import io
+        import json
+        from unittest.mock import patch
+
+        from agent.config import Model
+        from agent.llm import OpenAICompatibleProvider
+        from agent.providers import Answer, ProviderFailure
+
+        msgs = _sample_messages()
+        # 1. single_tool_call controls splitting regardless of model name.
+        split_model = Model(name="any-model", single_tool_call=True)
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=split_model))["messages"],
+            _SINGLE_TOOL_MESSAGES,
+        )
+        batched_model = Model(
+            name="@cf/meta/llama-3.3-70b-instruct-fp8-fast", single_tool_call=False
+        )
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=batched_model))["messages"],
+            _STD_MESSAGES,
+        )
+
+        # 2. thought_signature controls extra_content regardless of base_url.
+        sig_model = Model(
+            name="any-model", base_url="https://other.example/v1", thought_signature=True
+        )
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=sig_model))["messages"],
+            _THOUGHT_SIG_MESSAGES,
+        )
+        no_sig_model = Model(
+            name="any-model",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            thought_signature=False,
+        )
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=no_sig_model))["messages"],
+            _STD_MESSAGES,
+        )
+
+        # 3. thinking_style controls chat_template_kwargs vs reasoning_effort.
+        no_url_reasoning = Model(name="m", thinking="low", thinking_style="reasoning_effort")
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=no_url_reasoning))["reasoning_effort"], "low"
+        )
+        self.assertNotIn(
+            "chat_template_kwargs", payload(Request("sys", msgs, (), model=no_url_reasoning))
+        )
+        url_template = Model(
+            name="m",
+            base_url="https://other.example/v1",
+            thinking="low",
+            thinking_style="chat_template",
+        )
+        self.assertEqual(
+            payload(Request("sys", msgs, (), model=url_template))["chat_template_kwargs"],
+            {"enable_thinking": True},
+        )
+
+        # 4. numeric_workaround controls numeric SSE chunks regardless of hostname.
+        chunks = [{"choices": [{"delta": {"content": v}}]} for v in (10, ",", 0, 5)] + [
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        ]
+        stream_body = "".join(f"data: {json.dumps(c)}\n" for c in chunks) + "data: [DONE]\n"
+        with patch("agent.llm.HTTPSConnection") as conn:
+            reply = conn.return_value.getresponse.return_value
+            reply.status = 200
+            reply.readline = io.BytesIO(stream_body.encode()).readline
+            parts: list[str] = []
+            req_on = Request(
+                "sys",
+                (Message("user", "q"),),
+                model=Model(name="any", numeric_workaround=True),
+            )
+            res = OpenAICompatibleProvider("https://other.example/v1", emit=parts.append).complete(
+                req_on, timeout=1
+            )
+            self.assertEqual(res.decision, Answer("10,05"))
+
+            reply.readline = io.BytesIO(stream_body.encode()).readline
+            req_off = Request(
+                "sys",
+                (Message("user", "q"),),
+                model=Model(name="any", numeric_workaround=False),
+            )
+            with self.assertRaises(ProviderFailure):
+                OpenAICompatibleProvider(
+                    "https://api.cloudflare.com/client/v4/accounts/demo/ai/v1",
+                    emit=parts.append,
+                ).complete(req_off, timeout=1)

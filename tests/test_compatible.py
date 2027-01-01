@@ -120,7 +120,7 @@ timeout_seconds = 60
             self.assertNotIn("reasoning_effort", json.loads(data))
 
     def test_workers_llama_replays_parallel_calls_one_pair_at_a_time(self) -> None:
-        model = Model(name="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+        model = model_preset("cloudflare").model
         calls = tuple(ToolCall("calculate", {"expression": f"{i}+1"}, f"c{i}") for i in range(2))
         msgs = (
             Message("user", "q"),
@@ -143,17 +143,16 @@ timeout_seconds = 60
             {"choices": [{"delta": {}, "finish_reason": "stop"}]}
         ]
         body = "".join(f"data: {json.dumps(chunk)}\n" for chunk in chunks) + "data: [DONE]\n"
-        req = Request("role", (Message("user", "q"),))
-        client = OpenAICompatibleProvider(
-            "https://api.cloudflare.com/client/v4/accounts/demo/ai/v1", emit=parts.append
-        )
+        req_on = Request("role", (Message("user", "q"),), model=model_preset("cloudflare").model)
+        req_off = Request("role", (Message("user", "q"),))
+        client = OpenAICompatibleProvider("https://example.org/v1", emit=parts.append)
         reply.readline = io.BytesIO(body.encode()).readline
-        self.assertEqual(client.complete(req, timeout=1).decision, Answer("10,05"))
+        self.assertEqual(client.complete(req_on, timeout=1).decision, Answer("10,05"))
         self.assertEqual("".join(parts), "10,05")
         reply.readline = io.BytesIO(body.encode()).readline
         with self.assertRaises(ProviderFailure):
             OpenAICompatibleProvider("https://example.org/v1", emit=parts.append).complete(
-                req, timeout=1
+                req_off, timeout=1
             )
 
     def test_only_configured_key_is_used(self) -> None:
@@ -195,7 +194,11 @@ api_key_env="TEST_PROVIDER_API_KEY"
             req = Request("", (Message("user", "q"),), (), model=model)
             self.assertEqual(payload(req)["reasoning_effort"], level)
             self.assertEqual(payload(replace(req, final_only=True))["reasoning_effort"], "none")
-            native = payload(replace(req, model=Model(name="test", thinking=level)))
+            native = payload(
+                replace(
+                    req, model=Model(name="test", thinking=level, thinking_style="chat_template")
+                )
+            )
             self.assertTrue(native["chat_template_kwargs"]["enable_thinking"])
 
     def test_workers_duplicate_ids_and_stop_tool_call_and_error_usage(self) -> None:
