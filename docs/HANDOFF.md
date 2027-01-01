@@ -1,34 +1,30 @@
 # Smith · передача работы
 
-**Ветка** `v2` · 31 декабря 2026 · «Контур» поверх `f244953`. Сверь `git status -sb` и `git log -3 --oneline`. [Правила](../AGENTS.md).
+**Ветка** `v2` · 2 января 2027 · выполнен план `smith-v2-fix` (F0–F4) поверх `a154d28`. Сверь `git status -sb` и `git log -3 --oneline`. [Правила](../AGENTS.md).
 
 ## Состояние
 
-- [«Контур»](../DESIGN.md#6-полноэкранный-чат-контур) включён по умолчанию в Cockpit. Папка вверху, ответы в рамке, подсказки у ввода, состояние и модель внизу. Логика подтверждения, `Ctrl+O`, `/think`, `--classic` и `/view` сохранены. `@` зарезервирован, делегирования нет.
-- После изменений прошли `make check` (380 тестов, Ruff, mypy), `make eval` (20/20) и локальная проверка в PTY на 112 и 45 колонках с таблицей, вводом и отказом от записи. Живые модели, Herdr и Ghostty на «Контуре» не проверены. Сборка ниже предшествует обоим изменениям UI.
-- `0.1.0` собран дважды с совпадающим SHA-256 `7df69b0b…`. Пакет в `dist/36c1675/`. Тег и публикация не выполнялись. `v2-stable` соответствует `b34ec77`. Файлы пользователя вне Git не трогать.
-- `36c1675` проверяет заявления о записи Markdown и явное перечитывание таблицы по вызовам текущего хода. Допускается одна подсказка модели. Отказ не повторяется. [Ограничения распознавания](../DESIGN.md) и [история сбоев](MODEL_ISSUES.md#отчёт-после-отказа-от-записи).
-- Реальные [серии отчёта](RELEASE_PLAN.md#кандидат-36c1675) прошли на Gemini 3/3 и Alibaba 3/3. Рекомендован `/model gemini`, настройка по умолчанию прежняя. Сумма и среднее в одном `table_aggregate` с `a706124`.
-- `make check` и установленные wheel на Python 3.11–3.14 прошли по 387 тестов, `eval` 20/20, контекст 5/5, FTS5 9/10. `97a9dfc` устранил зависимость замера CPU от параллельной нагрузки. На Python 3.12 прошли обновление и откат с копией тестового профиля.
-- `f98149f` разделяет последний запрос, активную историю и сумму токенов. `/context` показывает вклад инструкций, схем и сообщений. `866b7a6` [убирает копии](ROADMAP.md#повторные-чтения) после повторного чтения файла или таблицы. Лимиты не увеличивали.
-- `3847fff` устраняет пять ложных успехов [проверки графики](../evals/graphics_eval.py). [Предыдущие замеры](MODEL_ISSUES.md) относятся к старой методике. [Графика](adr/0027-graphics.md) экспериментальна. [Расписания](adr/0026-task-schedules.md) работают при входе и открытом чате.
-- Ранее проверены память, `/private` и удаление после перезапуска. Веб-ссылки после отказа проверяются с `66b64e4`. Вывод изображений исправлен в `b66e227`.
+- **F0 (зелёная база и CI):** исправлена тень `payload` в `tests/test_files.py`, добавлены `skipUnless` для `rsvg-convert`/`magick` в `tests/test_graphics_eval.py`, закреплены `ruff==0.16.8` и `mypy==1.20.2` в `pyproject.toml`/`uv.lock`, добавлен `.github/workflows/check.yml`.
+- **F1 (единый реестр):** в `agent/models.toml` введены `[defaults]`, `[providers.*]`, `[models.*]`, `[image_models.*]` ([ADR-0028](adr/0028-provider-model-registry.md)). Удалены `DEFAULT_MODEL`, `MODEL`, `NVIDIAProvider`, тип `provider="nvidia"`, жёсткие URL/хосты/имена моделей и чтение `~/.hermes/.env`. Единый `build_provider()` в `agent/runtime.py`; `credentials.py` строит привязки и `_RESERVED` из реестра с нормализацией URL.
+- **F2 (генерация изображений):** адаптеры выбираются по протоколу (`cloudflare_run`, `gemini_interactions`), единый резолвер (`settings.image_model` → бесплатная `image_model` пресета → `defaults.image_model`) пишется в аргументы до `confirm()`. Удалён `AGENT_GEMINI_IMAGES`, добавлен `/image-model [имя|auto]` (`free`/`paid`), валидация `aspect_ratio`, многострочные промпты, выбор последнего изображения, отключение `image_generate` без ключей или `magick`.
+- **F3 (ядро):** повтор `file_write` решается по факту отсутствия успешного `file_write` и отказа пользователя (без эвристики по слову «не»); проверка `max_tool_calls` перенесена до `confirm()`.
+- **F4 (защита и документация):** добавлен `tests/test_no_hardcoded_models.py`, оформлен [ADR-0028](adr/0028-provider-model-registry.md), обновлены `AGENTS.md`, `PROVIDERS.md`, `RELEASE_PLAN.md`, `DESIGN.md`, `ARCHITECTURE.md`.
+- Файлы пользователя вне Git в корне не трогать. Живые облачные запросы не запускались.
+
+## Проверки
+
+- `make check` (399 тестов, 0 skip, `ruff check`, `ruff format --check`, `mypy`) и `make eval` (20/20) — зелёные.
+- Живые модели, пересборка wheel `0.1.0` и визуальная проверка в Herdr/Ghostty на новой сборке не выполнялись.
 
 ## Следующий шаг
 
-- Для выпуска пересобрать wheel `0.1.0` с «Контуром» и проверить его в Herdr и Ghostty по [плану](RELEASE_PLAN.md). Решение о теге и публикации остаётся за пользователем.
-- [TODO](TODO.md) содержит ограничения. Живой Ollama отложен по сообщению пользователя, использовать имитатор. Новые интеграции и расширение автоматизации остаются после выпуска.
+- По согласию владельца: выбрать/уточнить бесплатные модели в `agent/models.toml`, при необходимости прогнать живые сценарии и пересобрать wheel `0.1.0` по [плану релиза](RELEASE_PLAN.md).
+- Задачи после выпуска остаются в [TODO](TODO.md).
 
 ## Открывать по задаче
 
-- Ollama — [проверка сервера](../agent/ollama.py), [выбор модели](../agent/config.py), [тесты](../tests/test_ollama.py).
-- Google Gemini — [подключение](PROVIDERS.md#google-gemini-gemini), [тест расчётов](../evals/tool_eval.py), [реестр](../agent/models.toml), [ключи](../agent/credentials.py), [транспорт](../agent/llm.py).
-- История и сжатие — [conversation.py](../agent/conversation.py), [providers.py](../agent/providers.py), [тесты](../tests/test_context.py).
-- Замеры — [context_eval.py](../evals/context_eval.py), [CLI](../evals/live_eval.py), [тесты](../tests/test_context_eval.py).
-- Память — [memory.py](../agent/memory.py), [search.py](../agent/search.py), [источники](../tests/test_memory_sources.py), [очистка](../tests/test_memory_cleanup.py).
-- Восстановление — [checkpoint.py](../agent/checkpoint.py), [harness.py](../agent/harness.py), [тесты с аварийным выходом](../tests/test_checkpoint.py).
-- Чат — [команды](../agent/chat.py), [экран и клавиши](../agent/ui/layout.py), [лента](../agent/ui/state.py), [диалоги](../agent/ui/modals.py), [подсказки](../agent/ui/completer.py), [палитра](../agent/ui/theme.py).
-- Выполнение и права — [core.py](../agent/core.py), [guard.py](../agent/guard.py), [регрессии](../tests/test_audit_regressions.py).
-- Правила и устройство — [DESIGN](../DESIGN.md), [карта модулей](../ARCHITECTURE.md), [план](ROADMAP.md), [решения](adr/README.md), [косяки моделей](MODEL_ISSUES.md).
-
-При передаче обнови эту сводку. Единственная общая копия находится здесь.
+- Реестр и ключи — [models.toml](../agent/models.toml), [config.py](../agent/config.py), [credentials.py](../agent/credentials.py), [test_registry.py](../tests/test_registry.py), [test_no_hardcoded_models.py](../tests/test_no_hardcoded_models.py).
+- Транспорт и runtime — [llm.py](../agent/llm.py), [runtime.py](../agent/runtime.py), [chat.py](../agent/chat.py).
+- Изображения и графика — [image_generation.py](../agent/image_generation.py), [graphics.py](../agent/graphics.py), [capabilities.py](../agent/capabilities.py), [modals.py](../agent/ui/modals.py), [test_image_generation.py](../tests/test_image_generation.py).
+- Ядро и политики — [core.py](../agent/core.py), [guard.py](../agent/guard.py), [checkpoint.py](../agent/checkpoint.py), [test_audit_regressions.py](../tests/test_audit_regressions.py).
+- Архитектура и решения — [DESIGN.md](../DESIGN.md), [ARCHITECTURE.md](../ARCHITECTURE.md), [PROVIDERS.md](PROVIDERS.md), [ADR-0028](adr/0028-provider-model-registry.md).

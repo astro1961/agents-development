@@ -23,9 +23,9 @@ make check && make eval                    # тесты, ruff, mypy --strict и 
 ```mermaid
 flowchart TD
     User["CLI / Терминал / smith"] --> CLI["cli.smith_main / cli.main"]
-    Models["models.toml · реестр моделей"] --> Config["config.load_profile"]
+    Models["models.toml · реестр провайдеров и моделей"] --> Config["config.load_registry / load_profile"]
     AgentCfg["agent.toml · единый конфиг агента"] --> Config
-    Settings["settings.json · модель и /think (0600)"] --> Chat
+    Settings["settings.json · модель, /image-model и /think (0600)"] --> Chat
     Settings --> CLI
     Config --> CLI
     CLI -->|chat| Chat["chat._ChatApp"]
@@ -53,7 +53,7 @@ flowchart TD
     Caps --> Memory["memory.Memory + Note"] --> ProfileDir
     Web -->|URL из /sources для /cite и /verify| Memory["Профиль · Markdown (0700/0600)"]
     Caps --> Graphics["graphics.Graphics"] --> Files
-    Graphics --> Generation["image_generation.generate · HTTPS"] --> AI["Cloudflare / Gemini"]
+    Graphics --> Generation["image_generation.generate · HTTPS"] --> AI["cloudflare_run / gemini_interactions"]
     Graphics --> Raster["raster.normalize_png · ImageMagick 7"]
     Graphics --> Drawing["drawing + chart_image"] --> Render["rsvg-convert · PNG"]
     Caps --> Tasks["tasks.Tasks"] --> ProfileDir
@@ -100,8 +100,9 @@ flowchart TD
     Measure --> Replay["context_eval._Replay · без сети"]
     Measure --> LLM
     Provider -.-> Demo["demo.DemoProvider"]
-    Provider -.-> LLM["llm.OpenAICompatibleProvider / NVIDIAProvider"]
-    Credentials["credentials · env / AGENT_ENV_DIR"] --> LLM
+    Provider -.-> LLM["llm.OpenAICompatibleProvider · openai_chat"]
+    Credentials["credentials · реестр + env / AGENT_ENV_DIR"] --> LLM
+    Credentials --> Generation
     CLI -->|/local| Ollama["ollama.Ollama"]
     Chat -->|/local| Ollama
     LLM -->|проверка модели| Ollama
@@ -115,8 +116,8 @@ flowchart TD
 
 | Модуль | Ответственность |
 | --- | --- |
-| `models.toml`, `agent.toml` | Реестр моделей (только транспорт и параметры генерации) и компактная единая конфигурация агента (инструкции, `toolsets`, `confirm_tools`, `limits`) |
-| `config.py` | Загрузка и строгая валидация `models.toml` и профиля агента (`read_builtin_text` для ресурсов пакета, `read_md` для пользовательских профилей), `apply_model()` с сохранением строгого `max_tokens`, `demo_profile()` |
+| `models.toml`, `agent.toml` | Единый реестр провайдеров, чат-моделей, генераторов изображений и `[defaults]` ([ADR-0028](docs/adr/0028-provider-model-registry.md)) и компактная конфигурация агента (`model = "default"`, инструкции, `toolsets`, `confirm_tools`, `limits`) |
+| `config.py` | Загрузка и строгая валидация `models.toml` (`load_registry`, `load_models`, `ProviderConfig`, `ImageModelConfig`, `Model` с обязательным `name`) и профиля агента (`read_builtin_text` для ресурсов пакета, `read_md` для пользовательских профилей), `apply_model()`, `demo_profile()` |
 | `__main__.py`, `cli.py`, `bin/smith` | Точки входа `smith` (`cli.smith_main`: `agent.toml` + `settings.json`, общие `AGENT_ENV_DIR`/`AGENT_LOG_PATH`, многострочный pipe `read`, TTY-подтверждения, `--demo`) и `agent` (`cli.main`), авто-чат в TTY, `--model`, `--workspace`, `--profile`, `--json` |
 | `chat.py`, `markdown.py`, `charts.py`, `images.py` | Диспетчер команд, провайдер, настройки, `Stats`, приватная история ввода, `/compact`, линейный `_ChatView`, общий рендер Markdown, декартовы графики Брайля для блоков ```` ```chart ```` и встроенный вывод локальных изображений (`![alt](file.png)` и `/view`: Kitty Unicode Placeholders `U+10EEEE` в Ghostty/Kitty + TrueColor `chafa` / карточка в остальных терминалах). Единая точка вызова `run_task` в обоих режимах |
 | `ui/layout.py`, `ui/state.py` | Полноширинный [Cockpit](docs/adr/0025-cockpit-split.md) на `prompt-toolkit`: лента сообщений, единый переключатель мыслей и шагов (`Ctrl+O` / `/think`), компактный блок плана над вводом, контекстные клавиши, нижняя строка состояния с моделью, режимом и метриками, прокрутка и один фоновый поток с очередью |
@@ -126,12 +127,12 @@ flowchart TD
 | `checkpoint.py` | [Восстановление прерванного хода](docs/adr/0019-interrupted-writes.md). Отпечатки рабочей папки и операций, проверка записанных данных через `Workspace` и `Tasks`, сводка для архива. `Session` проверяет состояние до переключения чата, `run_task` проверяет его при продолжении и пропускает совпадающие записи |
 | `guard.py` | Единый модуль безопасности и сборки промпта (заменяет удалённые `hooks.py` и `policies.py`): `PermissionGate` по метаданным `ToolSpec` (fail-closed на неизвестный инструмент, изоляция `memory`↔`web`, сессионный taint приватных данных, подтверждения `confirm_tools`/мутаций после веба/задач после недоверенного чтения), `build_system_prompt()` (дата, рабочая папка `~`, `SOUL.md`, `<user_memory_data>`, навыки), `Deny`, `Approval`, `TaskEvents` |
 | `ollama.py` | Проверка модели и инструментов через `/api/show`. Команда `/local` также запрашивает `/api/tags` и `/api/ps`. Параметры локального пресета валидирует `config.py`. `Session.last_local_usage` содержит вход и резерв последнего запроса текущей модели. |
-| `providers.py`, `llm.py`, `credentials.py` | Протокол модели, `Message`, `group_turns()`, `Request.fit_context()` (сворачивание одинаковых нумерованных строк в `<file_data>` через `fold_file_repeats`, сокращение старых ответов инструментов, резерв под предупреждение и обе границы `<file_data>` на каждом проходе, выбор целой строки по словам вопроса в пределах остатка, отбрасывание старых атомарных ходов), прямая сериализация `request.messages` в OpenAI Chat Completions (включая `single=True` для Workers AI), HTTP/1.1 keep-alive + SSE с ретраями транзиентных `429`/`5xx`, сборка параллельных вызовов по ID при отсутствии индекса SSE, передача Google thought signature для вызовов Gemini, привязка ключей к хостам и `O_DIRECTORY\|O_NOFOLLOW` чтение `AGENT_ENV_DIR` |
-| `harness.py`, `runtime.py`, `capabilities.py` | Композиция групп (`basic`, `web`, `memory`, `skills`, `files`, `tasks`, `plan`), `Session` (владеет `Transcript`, `PermissionGate`, `Archive`, `Registry`), `split(None, 1)`-разбор локальных команд, отметка `guard.mark_private()` при `/resume`, очистка целых ходов по сообщениям и аргументам при `/forget`, `/edit` и подтверждённом изменении через `/accept` |
+| `providers.py`, `llm.py`, `credentials.py` | Протокол модели, `Message`, `group_turns()`, `Request.fit_context()`, общий транспорт `OpenAICompatibleProvider` для всех `openai_chat` провайдеров с управлением особенностями через флаги реестра (`thinking_style`, `single_tool_call`, `thought_signature`, `numeric_workaround`), HTTP/1.1 keep-alive + SSE с ретраями `429`/`5xx`, сборка параллельных вызовов по ID, динамическая привязка ключей и `AGENT_ENV_DIR` к нормализованным `base_url` из встроенного `models.toml` (`O_DIRECTORY\|O_NOFOLLOW`) |
+| `harness.py`, `runtime.py`, `capabilities.py` | Композиция групп (`basic`, `web`, `memory`, `skills`, `files`, `graphics`, `tasks`, `plan`), общий построитель провайдера `build_provider()`/`provider_for()`, `Session` (`Transcript`, `PermissionGate`, `Archive`, `Registry`, `sync_image_tool()`), условная регистрация `image_generate` только при наличии ключей и `magick` с учётом `confirm_tools` |
 | `tools.py`, `demo.py` | Типизированный реестр `ToolSpec` (метаданные `mutating`, `reads_private`, `sends_external`, `untrusted_output`, `domain`), `Parameter` с настройками `allow_empty` и `omit_blank`, `ActionError`, `canonical_call`, рекурсивный калькулятор `Decimal` без `eval` и `DemoProvider` |
 | `files.py`, `tables.py` | Песочница рабочей папки (BFS `_walk_entries`, `file_list` с подстрокой/маской до глубины 6, общий обход выбранных папок в `/find` и `file_search`, единое извлечение строк текста, PDF и DOCX для поиска и `file_read`, подсказки похожих слов в `file_search`, проверка фильтров до обхода, `ActionError` на промахах, `~/` в домашней папке, защита чувствительных путей `.env`/`.key`/`.pem`/`id_rsa`/`credentials.json`, `O_DIRECTORY\|O_NOFOLLOW`, `flock`, `0600`, `os.link` для `create`, `has_secret()` на записи, маскирование чувствительных строк и блоков ключей через `storage.mask_secrets()` до передачи модели, чтение до 2 МБ с построчной обрезкой и TOC, `file_patch` с удалением `new_text=""`, `.docx` на stdlib с извлечением текста и созданием нового документа через `file_write` после подтверждения, read-only `.pdf` через `pdftotext` по stdin) и таблицы `.csv` (`utf-8`/`cp1251`), `.tsv`, `.md`, `.xlsx` (stdlib) с контекстным разбором запятых, валютами, дублями заголовков, формулами `<f>` и сверкой схемы при `append` |
 | `schedule.py` | [Повторения и напоминания](docs/adr/0026-task-schedules.md). Календарная арифметика, проверка расписаний и разбор комментариев. `Tasks` отвечает за блокировку, запись обоих экземпляров и отдельную отметку доставки. |
-| `image_generation.py` | [Внешняя генерация](docs/PROVIDERS.md#генерация-изображений). Запрос только после отдельного подтверждения. Именованные ключи, фиксированные адреса, ограничения времени и размера ответа. |
+| `image_generation.py` | [Внешняя генерация](docs/PROVIDERS.md#генерация-изображений) по протоколам `cloudflare_run` и `gemini_interactions`. Единый резолвер (`settings.image_model` → бесплатная `image_model` пресета → `defaults.image_model`) до `confirm()`, валидация `aspect_ratio`, многострочные промпты, выбор последнего изображения, именованные ключи и хосты из реестра. |
 | `graphics.py`, `drawing.py`, `chart_image.py`, `raster.py` | [Графика](docs/adr/0027-graphics.md). Схема объекта `spec` для модели, преобразование в строку на границе `llm.py`, валидация JSON, сборка SVG из разрешённых элементов, рендер PNG и публикация через общий `Workspace`. |
 | `tasks.py`, `plan.py` | Приватный чек-лист личных дел профиля `tasks.md` (`0600`, `locked()`, до 48 КБ и 200 задач, `<tasks_data>`, монотонный `next_id`, подтверждение `task_delete`), команды `/tasks`, `/task` и инструменты `task_*` + [сводка](docs/adr/0024-agenda.md) `/agenda`; отдельно — сессионный in-memory чеклист выполнения сложной задачи `WorkPlan` (`plan_update`, `/plan`, `/plan clear`, до 10 шагов, живой прогресс в инспекторе, сброс на `/new`) |
 | `web.py` | Подпроцесс `tavily-search` (минимальное окружение, лимит 4 МБ), `public_url()`, RFC 1123 `site:`, `excerpt()`, сохранение списка `sources` на время сессии (сброс на `/new`/`/private`) с явными `URL:` в ответах инструментов, проверка номеров и URL по `current_ids` текущего хода в том числе при отказе до сети (`requested` отделён от `used`), проверка декодированных строк в JSON без добавления служебного текста, дополнение списка ссылок |
