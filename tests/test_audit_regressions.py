@@ -264,6 +264,30 @@ class AuditRegressionTests(unittest.TestCase):
         refuse.assert_called_once()
         self.assertFalse(Path("other.md").exists())
 
+    def test_tool_call_limit_checked_before_confirmation(self) -> None:
+        # With max_tool_calls=1 and a non-mutating batch [calculate, web_search] when
+        # web_search requires confirmation (e.g. user memory exists or confirm_tools),
+        # the second call exceeds the limit and must NOT prompt confirm().
+        profile = replace(
+            self.profile,
+            limits=replace(self.profile.limits, max_tool_calls=1, max_steps=4),
+        )
+        batch = ToolBatch(
+            (
+                ToolCall("calculate", {"expression": "2+2"}, "c1"),
+                ToolCall("web_search", {"query": "python"}, "c2"),
+            )
+        )
+        model = _stub(batch, Answer("Итого 4."))
+        approve = Mock(return_value=True)
+        with open_session(profile) as session:
+            session.local("/remember user люблю короткие ответы")
+            result = run_task("посчитай и поищи", session, model, approve=approve)
+        self.assertEqual(result.status, "ok")
+        approve.assert_not_called()
+        self.net.assert_not_called()
+        self.assertEqual(result.tool_calls, 1)
+
     def test_unverified_numeric_answer_after_explicit_reread_is_withheld(self) -> None:
         stale = Answer("По старым данным 12345.")
         for first in (stale, ToolCall("table_read", {"path": "other.csv"})):

@@ -350,6 +350,12 @@ def run_task(
         if verdict == "deny":
             declined_tools.add(call.name)
             return "Ошибка: вызов запрещён политикой изоляции в этом ходе.", True
+        if tool_calls >= limits.max_tool_calls:
+            final_only = True
+            return (
+                "Достигнут лимит вызовов инструментов. Дай итоговый ответ по уже собранным данным.",
+                True,
+            )
         if verdict == "ask":
             if approve is None:
                 reason = "Подтверждение недоступно в этом режиме."
@@ -388,13 +394,6 @@ def run_task(
                         True,
                     )
                 return f"Действие не выполнено: {reason} Продолжи без него.", True
-
-        if tool_calls >= limits.max_tool_calls:
-            final_only = True
-            return (
-                "Достигнут лимит вызовов инструментов. Дай итоговый ответ по уже собранным данным.",
-                True,
-            )
 
         todo = batch.remaining if tracked else ()
         state = checkpoint.prepare(call, todo) if tracked else None
