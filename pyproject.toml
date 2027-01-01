@@ -13,7 +13,7 @@ agent = "agent.cli:main"
 smith = "agent.cli:smith_main"
 
 [dependency-groups]
-dev = ["mypy>=1.15", "ruff>=0.9"]
+dev = ["mypy==1.20.2", "ruff==0.16.8"]
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
