@@ -237,6 +237,9 @@ def load_settings(profile_id: str) -> dict[str, object]:
     model = parsed.get("model")
     if isinstance(model, str) and model.casefold() != "demo" and _valid_model_setting(model):
         clean["model"] = model
+    image_model = parsed.get("image_model")
+    if isinstance(image_model, str) and _SETTINGS_MODEL_RE.fullmatch(image_model):
+        clean["image_model"] = image_model
     show_thinking = parsed.get("show_thinking")
     if type(show_thinking) is bool:
         clean["show_thinking"] = show_thinking
@@ -261,6 +264,12 @@ def save_settings(profile_id: str, updates: Mapping[str, object]) -> dict[str, o
                 current["model"] = model
             elif model is None:
                 current.pop("model", None)
+        if "image_model" in updates:
+            image_model = updates["image_model"]
+            if isinstance(image_model, str) and _SETTINGS_MODEL_RE.fullmatch(image_model):
+                current["image_model"] = image_model
+            elif image_model is None:
+                current.pop("image_model", None)
         if "show_thinking" in updates and type(updates["show_thinking"]) is bool:
             current["show_thinking"] = updates["show_thinking"]
         write_md(path, json.dumps(current, ensure_ascii=False, indent=2) + "\n")

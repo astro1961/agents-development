@@ -37,12 +37,14 @@ from .config import (
     demo_profile,
     load_models,
     load_profile,
+    load_registry,
     model_preset,
 )
 from .core import run_task
 from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
+from .image_generation import is_configured, resolve_image_model
 from .images import ImageRenderer
 from .llm import OpenAICompatibleProvider
 from .markdown import attach_images, render_markdown
@@ -71,6 +73,7 @@ COMMANDS = {
     "/profile": "текущий профиль и наборы инструментов",
     "/context": "история, объём памяти и инструменты",
     "/model": "показать или переключить модель (/model имя)",
+    "/image-model": "показать или выбрать модель изображений (/image-model имя|auto)",
     "/think": "показать/скрыть мысли и шаги инструментов (/think on|off)",
     "/settings": "текущие сохранённые настройки чата",
     "/help": "справка",
@@ -985,6 +988,64 @@ class _ChatApp:
                 "  Внимание: история текущего диалога будет передана новой модели (сбросить: /new)."
             )
 
+    def _handle_image_model(self, arg: str) -> None:
+        registry = load_registry()
+        models = registry.image_models
+        saved = {} if self.demo else load_settings(self.session.profile.profile_id)
+        saved_img = saved.get("image_model")
+        current_setting = saved_img if isinstance(saved_img, str) else None
+        active = resolve_image_model(
+            settings_image_model=current_setting,
+            chat_model_key=self.session.profile.model_key,
+        )
+        if not arg:
+            mode = current_setting or "auto"
+            if active and active in models:
+                cfg = models[active]
+                tier = "free" if cfg.free else "paid"
+                self._say(f"Модель изображений: {active} ({tier}) · {cfg.name}  [режим: {mode}]")
+            else:
+                self._say(f"Модель изображений: не активна  [режим: {mode}]")
+            for key, cfg in models.items():
+                mark = "*" if key == active else " "
+                tier = "free" if cfg.free else "paid"
+                status = "готово" if is_configured(key) else "нет ключа"
+                self._say(f"  {mark} {key:<12} [{tier}]  {cfg.name}  ({status})")
+            self._say("  Сменить: /image-model <имя> или /image-model auto")
+            return
+        choice = arg.strip().casefold()
+        if choice == "auto":
+            self._persist_setting("image_model", None)
+            self.session.sync_image_tool()
+            resolved = resolve_image_model(
+                settings_image_model=None,
+                chat_model_key=self.session.profile.model_key,
+            )
+            if resolved and resolved in models:
+                cfg = models[resolved]
+                tier = "free" if cfg.free else "paid"
+                self._say(f"Модель изображений: auto → {resolved} ({tier}) · {cfg.name}")
+            else:
+                self._say("Модель изображений: auto (нет настроенной бесплатной модели с ключом).")
+            return
+        if choice not in models:
+            opts = ", ".join([*models.keys(), "auto"])
+            self._say(f"Неизвестная модель изображений «{safe(arg)}». Доступны: {opts}")
+            return
+        cfg = models[choice]
+        tier = "free" if cfg.free else "paid"
+        if not is_configured(choice):
+            self._say(
+                f"Нет ключа для модели изображений «{choice}» ({tier}). "
+                "Проверьте переменные окружения или AGENT_ENV_DIR."
+            )
+            return
+        saved_ok = self._persist_setting("image_model", choice)
+        self.session.sync_image_tool()
+        suffix = " (сохранена)" if saved_ok else ""
+        paid_note = " · платная модель" if not cfg.free else ""
+        self._say(f"Модель изображений выбрана: {choice} ({tier}) · {cfg.name}{paid_note}{suffix}")
+
     def _handle_think(self, arg: str) -> None:
         mode = arg.casefold()
         if not mode:
@@ -1015,10 +1076,23 @@ class _ChatApp:
             f" · по умолчанию: {saved_model}" if isinstance(saved_model, str) else ""
         )
         think_state = "включён (on)" if self.view.show_thinking else "скрыт (off)"
+        saved_img = saved.get("image_model")
+        active_img = resolve_image_model(
+            settings_image_model=saved_img if isinstance(saved_img, str) else None,
+            chat_model_key=profile.model_key,
+        )
+        registry = load_registry()
+        if active_img and active_img in registry.image_models:
+            img_cfg = registry.image_models[active_img]
+            tier = "free" if img_cfg.free else "paid"
+            img_note = f"{active_img} ({tier}) · {img_cfg.name}"
+        else:
+            img_note = "не настроена"
         files_cap = self.session.capabilities.get("files")
         ws = getattr(files_cap, "workspace", None)
         self._say(f"Настройки чата · Smith {__version__}")
         self._say(f"  Модель:        {model_note}  (сменить: /model имя)")
+        self._say(f"  Изображения:   {img_note}  (сменить: /image-model имя|auto)")
         self._say(f"  Рассуждения:   {think_state}  (переключить: /think on|off)")
         if ws is not None:
             self._say(f"  Рабочая папка: {ws.root}")
@@ -1120,6 +1194,9 @@ class _ChatApp:
             return "handled"
         if command.casefold() == "/model":
             self._handle_model(arg)
+            return "handled"
+        if command.casefold() == "/image-model":
+            self._handle_image_model(arg)
             return "handled"
         if command.casefold() == "/think":
             self._handle_think(arg)

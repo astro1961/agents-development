@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from copy import copy
+from dataclasses import replace
 
 from .capabilities import Capability
 from .checkpoint import Checkpoint
@@ -52,6 +53,30 @@ class Session:
         self.last_local_usage = None
         self.last_context_chars = 0
         self._profile = self._profile.with_model(provider, model, model_key)
+        self.sync_image_tool()
+
+    def sync_image_tool(self) -> None:
+        cap = self.capabilities.get("graphics")
+        graphics = getattr(cap, "graphics", None)
+        if graphics is None:
+            return
+        enabled = resolve_for_profile(self._profile.profile_id, self._profile.model_key) is not None
+        if graphics.image_enabled == enabled:
+            return
+        graphics.image_enabled = enabled
+        tools: list[Tool] = []
+        for item in self.capabilities.values():
+            tools.extend(item.tools())
+        allowed = set(self._profile.tools)
+        if enabled:
+            allowed.add("image_generate")
+        else:
+            allowed.discard("image_generate")
+        confirm = self._profile.confirm_tools & allowed
+        self._profile = replace(self._profile, tools=frozenset(allowed), confirm_tools=confirm)
+        self._registry = Registry(*tools)
+        self._tools = self._registry.allowed(self._profile.tools)
+        self.guard = PermissionGate(self._tools, self._profile.confirm_tools)
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:

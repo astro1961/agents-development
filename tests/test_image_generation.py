@@ -339,3 +339,58 @@ aspect_ratios = ["1:1"]
         )
         self.assertEqual(operation_key(approved_call), operation_key(expected_call))
         self.assertEqual(self.transport.call_args.args[0], "generativelanguage.googleapis.com")
+
+    def test_settings_allowlist_and_image_model_command(self) -> None:
+        from contextlib import redirect_stdout
+
+        from agent.chat import chat_loop
+        from agent.demo import DemoProvider
+        from agent.storage import load_settings, save_settings
+
+        pid = self.profile.profile_id
+        save_settings(pid, {"image_model": "gemini"})
+        self.assertEqual(load_settings(pid).get("image_model"), "gemini")
+        save_settings(pid, {"image_model": "../bad/path"})
+        self.assertEqual(load_settings(pid).get("image_model"), "gemini")
+        save_settings(pid, {"image_model": None})
+        self.assertNotIn("image_model", load_settings(pid))
+
+        out = io.StringIO()
+        cmds = "/image-model\n/image-model gemini\n/settings\n/exit\n"
+        with (
+            patch("agent.chat._build_provider", return_value=DemoProvider()),
+            open_session(self.profile) as session,
+            patch("sys.stdin", io.StringIO(cmds)),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(chat_loop(session, {}), 0)
+        text = out.getvalue()
+        self.assertIn("free", text)
+        self.assertIn("paid", text)
+        self.assertIn("gemini", text)
+        self.assertIn("cloudflare", text)
+        self.assertEqual(load_settings(pid).get("image_model"), "gemini")
+
+        out_auto = io.StringIO()
+        with (
+            patch("agent.chat._build_provider", return_value=DemoProvider()),
+            open_session(self.profile) as session,
+            patch("sys.stdin", io.StringIO("/image-model auto\n/exit\n")),
+            redirect_stdout(out_auto),
+        ):
+            self.assertEqual(chat_loop(session, {}), 0)
+        self.assertNotIn("image_model", load_settings(pid))
+
+        # Selecting a model without configured credentials is rejected and not saved.
+        self.keys.side_effect = None
+        self.keys.return_value = ""
+        out2 = io.StringIO()
+        with (
+            patch("agent.chat._build_provider", return_value=DemoProvider()),
+            open_session(self.profile) as session,
+            patch("sys.stdin", io.StringIO("/image-model gemini\n/exit\n")),
+            redirect_stdout(out2),
+        ):
+            self.assertEqual(chat_loop(session, {}), 0)
+        self.assertNotIn("image_model", load_settings(pid))
+        self.assertIn("ключ", out2.getvalue().casefold())
