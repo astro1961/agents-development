@@ -939,7 +939,7 @@ class _ChatApp:
                         return
                     arg = choice
                 else:
-                    example = self.presets[0] if self.presets else "nvidia"
+                    example = self.presets[0] if self.presets else "default"
                     self._say(
                         f"  Сменить: /model <имя> или /model <номер> (например: /model {example})"
                     )

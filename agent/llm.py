@@ -518,7 +518,7 @@ def read_stream(
                 )
             for pos, call in enumerate(delta_calls):
                 info.code = "invalid_sse_tool_call"
-                # Gemini can send parallel calls as separate events, each without index.
+                # Some providers send parallel calls as separate events, each without index.
                 # An explicit index still identifies argument fragments in OpenAI streams.
                 cid = call.get("id") or ""
                 index = call.get("index", pos)
