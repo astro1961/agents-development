@@ -7,7 +7,7 @@ from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent.chat import Stats, api_key, safe
+from agent.chat import Stats, safe
 from agent.cli import main
 from agent.llm import read_stream
 from agent.markdown import render_markdown
@@ -102,7 +102,7 @@ class ChatTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as folder,
             chdir(folder),
             redirect_stdout(io.StringIO()) as out,
-            patch("agent.chat.api_key") as key,
+            patch("agent.credentials.credential") as key,
             patch("agent.llm.HTTPSConnection") as http,
         ):
             self.assertEqual(main(["chat", "--demo"]), 0)
@@ -137,16 +137,20 @@ class ChatTests(unittest.TestCase):
         self.assertIn("пары: 0/4", output.getvalue())
 
     def test_key_priority(self) -> None:
+        from agent.config import load_registry
+        from agent.credentials import credential
+
+        nvidia_url = load_registry().providers["nvidia"].base_url or ""
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch.dict(os.environ, HOME=folder, NVIDIA_API_KEY=""),
+            patch.dict(os.environ, {"HOME": folder, "AGENT_ENV_DIR": folder}, clear=True),
         ):
-            path = Path(folder) / ".hermes"
-            path.mkdir()
-            (path / ".env").write_text("export NVIDIA_API_KEY='file-test' # comment\n")
-            self.assertEqual(api_key(), "file-test")
+            llm_dir = Path(folder) / "llm"
+            llm_dir.mkdir()
+            (llm_dir / "providers.env").write_text("export NVIDIA_API_KEY='file-test' # comment\n")
+            self.assertEqual(credential(nvidia_url, "NVIDIA_API_KEY"), "file-test")
             os.environ["NVIDIA_API_KEY"] = "env-test"
-            self.assertEqual(api_key(), "env-test")
+            self.assertEqual(credential(nvidia_url, "NVIDIA_API_KEY"), "env-test")
 
     def test_reasoning_stream_and_model_in_usage_bar(self) -> None:
         stats = Stats()

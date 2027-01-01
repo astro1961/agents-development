@@ -486,3 +486,26 @@ aspect_ratios = ["1:1"]
                     "https://api.cloudflare.com/client/v4/accounts/demo/ai/v1",
                     emit=parts.append,
                 ).complete(req_off, timeout=1)
+
+    def test_no_hermes_env_reading_and_unified_provider_builder(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        import agent.chat as chat
+        import agent.runtime as runtime
+        from agent.config import load_profile
+        from agent.providers import ProviderFailure
+
+        self.assertFalse(hasattr(chat, "api_key"))
+        self.assertTrue(hasattr(runtime, "build_provider"))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes = root / ".hermes"
+            hermes.mkdir()
+            (hermes / ".env").write_text("NVIDIA_API_KEY=legacy-hermes-secret\n")
+            with patch.dict(os.environ, {"HOME": str(root)}, clear=True):
+                profile = load_profile(model="nvidia")
+                self.assertIsNone(runtime.build_provider(profile))
+                self.assertIsNone(chat._build_provider(profile, None, None))
+                with self.assertRaises(ProviderFailure):
+                    runtime.provider_for(profile)

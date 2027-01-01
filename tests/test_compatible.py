@@ -103,7 +103,7 @@ timeout_seconds = 60
         output = io.StringIO()
         with (
             open_session(load_profile(self.path)) as session,
-            patch("agent.chat.api_key", side_effect=AssertionError),
+            patch("agent.credentials.credential", side_effect=AssertionError),
             patch("sys.stdin", io.StringIO("Привет\n/exit\n")),
             redirect_stdout(output),
         ):

@@ -104,15 +104,6 @@ def _open_under(root: Path, parts: tuple[str, ...]) -> int:
         os.close(dir_fd)
 
 
-def file_value(path: Path, name: str) -> str:
-    try:
-        fd = _open_under(path.parent, (path.name,))
-        return _parse_value(fd, name)
-    except (OSError, ValueError):
-        LOG.warning("key_file_unavailable")
-    return ""
-
-
 def credential(base_url: str, name: str) -> str:
     files, reserved = _registry_bindings()
     norm = normalize_url(base_url)

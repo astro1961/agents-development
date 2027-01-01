@@ -37,16 +37,14 @@ from .config import (
     demo_profile,
     load_models,
     load_profile,
-    load_registry,
     model_preset,
 )
 from .core import run_task
-from .credentials import credential, file_value
 from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
 from .images import ImageRenderer
-from .llm import OpenAICompatibleProvider, compatible_provider
+from .llm import OpenAICompatibleProvider
 from .markdown import attach_images, render_markdown
 from .memory import MemoryErrorLocal
 from .observability import LOG, active_log_path
@@ -54,7 +52,7 @@ from .observability import safe as safe
 from .ollama import ERRORS as LOCAL_ERRORS
 from .ollama import diagnose
 from .providers import Answer, Message, ModelResponse, Provider, ProviderFailure, Request
-from .runtime import open_session
+from .runtime import build_provider, open_session
 from .storage import has_secret, load_settings, profile_path, save_settings
 from .tools import IMAGE_TOOLS, ToolCall
 from .ui.layout import Cockpit
@@ -135,22 +133,12 @@ def _close_provider(provider: object) -> None:
         provider.close()
 
 
-def api_key() -> str:
-    prov = load_registry().providers["nvidia"]
-    key = credential(prov.base_url or "", prov.api_key_env or "") if prov.base_url else ""
-    if key or os.environ.get("AGENT_ENV_DIR"):
-        return key
-    return file_value(Path.home() / ".hermes" / ".env", prov.api_key_env or "")
-
-
 def _build_provider(
     profile: Profile,
     emit: Callable[[str], None] | None,
     emit_reasoning: Callable[[str], None] | None,
 ) -> Provider | None:
-    if profile.provider == "demo":
-        return DemoProvider()
-    return compatible_provider(profile.model, emit=emit, emit_reasoning=emit_reasoning)
+    return build_provider(profile, emit=emit, emit_reasoning=emit_reasoning)
 
 
 def _preset_ready(name: str) -> bool:

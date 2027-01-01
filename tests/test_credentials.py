@@ -5,12 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent.chat import api_key
 from agent.config import load_models, load_profile, load_registry
 from agent.credentials import credential
 from agent.llm import compatible_provider
 from agent.providers import ProviderFailure
-from agent.runtime import provider_for
+from agent.runtime import build_provider, provider_for
 from agent.storage import has_secret
 
 
@@ -49,7 +48,7 @@ class CredentialTests(unittest.TestCase):
         before = dict(os.environ)
         for profile in self.profiles:
             self.assertIsNotNone(provider_for(profile))
-        self.assertEqual(api_key(), "example-nv")
+        self.assertEqual(credential(self.nvidia_url, "NVIDIA_API_KEY"), "example-nv")
         self.assertEqual(credential(self.alibaba_url, "ALIBABA_API_KEY"), "example-ali")
         self.assertEqual(credential(self.cloudflare_url, "CLOUDFLARE_API_TOKEN"), "example-cf")
         self.assertEqual(dict(os.environ), before)
@@ -74,7 +73,7 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(credential(self.alibaba_url, "ALIBABA_API_KEY"), "")
         (self.root / ".hermes").mkdir()
         (self.root / ".hermes/.env").write_text("NVIDIA_API_KEY=other-account")
-        self.assertEqual(api_key(), "")
+        self.assertIsNone(build_provider(self.profiles[0]))
 
     def test_gemini_key_selection_and_official_endpoint_only(self) -> None:
         profile = load_profile(model="gemini")
@@ -134,14 +133,14 @@ class CredentialTests(unittest.TestCase):
         os.environ["GITHUB_TOKEN"] = "gh-secret"
         for blocked in ("TAVILY_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "HOME"):
             self.assertEqual(credential("https://untrusted.invalid/v1", blocked), "", blocked)
-        # Symlinked ~/.hermes directory and hardlinked key files must be refused.
+        # ~/.hermes/.env is never read, and hardlinked key files must be refused.
         os.environ.pop("NVIDIA_API_KEY", None)
         os.environ.pop("AGENT_ENV_DIR", None)
         real_hermes = self.root / "real_hermes"
         real_hermes.mkdir()
         (real_hermes / ".env").write_text("NVIDIA_API_KEY=from-link\n")
         (self.root / ".hermes").symlink_to(real_hermes)
-        self.assertEqual(api_key(), "")
+        self.assertIsNone(build_provider(self.profiles[0]))
         os.environ.pop("ALIBABA_API_KEY", None)
         hard = self.directory / "alibaba_hard"
         os.link(self.directory / "alibaba", hard)

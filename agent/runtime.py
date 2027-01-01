@@ -1,6 +1,6 @@
 """Compose selected capabilities and manage their per-session resources."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
@@ -16,12 +16,22 @@ from .storage import MemoryErrorLocal
 from .tools import Registry, Tool
 
 
-def provider_for(profile: Profile) -> Provider:
+def build_provider(
+    profile: Profile,
+    *,
+    emit: Callable[[str], None] | None = None,
+    emit_reasoning: Callable[[str], None] | None = None,
+) -> Provider | None:
     if profile.provider == "demo":
         return DemoProvider()
     if profile.provider in ("openai_chat", "openai_compatible"):
-        if remote := compatible_provider(profile.model):
-            return remote
+        return compatible_provider(profile.model, emit=emit, emit_reasoning=emit_reasoning)
+    return None
+
+
+def provider_for(profile: Profile) -> Provider:
+    if provider := build_provider(profile):
+        return provider
     raise ProviderFailure("missing_key")
 
 
