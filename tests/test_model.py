@@ -10,7 +10,7 @@ from agent import __version__
 from agent.config import Limits, Profile, load_profile, model_preset
 from agent.core import run_task
 from agent.demo import calculate
-from agent.llm import NVIDIAProvider, decode, payload, read_stream
+from agent.llm import OpenAICompatibleProvider, decode, payload, read_stream
 from agent.observability import EventFormatter
 from agent.providers import Answer, Message, ModelResponse, ProviderFailure, Request
 from agent.runtime import open_session
@@ -45,7 +45,9 @@ class ModelTests(unittest.TestCase):
             instructions="test",
             tools=frozenset({"calculate", "search_demo_jobs"}),
             limits=Limits(argument_retries=1, timeout_seconds=60),
-            provider="nvidia",
+            provider="openai_chat",
+            model=model_preset("nvidia").model,
+            model_key="nvidia",
         )
         self.session = self.enterContext(open_session(self.profile))
 
@@ -73,8 +75,10 @@ class ModelTests(unittest.TestCase):
                         b'data: {"choices":[{"delta":{"content":"private_marker"}}]}\n',
                         timeout,
                     ]
-                provider = NVIDIAProvider(
-                    "synthetic", emit=Mock() if phase in {"first_event", "stream"} else None
+                provider = OpenAICompatibleProvider(
+                    "https://api.example.test/v1",
+                    "synthetic",
+                    emit=Mock() if phase in {"first_event", "stream"} else None,
                 )
                 result = run_task("private_marker", self.session, provider)
                 self.assertEqual((result.status, result.steps), ("timeout", 1))
@@ -106,7 +110,11 @@ class ModelTests(unittest.TestCase):
                     response("tool_calls", tool_calls=[function(1, "6*7")]),
                     last,
                 ]
-                result = run_task("посчитай", session, NVIDIAProvider("synthetic"))
+                result = run_task(
+                    "посчитай",
+                    session,
+                    OpenAICompatibleProvider("https://api.example.test/v1", "synthetic"),
+                )
                 self.assertEqual(
                     (result.status, result.steps, result.tool_calls), ("invalid_response", 2, 1)
                 )
@@ -131,7 +139,11 @@ class ModelTests(unittest.TestCase):
                     empty,
                     last,
                 ]
-                result = run_task("посчитай", session, NVIDIAProvider("synthetic"))
+                result = run_task(
+                    "посчитай",
+                    session,
+                    OpenAICompatibleProvider("https://api.example.test/v1", "synthetic"),
+                )
                 self.assertEqual((result.status, result.steps, result.tool_calls), (expected, 3, 1))
                 self.assertEqual(result.usage["completion_tokens"], 15)
                 payloads = [json.loads(c.args[2]) for c in http.return_value.request.call_args_list]
@@ -197,7 +209,11 @@ class ModelTests(unittest.TestCase):
                 result = run_task(
                     "q",
                     self.session,
-                    NVIDIAProvider("placeholder", emit=Mock() if stream else None),
+                    OpenAICompatibleProvider(
+                        "https://api.example.test/v1",
+                        "placeholder",
+                        emit=Mock() if stream else None,
+                    ),
                 )
             self.assertEqual(result.status, "ok" if code == "ok" else "invalid_response")
             formatter = EventFormatter()
@@ -222,7 +238,7 @@ class ModelTests(unittest.TestCase):
     def test_model_settings_and_validation(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         path = root / "model.toml"
-        base = 'provider="nvidia"\ninstructions="text"\ntools=[]\n[model]\n'
+        base = 'provider="openai_chat"\ninstructions="text"\ntools=[]\n[model]\nbase_url="https://api.example.test/v1"\nthinking_style="chat_template"\n'
         path.write_text(base + 'name="demo/name"\nmax_tokens=4096\ntemperature=0.25\nthinking=true')
         with open_session(load_profile(path)) as session:
             body = payload(session.request("q"))
@@ -342,7 +358,7 @@ class ModelTests(unittest.TestCase):
         reply = http.return_value.getresponse.return_value
         reply.status = 200
         reply.read.return_value = response("length", content="partial", reasoning_content="hidden")
-        provider = NVIDIAProvider("placeholder")
+        provider = OpenAICompatibleProvider("https://api.example.test/v1", "placeholder")
         with self.assertLogs("agent", level="INFO") as log:
             result = run_task("q", self.session, provider)
         self.assertEqual(result.status, "output_limit")
@@ -485,7 +501,11 @@ class ModelTests(unittest.TestCase):
                 self.profile, limits=replace(self.profile.limits, timeout_seconds=240)
             )
             with open_session(profile) as session:
-                res = run_task("привет", session, NVIDIAProvider("synthetic"))
+                res = run_task(
+                    "привет",
+                    session,
+                    OpenAICompatibleProvider("https://api.example.test/v1", "synthetic"),
+                )
 
         self.assertEqual((res.status, res.answer), ("ok", "Готово"))
         self.assertEqual(http.call_count, 2)

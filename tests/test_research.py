@@ -370,8 +370,7 @@ class ResearchTests(unittest.TestCase):
         llm = model(proposal, Answer("Понял."))
         commands = f"{text}\n/accept\nзапомни: Проект Маяк\n/memory\n/new\n/context\n/exit\n"
         with (
-            patch("agent.chat.api_key", return_value="placeholder"),
-            patch("agent.chat.NVIDIAProvider", return_value=llm),
+            patch("agent.chat.compatible_provider", return_value=llm),
             patch("sys.stdin", io.StringIO(commands)),
             redirect_stdout(out),
         ):

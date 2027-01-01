@@ -46,7 +46,7 @@ from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
 from .images import ImageRenderer
-from .llm import NVIDIAProvider, OpenAICompatibleProvider, compatible_provider
+from .llm import OpenAICompatibleProvider, compatible_provider
 from .markdown import attach_images, render_markdown
 from .memory import MemoryErrorLocal
 from .observability import LOG, active_log_path
@@ -124,7 +124,7 @@ def _cloud_presets() -> tuple[str, ...]:
 def _model_badge(profile: Profile) -> str:
     if profile.model_key:
         return profile.model_key
-    if profile.provider in ("demo", "nvidia"):
+    if profile.provider == "demo":
         return profile.provider
     name = profile.model.name
     return name if len(name) <= 24 else name[:23] + "…"
@@ -150,9 +150,6 @@ def _build_provider(
 ) -> Provider | None:
     if profile.provider == "demo":
         return DemoProvider()
-    if profile.provider == "nvidia":
-        key = api_key()
-        return NVIDIAProvider(key, emit=emit, emit_reasoning=emit_reasoning) if key else None
     return compatible_provider(profile.model, emit=emit, emit_reasoning=emit_reasoning)
 
 

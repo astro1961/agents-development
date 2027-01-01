@@ -46,7 +46,7 @@ class Session:
         return self._profile
 
     def set_model(self, provider: str, model: Model, model_key: str = "") -> None:
-        if provider not in {"nvidia", "openai_compatible"}:
+        if provider not in {"openai_chat", "openai_compatible"}:
             raise ValueError("Unsupported provider")
         self.last_local_usage = None
         self.last_context_chars = 0

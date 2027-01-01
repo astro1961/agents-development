@@ -227,8 +227,7 @@ class ConversationTests(unittest.TestCase):
         llm = Mock()
         llm.complete.return_value = Answer("контрольный ответ")
         with (
-            patch("agent.chat.api_key", return_value="placeholder"),
-            patch("agent.chat.NVIDIAProvider", return_value=llm),
+            patch("agent.chat.compatible_provider", return_value=llm),
             redirect_stdout(out),
         ):
             for commands in ("контрольный вопрос\n/exit\n", "/sessions\n/resume\n/stats\n/exit\n"):

@@ -233,8 +233,8 @@ def measure_quality(
     """Measure spontaneous tool use separately from answer correctness."""
     _validate_output(scenario, max_output)
     records: list[QualityRecord] = []
-    if scenario == "russian-pairs" and profile.provider != "nvidia":
-        raise ValueError("russian-pairs requires nvidia")
+    if scenario == "russian-pairs" and profile.model.thinking_style != "chat_template":
+        raise ValueError("russian-pairs requires chat_template provider")
     for case in _probes(scenario, pair):
         name = case.name
         fx = name == "fx"

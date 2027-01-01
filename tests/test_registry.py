@@ -367,3 +367,29 @@ aspect_ratios = ["1:1"]
             profile = load_profile(DEFAULT_PROFILE, models_path=custom_models)
             self.assertEqual(profile.model_key, "custom")
             self.assertEqual(profile.model.name, "acme-default-chat")
+
+    def test_no_nvidia_provider_class_or_provider_type(self) -> None:
+        import agent.llm as llm
+        from agent.config import load_profile, model_preset
+        from agent.demo import DemoProvider
+        from agent.harness import Session
+        from agent.runtime import open_session
+
+        self.assertFalse(hasattr(llm, "NVIDIAProvider"))
+        preset = model_preset("nvidia")
+        self.assertEqual(preset.provider, "openai_chat")
+        self.assertEqual(preset.model.thinking_style, "chat_template")
+        self.assertEqual(preset.model.base_url, "https://integrate.api.nvidia.com/v1")
+        self.assertEqual(preset.model.api_key_env, "NVIDIA_API_KEY")
+
+        with TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "legacy.toml"
+            bad.write_text('provider="nvidia"\ninstructions="x"\ntools=[]\n[model]\nname="m"\n')
+            with self.assertRaises(ValueError):
+                load_profile(bad)
+
+        with open_session(load_profile()) as session:
+            self.assertIsInstance(session, Session)
+            with self.assertRaises(ValueError):
+                session.set_model("nvidia", preset.model, "nvidia")
+        del DemoProvider

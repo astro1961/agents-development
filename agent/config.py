@@ -12,7 +12,7 @@ from .storage import read_builtin_text, read_md, valid_local_tag
 
 DEFAULT_PROFILE = Path(__file__).with_name("agent.toml")
 MODELS_FILE = Path(__file__).with_name("models.toml")
-_PROVIDERS = ("demo", "nvidia", "openai_compatible")
+_PROVIDERS = ("demo", "openai_chat", "openai_compatible")
 _PROTOCOLS = ("demo", "openai_chat", "cloudflare_run", "gemini_interactions")
 _IMAGE_PROTOCOLS = ("cloudflare_run", "gemini_interactions")
 _THINKING_STYLES = ("reasoning_effort", "chat_template")
@@ -268,12 +268,13 @@ class Profile:
 def _validate_provider_model(provider: str, model_data: dict[str, object]) -> Model:
     if provider == "demo" and "name" not in model_data:
         model_data = {"name": "demo", **model_data}
+    is_remote = provider in ("openai_chat", "openai_compatible")
     if (
         provider not in _PROVIDERS
         or "name" not in model_data
         or model_data.keys() - _MODEL_FIELDS
-        or (provider == "openai_compatible" and not {"base_url", "name"} <= model_data.keys())
-        or (provider != "openai_compatible" and {"base_url", "api_key_env"} & model_data.keys())
+        or (is_remote and not {"base_url", "name"} <= model_data.keys())
+        or (not is_remote and {"base_url", "api_key_env"} & model_data.keys())
     ):
         raise ValueError("Invalid model config")
     return Model(**model_data)  # type: ignore[arg-type]
@@ -391,10 +392,8 @@ def load_registry(path: Path = MODELS_FILE) -> ModelRegistry:
         )
         if prov.protocol == "demo":
             transport = "demo"
-        elif prov.key == "nvidia":
-            transport = "nvidia"
         else:
-            transport = "openai_compatible"
+            transport = "openai_chat"
             model_fields["base_url"] = prov.base_url
             if prov.api_key_env is not None:
                 model_fields["api_key_env"] = prov.api_key_env
@@ -559,7 +558,7 @@ def load_profile(
         if not isinstance(provider, str) or not isinstance(model_dict, dict):
             raise ValueError("Invalid profile")
         model_obj = _validate_provider_model(provider, model_dict)
-        model_key = provider if provider in ("demo", "nvidia") else ""
+        model_key = "demo" if provider == "demo" else ""
 
     profile = Profile(
         instructions=instructions,

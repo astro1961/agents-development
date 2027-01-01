@@ -137,7 +137,7 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(self.requests[-1][1]["model"], "tiny")
         self.responses["/api/show"] = 404
         os.environ["NVIDIA_API_KEY"] = "fixture-cloud"
-        with patch("agent.runtime.NVIDIAProvider") as cloud:
+        with patch("agent.llm.HTTPSConnection") as cloud:
             result = json.loads(self.run_cli("--json", "hello", expected=1))
         cloud.assert_not_called()
         self.assertEqual(result["status"], "local_model_missing")

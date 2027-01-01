@@ -1,4 +1,4 @@
-"""OpenAI-compatible Chat Completions transport and NVIDIA NIM defaults."""
+"""OpenAI-compatible Chat Completions transport."""
 
 import json
 import re
@@ -143,7 +143,7 @@ def _base_payload(request: Request) -> dict[str, Any]:
         else model.thinking
     )
     if thinking is not None and thinking != "auto":
-        if model.base_url is None:
+        if model.thinking_style == "chat_template" or model.base_url is None:
             body["chat_template_kwargs"] = {"enable_thinking": thinking not in (False, "off")}
         else:
             body["reasoning_effort"] = (
@@ -858,18 +858,6 @@ class OpenAICompatibleProvider:
                     **info.fields(outcome),
                 },
             )
-
-
-class NVIDIAProvider(OpenAICompatibleProvider):
-    def __init__(
-        self,
-        key: str,
-        *,
-        emit: Callable[[str], None] | None = None,
-        emit_reasoning: Callable[[str], None] | None = None,
-    ) -> None:
-        base_url = load_registry().providers["nvidia"].base_url or ""
-        super().__init__(base_url, key, emit=emit, emit_reasoning=emit_reasoning)
 
 
 def compatible_provider(
