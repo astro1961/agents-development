@@ -111,8 +111,8 @@ def _build_xlsx(
         files.update(raw_override)
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path, payload in files.items():
-            zf.writestr(path, payload)
+        for path, content in files.items():
+            zf.writestr(path, content)
     return buf.getvalue()
 
 
