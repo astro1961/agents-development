@@ -258,9 +258,6 @@ class Profile:
         selected = replace(
             model,
             max_tokens=min(base.max_tokens, model.max_tokens),
-            final_thinking=(
-                model.final_thinking if model.final_thinking is not None else base.final_thinking
-            ),
         )
         return replace(self, provider=provider, model=selected, model_key=key, base_model=base)
 

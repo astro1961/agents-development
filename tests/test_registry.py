@@ -185,12 +185,18 @@ _EXPECTED_SNAPSHOTS: dict[tuple[str, bool], dict[str, object]] = {
 
 class RegistryTests(unittest.TestCase):
     def test_preset_payload_snapshots_unchanged(self) -> None:
+        from agent.config import load_profile
+
         presets = load_models()
         msgs = _sample_messages()
         for (key, final_only), expected in _EXPECTED_SNAPSHOTS.items():
             with self.subTest(preset=key, final_only=final_only):
                 req = Request("sys", msgs, (), model=presets[key].model, final_only=final_only)
                 self.assertEqual(payload(req), expected)
+                profile_req = Request(
+                    "sys", msgs, (), model=load_profile(model=key).model, final_only=final_only
+                )
+                self.assertEqual(payload(profile_req), expected)
 
     def test_load_registry_sections_and_fields(self) -> None:
         from agent.config import load_registry
@@ -371,7 +377,6 @@ aspect_ratios = ["1:1"]
     def test_no_nvidia_provider_class_or_provider_type(self) -> None:
         import agent.llm as llm
         from agent.config import load_profile, model_preset
-        from agent.demo import DemoProvider
         from agent.harness import Session
         from agent.runtime import open_session
 
@@ -392,7 +397,6 @@ aspect_ratios = ["1:1"]
             self.assertIsInstance(session, Session)
             with self.assertRaises(ValueError):
                 session.set_model("nvidia", preset.model, "nvidia")
-        del DemoProvider
 
     def test_llm_transport_uses_provider_flags_not_hardcoded_names_or_hosts(self) -> None:
         import io
