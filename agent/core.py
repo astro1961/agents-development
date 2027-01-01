@@ -692,13 +692,14 @@ def run_task(
                         continue
                     LOG.warning("table_reread_missing")
                     answer = "Не удалось перечитать таблицу. Новые значения не проверены."
-                if report_requested and not any(name in FILE_TOOLS for name, _ in mutated_ok_keys):
+                if report_requested and not any(
+                    name == "file_write" for name, _ in mutated_ok_keys
+                ):
                     if (
                         can_correct
                         and approve is not None
                         and "file_write" in session.profile.confirm_tools
                         and any(t.name == "file_write" for t in fitted.tools)
-                        and not re.search(r"(?i)\b(?:не|not)\b|\?", answer)
                     ):
                         report_retried = True
                         file_hint = (

@@ -217,7 +217,6 @@ class AuditRegressionTests(unittest.TestCase):
         for prompt, answer, callback, steps, expected in (
             ("Прочитай report.md", claim, True, 5, claim),
             ("Не записывай report.md", claim, True, 5, claim),
-            ("Сохрани report.md", "Файл не сохранён.", True, 5, "Файл не сохранён."),
             ("Сохрани report.md", claim, False, 5, "Файл не записан."),
             ("Сохрани report.md", claim, True, 2, "Файл не записан."),
         ):
@@ -233,6 +232,37 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertEqual(model.complete.call_count, 1)
                 approve.assert_not_called()
                 self.assertFalse(Path("report.md").exists())
+
+    def test_report_write_retry_ignores_negation_word_and_respects_user_refusal(self) -> None:
+        # Answer containing "не" without any successful file_write still triggers retry.
+        save = ToolCall("file_write", {"path": "report.md", "content": "# Отчёт\nБез аномалий.\n"})
+        model = _stub(
+            Answer("Отчёт готов: в марте не было возвратов."),
+            save,
+            Answer("Готово, отчёт сохранён."),
+        )
+        approve = Mock(return_value=True)
+        with open_session(self.profile) as session:
+            result = run_task("Сохрани отчёт в report.md", session, model, approve=approve)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(model.complete.call_count, 3)
+        approve.assert_called_once()
+        self.assertTrue(Path("report.md").exists())
+
+        # Explicit user refusal blocks retry even when final answer has no "не".
+        model_refused = _stub(
+            ToolCall("file_write", {"path": "other.md", "content": "# Отчёт\n"}),
+            Answer("Понял, продолжаю."),
+        )
+        refuse = Mock(return_value=False)
+        with open_session(self.profile) as session:
+            res_refused = run_task(
+                "Сохрани отчёт в other.md", session, model_refused, approve=refuse
+            )
+        self.assertEqual(res_refused.status, "ok")
+        self.assertEqual(model_refused.complete.call_count, 2)
+        refuse.assert_called_once()
+        self.assertFalse(Path("other.md").exists())
 
     def test_unverified_numeric_answer_after_explicit_reread_is_withheld(self) -> None:
         stale = Answer("По старым данным 12345.")
