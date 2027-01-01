@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -107,7 +108,9 @@ def _model(*events: object) -> Mock:
     return model
 
 
+@unittest.skipUnless(shutil.which("rsvg-convert"), "requires rsvg-convert")
 class GraphicsEvalTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("magick"), "requires magick")
     def test_cli_graphics_passes_and_saves_pngs(self) -> None:
         model = _model(
             GOOD_CHART,
@@ -146,6 +149,7 @@ class GraphicsEvalTests(unittest.TestCase):
                 self.assertTrue((save_dir / f"gemini_{name}.png").is_file())
             model.close.assert_called_once()
 
+    @unittest.skipUnless(shutil.which("magick"), "requires magick")
     def test_rejects_extra_data_wrong_labels_and_incomplete_compositions(self) -> None:
         for case, original, defect in (
             ("chart", GOOD_CHART, "series"),
@@ -242,6 +246,7 @@ class GraphicsEvalTests(unittest.TestCase):
         self.assertTrue(res2.cases[0].checks["labels_exact"])
         self.assertFalse(res2.cases[0].checks["no_extra_dates"])
 
+    @unittest.skipUnless(shutil.which("magick"), "requires magick")
     def test_detects_top_clipping_and_low_contrast_on_photo(self) -> None:
         clipped_card = ToolCall(
             "image_render",
