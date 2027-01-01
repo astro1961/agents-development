@@ -232,6 +232,11 @@ class Graphics:
                 {
                     "path": Parameter(description="Новый .png"),
                     "prompt": Parameter(description="Публичное описание"),
+                    "aspect_ratio": Parameter(
+                        "str",
+                        "Соотношение сторон из поддерживаемых моделью (например 1:1, 16:9)",
+                        required=False,
+                    ),
                     "provider": Parameter(
                         "str",
                         "Модель генерации из настроек",

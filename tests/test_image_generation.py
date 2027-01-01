@@ -88,7 +88,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertNotIn("private-name", raw.decode())
 
     def test_secret_malformed_text_and_missing_key_cannot_be_sent(self) -> None:
-        for text in ("x" * 2049, "x\ny", "\x1b", ""):
+        for text in ("x" * 2049, "x\ry", "\x1b", ""):
             with self.assertRaises(InvalidArguments):
                 generate({"prompt": text}, time.monotonic() + 2)
         with self.assertRaises(RejectedArguments):
@@ -394,3 +394,62 @@ aspect_ratios = ["1:1"]
             self.assertEqual(chat_loop(session, {}), 0)
         self.assertNotIn("image_model", load_settings(pid))
         self.assertIn("ключ", out2.getvalue().casefold())
+
+    def test_aspect_ratio_multiline_prompt_and_last_image_selection(self) -> None:
+        # Multiline prompt is allowed (while ESC/CR remain rejected).
+        multiline = "Горы на рассвете\nМягкий тёплый свет"
+        self.reply({"success": True, "result": {"image": ENCODED}})
+        self.assertEqual(
+            generate(
+                {"prompt": multiline, "provider": "cloudflare", "aspect_ratio": "1:1"},
+                time.monotonic() + 5,
+            ),
+            RASTER,
+        )
+        self.assertEqual(json.loads(self.conn.request.call_args.args[2])["prompt"], multiline)
+
+        # Unsupported aspect_ratio raises explicit InvalidArguments before network/keys.
+        self.keys.reset_mock()
+        with self.assertRaises(InvalidArguments) as ctx:
+            generate(
+                {"prompt": PROMPT, "provider": "cloudflare", "aspect_ratio": "16:9"},
+                time.monotonic() + 5,
+            )
+        self.assertIn("1:1", str(ctx.exception))
+        self.keys.assert_not_called()
+
+        with self.assertRaises(InvalidArguments):
+            generate(
+                {"prompt": PROMPT, "provider": "gemini", "aspect_ratio": "21:9"},
+                time.monotonic() + 5,
+            )
+
+        # Gemini accepts 16:9 in response_format and returns the LAST image from steps.
+        first_img = base64.b64encode(b"\x89PNG\r\n\x1a\ndraft").decode("ascii")
+        final_bytes = b"\x89PNG\r\n\x1a\nfinal-output"
+        final_img = base64.b64encode(final_bytes).decode("ascii")
+        self.reply(
+            {
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "image", "data": first_img}],
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": "refined"},
+                            {"type": "image", "data": final_img},
+                        ],
+                    },
+                ]
+            }
+        )
+        result = generate(
+            {"prompt": multiline, "provider": "gemini", "aspect_ratio": "16:9"},
+            time.monotonic() + 5,
+        )
+        self.assertEqual(result, final_bytes)
+        sent = json.loads(self.conn.request.call_args.args[2])
+        self.assertEqual(sent["response_format"]["aspect_ratio"], "16:9")
+        self.assertEqual(sent["input"][0]["text"], multiline)

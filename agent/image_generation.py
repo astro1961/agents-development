@@ -74,17 +74,28 @@ def resolve_for_profile(profile_id: str, chat_model_key: str = "") -> str | None
     )
 
 
-def validate_prompt(args: Arguments) -> tuple[str, str]:
+def validate_prompt(args: Arguments) -> tuple[str, str, str]:
     prompt = text_arg(args, "prompt")
     if has_secret(prompt):
         raise RejectedArguments
-    if not prompt.strip() or not prompt.isprintable() or len(prompt) > 2048:
-        raise InvalidArguments("Нужно однострочное описание длиной 1–2048 символов")
+    if (
+        not prompt.strip()
+        or len(prompt) > 2048
+        or any(ch != "\n" and not ch.isprintable() for ch in prompt)
+    ):
+        raise InvalidArguments("Нужно описание длиной 1–2048 символов без управляющих символов")
     registry = load_registry()
     provider = text_arg(args, "provider", registry.defaults.image_model)
-    if provider not in registry.image_models:
+    img = registry.image_models.get(provider)
+    if img is None:
         raise InvalidArguments("Неизвестная модель генерации изображений")
-    return provider, prompt
+    aspect_ratio = text_arg(args, "aspect_ratio").strip()
+    if aspect_ratio and aspect_ratio not in img.aspect_ratios:
+        allowed = ", ".join(img.aspect_ratios)
+        raise InvalidArguments(
+            f"Неподдерживаемое соотношение сторон для {provider}. Допустимо: {allowed}"
+        )
+    return provider, prompt, aspect_ratio
 
 
 def _resolve_entry(model_key: str) -> tuple[ImageModelConfig, ProviderConfig]:
@@ -106,7 +117,7 @@ def _https_host(base_url: str) -> str:
 
 
 def _request(
-    img: ImageModelConfig, prov: ProviderConfig, prompt: str
+    img: ImageModelConfig, prov: ProviderConfig, prompt: str, aspect_ratio: str = ""
 ) -> tuple[str, str, dict[str, str], dict[str, object]]:
     base_url = prov.base_url or ""
     host = _https_host(base_url)
@@ -115,16 +126,22 @@ def _request(
         token = credential(base_url, prov.api_key_env) if prov.api_key_env else ""
         if not re.fullmatch("[a-fA-F0-9]{32}", account) or not token:
             raise GenerationError("Провайдер генерации изображений не настроен.")
+        body: dict[str, object] = {"prompt": prompt, "steps": 4}
+        if aspect_ratio and aspect_ratio != "1:1":
+            body["aspect_ratio"] = aspect_ratio
         return (
             host,
             f"/client/v4/accounts/{account}/ai/run/{img.name}",
             {"Authorization": "Bearer " + token},
-            {"prompt": prompt, "steps": 4},
+            body,
         )
     if img.protocol == "gemini_interactions":
         key = credential(base_url, prov.api_key_env) if prov.api_key_env else ""
         if not key:
             raise GenerationError("Провайдер генерации изображений не настроен.")
+        response_format: dict[str, object] = {"type": "image", "mime_type": "image/png"}
+        if aspect_ratio:
+            response_format["aspect_ratio"] = aspect_ratio
         return (
             host,
             "/v1beta/interactions",
@@ -133,7 +150,7 @@ def _request(
                 "model": img.name,
                 "store": False,
                 "input": [{"type": "text", "text": prompt}],
-                "response_format": {"type": "image", "mime_type": "image/png"},
+                "response_format": response_format,
             },
         )
     raise GenerationError("Неподдерживаемый протокол генерации изображений.")
@@ -147,13 +164,16 @@ def _decode(protocol: str, raw: bytes) -> bytes:
                 raise ValueError
             encoded = payload["result"]["image"]
         elif protocol == "gemini_interactions":
-            encoded = next(
+            images = [
                 block["data"]
                 for step in payload["steps"]
-                if step.get("type") == "model_output"
+                if isinstance(step, dict) and step.get("type") == "model_output"
                 for block in step["content"]
-                if block.get("type") == "image"
-            )
+                if isinstance(block, dict) and block.get("type") == "image"
+            ]
+            if not images:
+                raise ValueError
+            encoded = images[-1]
         else:
             raise ValueError
         if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
@@ -167,9 +187,9 @@ def _decode(protocol: str, raw: bytes) -> bytes:
 
 
 def generate(args: Arguments, deadline: float) -> bytes:
-    model_key, prompt = validate_prompt(args)
+    model_key, prompt, aspect_ratio = validate_prompt(args)
     img, prov = _resolve_entry(model_key)
-    host, path, headers, body = _request(img, prov, prompt)
+    host, path, headers, body = _request(img, prov, prompt, aspect_ratio)
     start = time.monotonic()
     deadline = min(deadline, start + 90)
 
