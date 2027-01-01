@@ -511,3 +511,36 @@ aspect_ratios = ["1:1"]
             run_task("поищи новости", session, model2, approve=approve)
             approve.assert_called_once()
             tavily.assert_not_called()
+
+    def test_image_model_command_reports_save_failure_and_missing_magick_on_switch(self) -> None:
+        from contextlib import redirect_stdout
+
+        from agent.chat import chat_loop
+        from agent.demo import DemoProvider
+
+        # When settings persistence fails, neither /image-model <name> nor auto claims success.
+        out_err = io.StringIO()
+        with (
+            patch("agent.chat._build_provider", return_value=DemoProvider()),
+            patch("agent.chat.save_settings", side_effect=OSError("read-only")),
+            open_session(self.profile) as session,
+            patch("sys.stdin", io.StringIO("/image-model gemini\n/image-model auto\n/exit\n")),
+            redirect_stdout(out_err),
+        ):
+            self.assertEqual(chat_loop(session, {}), 0)
+        text_err = out_err.getvalue()
+        self.assertNotIn("выбрана:", text_err)
+        self.assertNotIn("auto →", text_err)
+        self.assertEqual(text_err.count("Не удалось сохранить"), 2)
+
+        # Switching model when magick is missing explicitly warns that image_generate is disabled.
+        out_magick = io.StringIO()
+        with (
+            patch("agent.chat._build_provider", return_value=DemoProvider()),
+            patch("agent.graphics.shutil.which", return_value=None),
+            open_session(self.profile) as session,
+            patch("sys.stdin", io.StringIO("/image-model gemini\n/exit\n")),
+            redirect_stdout(out_magick),
+        ):
+            self.assertEqual(chat_loop(session, {}), 0)
+        self.assertIn("magick", out_magick.getvalue().casefold())

@@ -1019,9 +1019,14 @@ class _ChatApp:
                 self._say(f"  {mark} {key:<12} [{tier}]  {cfg.name}  ({status})")
             self._say("  Сменить: /image-model <имя> или /image-model auto")
             return
+        if not self.cloud:
+            self._say("Переключение модели изображений доступно только в облачных профилях.")
+            return
         choice = arg.strip().casefold()
         if choice == "auto":
-            self._persist_setting("image_model", None)
+            if not self._persist_setting("image_model", None):
+                self._say("Не удалось сохранить настройку модели изображений.")
+                return
             self.session.sync_image_tool()
             resolved = resolve_image_model(
                 settings_image_model=None,
@@ -1033,6 +1038,11 @@ class _ChatApp:
                 self._say(f"Модель изображений: auto → {resolved} ({tier}) · {cfg.name}")
             else:
                 self._say("Модель изображений: auto (нет настроенной бесплатной модели с ключом).")
+            if not magick_ok:
+                self._say(
+                    "  Внимание: инструмент image_generate отключён — не найдена утилита magick "
+                    "(ImageMagick 7)."
+                )
             return
         if choice not in models:
             opts = ", ".join([*models.keys(), "auto"])
@@ -1046,11 +1056,19 @@ class _ChatApp:
                 "Проверьте переменные окружения или AGENT_ENV_DIR."
             )
             return
-        saved_ok = self._persist_setting("image_model", choice)
+        if not self._persist_setting("image_model", choice):
+            self._say("Не удалось сохранить настройку модели изображений.")
+            return
         self.session.sync_image_tool()
-        suffix = " (сохранена)" if saved_ok else ""
         paid_note = " · платная модель" if not cfg.free else ""
-        self._say(f"Модель изображений выбрана: {choice} ({tier}) · {cfg.name}{paid_note}{suffix}")
+        self._say(
+            f"Модель изображений выбрана: {choice} ({tier}) · {cfg.name}{paid_note} (сохранена)"
+        )
+        if not magick_ok:
+            self._say(
+                "  Внимание: инструмент image_generate отключён — не найдена утилита magick "
+                "(ImageMagick 7)."
+            )
 
     def _handle_think(self, arg: str) -> None:
         mode = arg.casefold()
