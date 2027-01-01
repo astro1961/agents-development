@@ -7,10 +7,9 @@ from dataclasses import dataclass, field
 
 from prompt_toolkit.formatted_text import FormattedText
 
-from ..config import load_models
+from ..config import load_models, load_registry
 from ..guard import Deny, approval_answer
 from ..harness import Session
-from ..image_generation import MODELS
 from ..observability import safe
 from ..tools import IMAGE_TOOLS, ToolCall
 from .theme import clip
@@ -46,8 +45,10 @@ def format_approval_preview(
         path = safe(str(args.get("path", "")))
         frags.append(("bold", f"\n  Новый PNG · {path}"))
         if name == "image_generate":
-            provider = str(args.get("provider", "cloudflare"))
-            model = MODELS.get(provider, "неизвестно")
+            registry = load_registry()
+            provider = str(args.get("provider") or registry.defaults.image_model)
+            img = registry.image_models.get(provider)
+            model = img.name if img else "неизвестно"
             frags.append(
                 ("bold #e0af68", f"\n  Запрос во внешний сервис · {safe(provider)} · {model}")
             )

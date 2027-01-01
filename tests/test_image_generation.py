@@ -144,3 +144,74 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual((self.root / "private-name.png").read_bytes(), b"old")
         self.transport.assert_not_called()
         self.keys.assert_not_called()
+
+    def test_protocol_dispatch_and_custom_registry_image_models(self) -> None:
+        import agent.config as cfg
+        import agent.image_generation as ig
+
+        self.assertFalse(hasattr(ig, "MODELS"))
+        custom = self.root / "models.toml"
+        custom.write_text(
+            """
+[defaults]
+chat_model = "chat1"
+image_model = "acme_cf"
+
+[providers.acme_cf_prov]
+base_url = "https://cf.acme.example/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "ACME_CF_TOKEN"
+account_id_env = "ACME_CF_ACCOUNT"
+protocol = "openai_chat"
+
+[providers.acme_gem_prov]
+base_url = "https://gem.acme.example/v1beta/openai"
+api_key_env = "ACME_GEM_KEY"
+protocol = "openai_chat"
+
+[models.chat1]
+provider = "acme_cf_prov"
+name = "acme-chat"
+
+[image_models.acme_cf]
+provider = "acme_cf_prov"
+protocol = "cloudflare_run"
+name = "acme/flux-test"
+free = true
+aspect_ratios = ["1:1"]
+
+[image_models.acme_gem]
+provider = "acme_gem_prov"
+protocol = "gemini_interactions"
+name = "acme-image-v2"
+free = true
+aspect_ratios = ["1:1", "16:9"]
+""",
+            encoding="utf-8",
+        )
+        with patch.object(cfg, "MODELS_FILE", custom):
+            self.keys.side_effect = lambda url, name: (
+                "b" * 32 if name == "ACME_CF_ACCOUNT" else "acme-token"
+            )
+            self.reply({"success": True, "result": {"image": ENCODED}})
+            self.assertEqual(
+                generate({"prompt": PROMPT, "provider": "acme_cf"}, time.monotonic() + 5), RASTER
+            )
+            self.assertEqual(self.transport.call_args.args[0], "cf.acme.example")
+            _, path, _, _ = self.conn.request.call_args.args
+            self.assertEqual(path, f"/client/v4/accounts/{'b' * 32}/ai/run/acme/flux-test")
+
+            self.reply(
+                {
+                    "steps": [
+                        {"type": "model_output", "content": [{"type": "image", "data": ENCODED}]}
+                    ]
+                }
+            )
+            self.assertEqual(
+                generate({"prompt": PROMPT, "provider": "acme_gem"}, time.monotonic() + 5), RASTER
+            )
+            self.assertEqual(self.transport.call_args.args[0], "gem.acme.example")
+            _, path, raw, headers = self.conn.request.call_args.args
+            self.assertEqual(path, "/v1beta/interactions")
+            self.assertEqual(json.loads(raw)["model"], "acme-image-v2")
+            self.assertEqual(headers["x-goog-api-key"], "acme-token")

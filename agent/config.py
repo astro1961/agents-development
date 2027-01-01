@@ -306,8 +306,8 @@ _REGISTRY_MODEL_FIELDS = frozenset(
 _IMAGE_MODEL_FIELDS = frozenset({"provider", "protocol", "name", "free", "aspect_ratios"})
 
 
-def load_registry(path: Path = MODELS_FILE) -> ModelRegistry:
-    raw = _read_config_text(path, 32000)
+def load_registry(path: Path | None = None) -> ModelRegistry:
+    raw = _read_config_text(MODELS_FILE if path is None else path, 32000)
     if not raw:
         raise ValueError("Invalid models registry")
     data = tomllib.loads(raw)
@@ -423,7 +423,7 @@ def load_registry(path: Path = MODELS_FILE) -> ModelRegistry:
     )
 
 
-def load_models(path: Path = MODELS_FILE) -> dict[str, ModelPreset]:
+def load_models(path: Path | None = None) -> dict[str, ModelPreset]:
     return load_registry(path).models
 
 
@@ -446,7 +446,7 @@ def local_url(raw: str) -> str:
     return url._replace(path=path.removesuffix("/v1") + "/v1").geturl()
 
 
-def model_preset(name: str, *, path: Path = MODELS_FILE) -> ModelPreset:
+def model_preset(name: str, *, path: Path | None = None) -> ModelPreset:
     registry = load_registry(path)
     presets = registry.models
     if name == "default":
@@ -471,7 +471,7 @@ def model_preset(name: str, *, path: Path = MODELS_FILE) -> ModelPreset:
     )
 
 
-def apply_model(profile: Profile, name: str, *, models_path: Path = MODELS_FILE) -> Profile:
+def apply_model(profile: Profile, name: str, *, models_path: Path | None = None) -> Profile:
     preset = model_preset(name, path=models_path)
     return profile.with_model(preset.provider, preset.model, preset.key)
 
@@ -503,7 +503,7 @@ def load_profile(
     path: Path = DEFAULT_PROFILE,
     *,
     model: str | None = None,
-    models_path: Path = MODELS_FILE,
+    models_path: Path | None = None,
 ) -> Profile:
     raw = _read_config_text(path, 32000)
     if not raw:
