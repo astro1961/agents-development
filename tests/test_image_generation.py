@@ -472,3 +472,42 @@ aspect_ratios = ["1:1"]
                 ):
                     self.assertEqual(chat_loop(session, {}), 0)
             self.assertIn("magick", out.getvalue().casefold())
+
+    def test_sync_image_tool_preserves_session_private_guard(self) -> None:
+        from agent.storage import save_settings
+
+        # Start with only Gemini (paid) key so image_generate is initially omitted in auto mode.
+        self.keys.side_effect = lambda url, name: "gem-key" if name == "GOOGLE_API_KEY" else ""
+        (self.root / "secret_note.txt").write_text("внутренний документ\n", encoding="utf-8")
+        profile = replace(
+            self.profile,
+            toolsets=("files", "web", "graphics"),
+            confirm_tools=frozenset(),
+        )
+        with (
+            patch("agent.web._tavily", return_value=[]) as tavily,
+            open_session(profile) as session,
+        ):
+            self.assertNotIn("image_generate", {t.name for t in session.tools})
+            # 1. Reading a local file marks the session private.
+            read_call = ToolCall("file_read", {"path": "secret_note.txt"})
+            model1 = Mock()
+            model1.complete.side_effect = [read_call, Answer("Прочитано.")]
+            res1 = run_task("прочитай файл", session, model1)
+            self.assertEqual(res1.status, "ok")
+            self.assertTrue(session.guard.session_private)
+
+            # 2. Enabling image_generate via /image-model gemini must NOT reset session_private.
+            save_settings(profile.profile_id, {"image_model": "gemini"})
+            session.sync_image_tool()
+            self.assertIn("image_generate", {t.name for t in session.tools})
+            self.assertTrue(session.guard.session_private)
+
+            # 3. Subsequent web_search MUST still require user approval.
+            approve = Mock(return_value=False)
+            web_call = ToolCall("web_search", {"query": "public news"})
+            model2 = Mock()
+            model2.complete.side_effect = [web_call, Answer("Без веба.")]
+            run_task("поищи новости", session, model2, approve=approve)
+            approve.assert_called_once()
+            tavily.assert_not_called()

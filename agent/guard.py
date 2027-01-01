@@ -74,6 +74,14 @@ class PermissionGate:
     def mark_private(self) -> None:
         self.session_private = True
 
+    def update_tools(
+        self,
+        specs: Sequence[ToolSpec],
+        confirm_tools: frozenset[str],
+    ) -> None:
+        self._specs = {spec.name: spec for spec in specs}
+        self._confirm = confirm_tools
+
     def permits_tool(self, name: str) -> bool:
         spec = self._specs.get(name)
         if spec is None:

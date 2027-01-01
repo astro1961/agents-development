@@ -80,7 +80,7 @@ class Session:
         self._profile = replace(self._profile, tools=frozenset(allowed), confirm_tools=confirm)
         self._registry = Registry(*tools)
         self._tools = self._registry.allowed(self._profile.tools)
-        self.guard = PermissionGate(self._tools, self._profile.confirm_tools)
+        self.guard.update_tools(self._tools, self._profile.confirm_tools)
 
     @property
     def tools(self) -> tuple[ToolSpec, ...]:
