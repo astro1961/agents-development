@@ -4,25 +4,12 @@ import os
 import re
 import shlex
 import stat
+from functools import lru_cache
 from pathlib import Path
 
+from . import config
 from .observability import LOG
 
-NVIDIA = "https://integrate.api.nvidia.com/v1"
-ALIBABA = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-CLOUDFLARE = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
-_FILES = {
-    (GEMINI, "GOOGLE_API_KEY"): "geminiapikey-*",
-    (NVIDIA, "NVIDIA_API_KEY"): "llm/providers.env",
-    (ALIBABA, "ALIBABA_API_KEY"): "alibaba",
-    (CLOUDFLARE, "CLOUDFLARE_API_TOKEN"): "cloudflare-workers",
-    (CLOUDFLARE, "CLOUDFLARE_ACCOUNT_ID"): "cloudflare-workers",
-}
-_RESERVED = {
-    **{name: url for url, name in _FILES},
-    "TAVILY_API_KEY": "",
-}
 _BLOCKED_PREFIXES = (
     "AGENT_",
     "TAVILY_",
@@ -40,6 +27,53 @@ _BLOCKED_PREFIXES = (
 )
 _BLOCKED_EXACT = frozenset({"HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "LC_ALL"})
 _MAX_ENV_FILE = 131072
+
+
+def normalize_url(base_url: str) -> str:
+    """Return canonical scheme://host[:port]/path without trailing slash, or '' if invalid."""
+    try:
+        url = config.endpoint(base_url)
+    except ValueError:
+        return ""
+    scheme = url.scheme.lower()
+    host = (url.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = url.port
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if port is None or port == default_port else f"{host}:{port}"
+    path = url.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+@lru_cache(maxsize=8)
+def _load_bindings(
+    path: Path, mtime_ns: int, size: int
+) -> tuple[dict[tuple[str, str], str], dict[str, frozenset[str]]]:
+    del mtime_ns, size
+    registry = config.load_registry(path)
+    files: dict[tuple[str, str], str] = {}
+    reserved_mut: dict[str, set[str]] = {"TAVILY_API_KEY": set()}
+    for provider in registry.providers.values():
+        if not provider.base_url:
+            continue
+        norm = normalize_url(provider.base_url)
+        if not norm:
+            continue
+        for env_name in (provider.api_key_env, provider.account_id_env):
+            if not env_name:
+                continue
+            reserved_mut.setdefault(env_name, set()).add(norm)
+            if provider.key_file:
+                files[(norm, env_name)] = provider.key_file
+    reserved = {name: frozenset(urls) for name, urls in reserved_mut.items()}
+    return files, reserved
+
+
+def _registry_bindings() -> tuple[dict[tuple[str, str], str], dict[str, frozenset[str]]]:
+    path = config.MODELS_FILE
+    info = path.stat()
+    return _load_bindings(path, info.st_mtime_ns, info.st_size)
 
 
 def _parse_value(fd: int, name: str) -> str:
@@ -80,10 +114,13 @@ def file_value(path: Path, name: str) -> str:
 
 
 def credential(base_url: str, name: str) -> str:
-    owner = _RESERVED.get(name)
-    if owner is not None and base_url != owner:
-        return ""
-    if owner is None and (
+    files, reserved = _registry_bindings()
+    norm = normalize_url(base_url)
+    allowed_urls = reserved.get(name)
+    if allowed_urls is not None:
+        if not norm or norm not in allowed_urls:
+            return ""
+    elif (
         name.upper() in _BLOCKED_EXACT
         or name.upper().startswith(_BLOCKED_PREFIXES)
         or name.upper().endswith("_AGENT_KEY")
@@ -92,7 +129,7 @@ def credential(base_url: str, name: str) -> str:
     if value := os.environ.get(name, "").strip():
         return value
     directory = os.environ.get("AGENT_ENV_DIR")
-    relative = _FILES.get((base_url, name))
+    relative = files.get((norm, name))
     if not directory or not relative:
         return ""
     root = Path(directory)

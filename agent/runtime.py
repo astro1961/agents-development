@@ -5,9 +5,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
 from .capabilities import BUILTINS, Factory, FilesCapability, GraphicsCapability
-from .config import Profile
+from .config import Profile, load_registry
 from .conversation import Archive
-from .credentials import NVIDIA, credential
+from .credentials import credential
 from .demo import DemoProvider
 from .harness import Session
 from .llm import NVIDIAProvider, compatible_provider
@@ -21,7 +21,12 @@ def provider_for(profile: Profile) -> Provider:
     if profile.provider == "demo":
         return DemoProvider()
     if profile.provider == "nvidia":
-        if key := credential(NVIDIA, "NVIDIA_API_KEY"):
+        prov = load_registry().providers["nvidia"]
+        if (
+            prov.base_url
+            and prov.api_key_env
+            and (key := credential(prov.base_url, prov.api_key_env))
+        ):
             return NVIDIAProvider(key)
     elif profile.provider == "openai_compatible":
         if remote := compatible_provider(profile.model):

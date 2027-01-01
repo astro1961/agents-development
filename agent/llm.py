@@ -17,8 +17,8 @@ from http.client import (
 )
 from typing import Any
 
-from .config import Model, endpoint
-from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
+from .config import Model, endpoint, load_registry
+from .credentials import credential, normalize_url
 from .observability import LOG
 from .ollama import Ollama
 from .providers import Answer, EmptyCompletion, ModelResponse, ProviderFailure, Request, ToolBatch
@@ -96,7 +96,10 @@ def _serialize_messages(request: Request) -> list[dict[str, Any]]:
                     }
                     for idx, call in enumerate(msg.tool_calls)
                 ]
-                if request.model.base_url == GEMINI:
+                gemini_url = load_registry().providers["gemini"].base_url or ""
+                if request.model.base_url and normalize_url(
+                    request.model.base_url
+                ) == normalize_url(gemini_url):
                     for action, call in zip(actions, msg.tool_calls, strict=True):
                         if call.google_thought_signature:
                             action["extra_content"] = {
@@ -865,7 +868,8 @@ class NVIDIAProvider(OpenAICompatibleProvider):
         emit: Callable[[str], None] | None = None,
         emit_reasoning: Callable[[str], None] | None = None,
     ) -> None:
-        super().__init__(NVIDIA, key, emit=emit, emit_reasoning=emit_reasoning)
+        base_url = load_registry().providers["nvidia"].base_url or ""
+        super().__init__(base_url, key, emit=emit, emit_reasoning=emit_reasoning)
 
 
 def compatible_provider(
@@ -887,8 +891,8 @@ def compatible_provider(
     key = credential(url, model.api_key_env) if model.api_key_env else ""
     if model.api_key_env and not key:
         return None
-    if url == CLOUDFLARE:
-        account = credential(url, "CLOUDFLARE_ACCOUNT_ID")
+    if model.account_id_env and "{account_id}" in url:
+        account = credential(url, model.account_id_env)
         if not re.fullmatch("[a-fA-F0-9]{32}", account) or not key:
             return None
         url = url.format(account_id=account)

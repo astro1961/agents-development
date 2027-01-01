@@ -37,10 +37,11 @@ from .config import (
     demo_profile,
     load_models,
     load_profile,
+    load_registry,
     model_preset,
 )
 from .core import run_task
-from .credentials import NVIDIA, credential, file_value
+from .credentials import credential, file_value
 from .demo import DemoProvider
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
@@ -135,10 +136,11 @@ def _close_provider(provider: object) -> None:
 
 
 def api_key() -> str:
-    key = credential(NVIDIA, "NVIDIA_API_KEY")
+    prov = load_registry().providers["nvidia"]
+    key = credential(prov.base_url or "", prov.api_key_env or "") if prov.base_url else ""
     if key or os.environ.get("AGENT_ENV_DIR"):
         return key
-    return file_value(Path.home() / ".hermes" / ".env", "NVIDIA_API_KEY")
+    return file_value(Path.home() / ".hermes" / ".env", prov.api_key_env or "")
 
 
 def _build_provider(

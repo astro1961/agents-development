@@ -7,7 +7,8 @@ import re
 import time
 from http.client import HTTPException, HTTPSConnection
 
-from .credentials import CLOUDFLARE, GEMINI, credential
+from .config import load_registry
+from .credentials import credential
 from .files import MAX_IMAGE_BYTES
 from .observability import LOG
 from .storage import has_secret
@@ -47,8 +48,9 @@ def validate_prompt(args: Arguments) -> tuple[str, str]:
 def _request(provider: str, prompt: str) -> tuple[str, str, dict[str, str], dict[str, object]]:
     model = MODELS[provider]
     if provider == "cloudflare":
-        account = credential(CLOUDFLARE, "CLOUDFLARE_ACCOUNT_ID")
-        token = credential(CLOUDFLARE, "CLOUDFLARE_API_TOKEN")
+        prov = load_registry().providers["cloudflare"]
+        account = credential(prov.base_url or "", prov.account_id_env or "")
+        token = credential(prov.base_url or "", prov.api_key_env or "")
         if not re.fullmatch("[a-fA-F0-9]{32}", account) or not token:
             raise GenerationError("Cloudflare Workers AI не настроен.")
         return (
@@ -57,7 +59,8 @@ def _request(provider: str, prompt: str) -> tuple[str, str, dict[str, str], dict
             {"Authorization": "Bearer " + token},
             {"prompt": prompt, "steps": 4},
         )
-    key = credential(GEMINI, "GOOGLE_API_KEY")
+    prov = load_registry().providers["gemini"]
+    key = credential(prov.base_url or "", prov.api_key_env or "")
     if not key:
         raise GenerationError("Gemini для генерации изображений не настроен.")
     return (
