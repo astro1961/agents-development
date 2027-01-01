@@ -166,7 +166,7 @@ class Request:
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
     final_only: bool = False
-    model: Model = Model()
+    model: Model = Model(name="demo")
     demo_query: Callable[[str], "Answer | ToolCall"] | None = field(
         default=None, repr=False, compare=False
     )

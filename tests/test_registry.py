@@ -328,3 +328,42 @@ aspect_ratios = ["1:1"]
                     path.write_text(content, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         load_registry(path)
+
+    def test_no_default_model_constants_and_required_model_name(self) -> None:
+        import agent.config as cfg
+        import agent.llm as llm
+        from agent.config import DEFAULT_PROFILE, Model, load_profile
+
+        self.assertFalse(hasattr(cfg, "DEFAULT_MODEL"))
+        self.assertFalse(hasattr(llm, "MODEL"))
+        with self.assertRaises(TypeError):
+            Model()  # type: ignore[call-arg]
+        with TemporaryDirectory() as tmp:
+            custom_models = Path(tmp) / "models.toml"
+            custom_models.write_text(
+                """
+[defaults]
+chat_model = "custom"
+image_model = "img1"
+
+[providers.acme]
+base_url = "https://api.acme.example/v1"
+api_key_env = "ACME_API_KEY"
+protocol = "openai_chat"
+
+[models.custom]
+provider = "acme"
+name = "acme-default-chat"
+
+[image_models.img1]
+provider = "acme"
+protocol = "cloudflare_run"
+name = "acme-image"
+free = true
+aspect_ratios = ["1:1"]
+""",
+                encoding="utf-8",
+            )
+            profile = load_profile(DEFAULT_PROFILE, models_path=custom_models)
+            self.assertEqual(profile.model_key, "custom")
+            self.assertEqual(profile.model.name, "acme-default-chat")

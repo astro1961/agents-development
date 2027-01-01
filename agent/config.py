@@ -12,7 +12,6 @@ from .storage import read_builtin_text, read_md, valid_local_tag
 
 DEFAULT_PROFILE = Path(__file__).with_name("agent.toml")
 MODELS_FILE = Path(__file__).with_name("models.toml")
-DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 _PROVIDERS = ("demo", "nvidia", "openai_compatible")
 _PROTOCOLS = ("demo", "openai_chat", "cloudflare_run", "gemini_interactions")
 _IMAGE_PROTOCOLS = ("cloudflare_run", "gemini_interactions")
@@ -45,7 +44,7 @@ def endpoint(base_url: str) -> SplitResult:
 
 @dataclass(frozen=True)
 class Model:
-    name: str = DEFAULT_MODEL
+    name: str
     max_tokens: int = 2048
     temperature: float | None = None
     thinking: str | bool | None = None
@@ -247,7 +246,7 @@ class Profile:
     toolsets: tuple[str, ...] = ()
     profile_id: str = "agent"
     sessions: bool = False
-    model: Model = Model()
+    model: Model = Model(name="demo")
     confirm_tools: frozenset[str] = frozenset()
     workspace: Path | None = None
     model_key: str = ""
@@ -267,8 +266,11 @@ class Profile:
 
 
 def _validate_provider_model(provider: str, model_data: dict[str, object]) -> Model:
+    if provider == "demo" and "name" not in model_data:
+        model_data = {"name": "demo", **model_data}
     if (
         provider not in _PROVIDERS
+        or "name" not in model_data
         or model_data.keys() - _MODEL_FIELDS
         or (provider == "openai_compatible" and not {"base_url", "name"} <= model_data.keys())
         or (provider != "openai_compatible" and {"base_url", "api_key_env"} & model_data.keys())
@@ -446,7 +448,10 @@ def local_url(raw: str) -> str:
 
 
 def model_preset(name: str, *, path: Path = MODELS_FILE) -> ModelPreset:
-    presets = load_models(path)
+    registry = load_registry(path)
+    presets = registry.models
+    if name == "default":
+        name = registry.defaults.chat_model
     key, sep, tag = name.partition(":")
     preset = presets.get(key)
     if preset is None or (sep and (key != "local" or not preset.model.ollama)):

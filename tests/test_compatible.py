@@ -186,16 +186,16 @@ api_key_env="TEST_PROVIDER_API_KEY"
             "http://127.0.0.1:65536",
         ):
             with self.assertRaises(ValueError):
-                Model(base_url=url)
+                Model(name="test", base_url=url)
         with self.assertRaises(ValueError):
-            Model(thinking="max")
+            Model(name="test", thinking="max")
         preset = model_preset("local")
         for level in ("low", "medium", "high"):
             model = replace(preset.model, thinking=level, final_thinking="off")
             req = Request("", (Message("user", "q"),), (), model=model)
             self.assertEqual(payload(req)["reasoning_effort"], level)
             self.assertEqual(payload(replace(req, final_only=True))["reasoning_effort"], "none")
-            native = payload(replace(req, model=Model(thinking=level)))
+            native = payload(replace(req, model=Model(name="test", thinking=level)))
             self.assertTrue(native["chat_template_kwargs"]["enable_thinking"])
 
     def test_workers_duplicate_ids_and_stop_tool_call_and_error_usage(self) -> None:

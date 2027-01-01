@@ -1,6 +1,6 @@
 # Unified personal agent configuration (single source of truth).
 
-model = "nvidia"
+model = "default"
 sessions = true
 toolsets = ["web", "memory", "skills", "files", "tasks", "plan", "graphics"]
 tools = ["calculate"]

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent.cli import execute
-from agent.llm import MODEL
+from agent.config import model_preset
 
 ARGS = ["--model", "nvidia", "Умножь 12 на 7"]
 
@@ -42,7 +42,7 @@ class NvidiaTests(unittest.TestCase):
         self.assertTrue(any(getattr(r, "total_tokens", 0) == 123 for r in logs.records))
         self.assertNotIn("test-placeholder", str(logs.output))
         body = json.loads(client.request.call_args.args[2])
-        self.assertEqual(body["model"], MODEL)
+        self.assertEqual(body["model"], model_preset("nvidia").model.name)
         calc_tool = next(t for t in body["tools"] if t["function"]["name"] == "calculate")
         self.assertEqual(calc_tool["function"]["parameters"]["required"], ["expression"])
         self.assertEqual(body["messages"][-2]["tool_calls"][0]["id"], "first")

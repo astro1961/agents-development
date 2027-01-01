@@ -164,7 +164,7 @@ class Guardrails(unittest.TestCase):
         with self.assertRaises(ValueError):
             Limits(max_steps=1000)
         with self.assertRaises(ValueError):
-            Model(max_tokens=1_000_000)
+            Model(name="test", max_tokens=1_000_000)
         real = self.root / "real.toml"
         real.write_text('instructions = "ok"\ntools = []\n')
         link = self.root / "link.toml"

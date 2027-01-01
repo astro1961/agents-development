@@ -17,14 +17,13 @@ from http.client import (
 )
 from typing import Any
 
-from .config import DEFAULT_MODEL, Model, endpoint
+from .config import Model, endpoint
 from .credentials import CLOUDFLARE, GEMINI, NVIDIA, credential
 from .observability import LOG
 from .ollama import Ollama
 from .providers import Answer, EmptyCompletion, ModelResponse, ProviderFailure, Request, ToolBatch
 from .tools import LAYOUT_TOOLS, ToolCall, unique_fields
 
-MODEL = DEFAULT_MODEL
 _READONLY_BATCH_TOOLS = frozenset(
     {"calculate", "search_demo_jobs", "memory_search", "web_search", "web_extract"}
 )
