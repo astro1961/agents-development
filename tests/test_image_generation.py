@@ -46,6 +46,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.keys.side_effect = lambda url, name: (
             "a" * 32 if name.endswith("ACCOUNT_ID") else "test-credential"
         )
+        self.enterContext(patch("agent.graphics.shutil.which", return_value="/usr/bin/magick"))
         self.reply({"success": True, "result": {"image": ENCODED}})
 
     def reply(self, body: object) -> None:
