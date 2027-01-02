@@ -1,11 +1,14 @@
 """Load and validate models registry and agent profile. Missing permissions never grant access."""
 
 import hashlib
+import math
 import os
 import re
 import tomllib
-from dataclasses import dataclass, fields, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import SplitResult, urlsplit
 
 from .storage import read_builtin_text, read_md, valid_local_tag
@@ -146,6 +149,9 @@ class ProviderConfig:
                 raise ValueError("provider_flag")
 
 
+_ImageParamValue = str | int | float | bool
+
+
 @dataclass(frozen=True)
 class ImageModelConfig:
     key: str
@@ -154,6 +160,7 @@ class ImageModelConfig:
     name: str
     free: bool
     aspect_ratios: tuple[str, ...]
+    params: Mapping[str, _ImageParamValue] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not _KEY_RE.fullmatch(self.key):
@@ -175,6 +182,21 @@ class ImageModelConfig:
             or len(set(self.aspect_ratios)) != len(self.aspect_ratios)
         ):
             raise ValueError("aspect_ratios")
+        if not isinstance(self.params, Mapping):
+            raise ValueError("image model params")
+        clean: dict[str, _ImageParamValue] = {}
+        for k, v in self.params.items():
+            if not isinstance(k, str) or not _ENV_NAME_RE.fullmatch(k) or k == "prompt":
+                raise ValueError("image model params")
+            if isinstance(v, bool) or type(v) is int:
+                clean[k] = v
+            elif type(v) is float and math.isfinite(v):
+                clean[k] = v
+            elif isinstance(v, str) and v.isprintable():
+                clean[k] = v
+            else:
+                raise ValueError("image model params")
+        object.__setattr__(self, "params", MappingProxyType(clean))
 
 
 @dataclass(frozen=True)
@@ -228,11 +250,11 @@ class Limits:
     max_total_tokens: int = 0
 
     def __post_init__(self) -> None:
-        for field in fields(self):
-            value = getattr(self, field.name)
-            minimum, maximum = _LIMIT_BOUNDS[field.name]
+        for item in fields(self):
+            value = getattr(self, item.name)
+            minimum, maximum = _LIMIT_BOUNDS[item.name]
             if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(field.name)
+                raise ValueError(item.name)
         if 0 < self.history_chars < 512:
             raise ValueError("history_chars")
 
@@ -300,7 +322,8 @@ _REGISTRY_MODEL_FIELDS = frozenset(
         "image_model",
     }
 )
-_IMAGE_MODEL_FIELDS = frozenset({"provider", "protocol", "name", "free", "aspect_ratios"})
+_IMAGE_MODEL_REQUIRED = frozenset({"provider", "protocol", "name", "free", "aspect_ratios"})
+_IMAGE_MODEL_FIELDS = _IMAGE_MODEL_REQUIRED | {"params"}
 
 
 def load_registry(path: Path | None = None) -> ModelRegistry:
@@ -339,10 +362,15 @@ def load_registry(path: Path | None = None) -> ModelRegistry:
 
     image_models: dict[str, ImageModelConfig] = {}
     for key, entry in image_table.items():
-        if not isinstance(entry, dict) or entry.keys() != _IMAGE_MODEL_FIELDS:
+        if (
+            not isinstance(entry, dict)
+            or not _IMAGE_MODEL_REQUIRED <= entry.keys()
+            or entry.keys() - _IMAGE_MODEL_FIELDS
+        ):
             raise ValueError("Invalid image model config")
         ratios = entry.get("aspect_ratios")
-        if not isinstance(ratios, list):
+        params = entry.get("params", {})
+        if not isinstance(ratios, list) or not isinstance(params, dict):
             raise ValueError("Invalid image model config")
         cfg = ImageModelConfig(
             key=key,
@@ -351,6 +379,7 @@ def load_registry(path: Path | None = None) -> ModelRegistry:
             name=entry["name"],
             free=entry["free"],
             aspect_ratios=tuple(ratios),
+            params=params,
         )
         if cfg.provider not in providers:
             raise ValueError("Unknown image model provider")

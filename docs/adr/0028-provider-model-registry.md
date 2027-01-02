@@ -17,7 +17,7 @@
    - `[defaults]` — `chat_model` и `image_model` по умолчанию (в `agent/agent.toml` указано `model = "default"`);
    - `[providers.<id>]` — `base_url`, `api_key_env`, `key_file`, `account_id_env`, `protocol` и флаги особенностей протокола (`thinking_style`, `single_tool_call`, `thought_signature`, `numeric_workaround`);
    - `[models.<id>]` — ссылка `provider`, имя модели `name`, параметры генерации и опциональная `image_model`;
-   - `[image_models.<id>]` — ссылка `provider`, `protocol` (`cloudflare_run`, `gemini_interactions`), `name`, флаг `free` и список `aspect_ratios`.
+   - `[image_models.<id>]` — ссылка `provider`, `protocol` (`cloudflare_run`, `gemini_interactions`), `name`, флаг `free`, список `aspect_ratios` и опциональные параметры запроса `params` (например `steps = 4`). Если новая модель возвращает другой формат ответа (например, бинарный PNG вместо JSON+base64), для неё оформляется отдельный `protocol`.
 2. **Только протоколы в коде.** В `agent/**/*.py` допускаются только типы протоколов (`demo`, `openai_chat`, `cloudflare_run`, `gemini_interactions`). Удалены `DEFAULT_MODEL`, `MODEL`, `NVIDIAProvider`, тип `provider = "nvidia"`, словарь `MODELS` и `AGENT_GEMINI_IMAGES`. Поле `Model.name` обязательно.
 3. **Привязка ключей из встроенного реестра.** `agent/credentials.py` строит карту файлов `AGENT_ENV_DIR` и защищённых переменных (`_RESERVED`, включая `TAVILY_API_KEY`) из встроенного `agent/models.toml` и сравнивает нормализованные URL. Пользовательские настройки не могут менять привязку ключа к `base_url`.
 4. **Единый построитель провайдера.** `agent.runtime.build_provider` обслуживает и чат, и одноразовый CLI. Чтение `~/.hermes/.env` удалено.

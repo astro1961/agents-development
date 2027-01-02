@@ -578,3 +578,64 @@ aspect_ratios = ["1:1"]
             self.assertEqual(
                 updated.parameters["aspect_ratio"].choices, ("1:1", "3:4", "4:3", "9:16", "16:9")
             )
+
+    def test_cloudflare_request_params_come_from_registry_not_hardcoded_steps(self) -> None:
+        import agent.config as cfg
+        from agent.config import load_registry
+
+        custom = self.root / "models_params.toml"
+        custom.write_text(
+            """
+[defaults]
+chat_model = "c1"
+image_model = "m_custom"
+
+[providers.p1]
+base_url = "https://cf.acme.example/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "P1_TOKEN"
+account_id_env = "P1_ACCOUNT_ID"
+protocol = "openai_chat"
+
+[models.c1]
+provider = "p1"
+name = "chat-1"
+
+[image_models.m_custom]
+provider = "p1"
+protocol = "cloudflare_run"
+name = "acme/sdxl"
+free = true
+aspect_ratios = ["1:1"]
+params = { num_steps = 8, guidance = 7.5 }
+
+[image_models.m_bare]
+provider = "p1"
+protocol = "cloudflare_run"
+name = "acme/bare"
+free = true
+aspect_ratios = ["1:1"]
+""",
+            encoding="utf-8",
+        )
+        with patch.object(cfg, "MODELS_FILE", custom):
+            self.reply({"success": True, "result": {"image": ENCODED}})
+            generate({"prompt": PROMPT, "provider": "m_custom"}, time.monotonic() + 5)
+            self.assertEqual(
+                json.loads(self.conn.request.call_args.args[2]),
+                {"prompt": PROMPT, "num_steps": 8, "guidance": 7.5},
+            )
+            self.reply({"success": True, "result": {"image": ENCODED}})
+            generate({"prompt": PROMPT, "provider": "m_bare"}, time.monotonic() + 5)
+            self.assertEqual(
+                json.loads(self.conn.request.call_args.args[2]),
+                {"prompt": PROMPT},
+            )
+
+        bad_params = custom.read_text(encoding="utf-8").replace(
+            "params = { num_steps = 8, guidance = 7.5 }",
+            'params = { prompt = "hijack" }',
+        )
+        bad_path = self.root / "models_bad_params.toml"
+        bad_path.write_text(bad_params, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_registry(bad_path)

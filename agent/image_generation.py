@@ -126,7 +126,7 @@ def _request(
         token = credential(base_url, prov.api_key_env) if prov.api_key_env else ""
         if not re.fullmatch("[a-fA-F0-9]{32}", account) or not token:
             raise GenerationError("Провайдер генерации изображений не настроен.")
-        body: dict[str, object] = {"prompt": prompt, "steps": 4}
+        body: dict[str, object] = {**img.params, "prompt": prompt}
         if aspect_ratio and aspect_ratio != "1:1":
             body["aspect_ratio"] = aspect_ratio
         return (
