@@ -264,6 +264,67 @@ class AuditRegressionTests(unittest.TestCase):
         refuse.assert_called_once()
         self.assertFalse(Path("other.md").exists())
 
+    def test_report_guard_accepts_any_successful_file_tool(self) -> None:
+        # 1. file_patch updating an existing .md file.
+        Path("n.md").write_text("старый текст\n", encoding="utf-8")
+        patch_call = ToolCall(
+            "file_patch", {"path": "n.md", "old_text": "старый", "new_text": "новый"}
+        )
+        with open_session(self.profile) as session:
+            res_patch = run_task(
+                "Сохрани правку в n.md",
+                session,
+                _stub(patch_call, Answer("Изменения сохранены.")),
+                approve=Mock(return_value=True),
+            )
+        self.assertEqual(res_patch.status, "ok")
+        self.assertEqual(res_patch.answer, "Изменения сохранены.")
+        self.assertIn("новый текст", Path("n.md").read_text(encoding="utf-8"))
+
+        # 2. table_write creating a Markdown table .md file.
+        table_call = ToolCall(
+            "table_write",
+            {"path": "summary.md", "format": "md", "mode": "create", "data": "k,v\nA,1\n"},
+        )
+        with open_session(self.profile) as session:
+            res_table = run_task(
+                "Сохрани таблицу в summary.md",
+                session,
+                _stub(table_call, Answer("Таблица сохранена.")),
+                approve=Mock(return_value=True),
+            )
+        self.assertEqual(res_table.status, "ok")
+        self.assertEqual(res_table.answer, "Таблица сохранена.")
+        self.assertTrue(Path("summary.md").exists())
+
+        # 3. image_render saving a PNG when user prompt mentions markdown + save.
+        render_call = ToolCall(
+            "image_render",
+            {
+                "path": "card.png",
+                "spec": json.dumps(
+                    {
+                        "width": 200,
+                        "height": 120,
+                        "layers": [{"type": "text", "x": 10, "y": 40, "text": "OK"}],
+                    }
+                ),
+            },
+        )
+        with (
+            patch("agent.graphics.render_png", return_value=b"\x89PNG\r\n\x1a\nok"),
+            open_session(self.profile) as session,
+        ):
+            res_img = run_task(
+                "Сохрани карточку из markdown",
+                session,
+                _stub(render_call, Answer("Карточка сохранена.")),
+                approve=Mock(return_value=True),
+            )
+        self.assertEqual(res_img.status, "ok")
+        self.assertEqual(res_img.answer, "Карточка сохранена.")
+        self.assertTrue(Path("card.png").exists())
+
     def test_tool_call_limit_checked_before_confirmation(self) -> None:
         # With max_tool_calls=1 and a non-mutating batch [calculate, web_search] when
         # web_search requires confirmation (e.g. user memory exists or confirm_tools),
