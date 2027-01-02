@@ -184,6 +184,49 @@ class V2CoreAndSecurityTests(unittest.TestCase):
         self.assertTrue(has_secret("AKIAIOSFODNN7EXAMPLE"))
         self.assertTrue(has_secret("https://alice:secret123@example.org/api"))
         self.assertTrue(has_secret("postgres://admin:superpass@db.internal:5432/app"))
+        # Bare provider/platform secrets without variable names (S1).
+        google_key = "".join(("AIza", "SyD-fakeGoogleApiKey1234567890abcdef"))
+        telegram_token = ":".join(("123456789", "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"))
+        slack_bot = "-".join(("xoxb", "123456789012", "123456789012", "AbCdEfGhIjKlMnOpQrStUvWx"))
+        slack_user = "-".join(
+            ("xoxp", "123456789012", "123456789012", "123456789012", "abcdef123456")
+        )
+        slack_app = "-".join(
+            ("xapp", "1", "A0123456789", "1234567890123", "0123456789abcdef0123456789abcdef")
+        )
+        jwt_token = ".".join(
+            (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            )
+        )
+        self.assertTrue(has_secret(google_key))
+        self.assertTrue(has_secret(telegram_token))
+        self.assertTrue(has_secret(slack_bot))
+        self.assertTrue(has_secret(slack_user))
+        self.assertTrue(has_secret(slack_app))
+        self.assertTrue(has_secret(jwt_token))
+        # Non-secret strings with colons, dots, or short prefixes must not false-positive.
+        self.assertFalse(has_secret("2027-01-02 16:26:44 info: ok"))
+        self.assertFalse(has_secret("123456789:short"))
+        self.assertFalse(has_secret("eyJnotajwt.onlytwo"))
+        self.assertFalse(has_secret("AIzaShort"))
+        self.assertFalse(has_secret("xoxb-short"))
+
+        # Reading a workspace file with bare secrets masks every line before returning to model.
+        secrets_list = (google_key, telegram_token, slack_bot, jwt_token)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "notes.txt").write_text(
+                "public line\n" + "\n".join(secrets_list) + "\nend\n", encoding="utf-8"
+            )
+            read_out = Workspace(work, 4000).file_read({"path": "notes.txt"}, 5.0)
+            self.assertIn("public line", read_out)
+            self.assertIn("end", read_out)
+            self.assertEqual(read_out.count("[скрыто]"), len(secrets_list))
+            for item in secrets_list:
+                self.assertNotIn(item, read_out)
 
     def test_http_429_and_5xx_retries_without_retrying_401(self) -> None:
         provider = OpenAICompatibleProvider("https://example.org/v1", key="placeholder")

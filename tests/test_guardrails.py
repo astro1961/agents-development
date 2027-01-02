@@ -126,6 +126,9 @@ class Guardrails(unittest.TestCase):
             ";token:" * 2000 + " x",
             "-----BEGIN " * 2000,
             "bearer " + "a" * 20000 + " ",
+            "123456789:" * 2000 + " x",
+            "eyJ" + "a" * 10000 + ".eyJ" + "b" * 10000,
+            "AIza" + "!" * 10000,
         ):
             # Measure regex work without charging time spent waiting for CPU on busy runners.
             started = time.thread_time()

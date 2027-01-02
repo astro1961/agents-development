@@ -33,9 +33,19 @@ _SECRET_NEEDLES = (
     "github_pat_",
     "akia",
     "asia",
+    "aiza",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "xapp-",
+    "eyj",
     "://",
     "-----begin ",
 )
+_TELEGRAM_TOKEN_PATTERN = r"(?-i:(?<![\w:])\d{8,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-]))"
+_TELEGRAM_TOKEN = re.compile(_TELEGRAM_TOKEN_PATTERN)
 SECRET = re.compile(
     r"(?im)"
     r"""\b\w+_agent_key['"]?[ \t]*[=:][ \t]*\S+|"""
@@ -57,6 +67,10 @@ SECRET = re.compile(
     r"|(?<!\w)(?:sk-|nvapi-|tvly-)[a-z0-9_-]{8}"
     r"|(?-i:(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}))"
     r"|(?-i:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)"
+    r"|(?-i:(?<!\w)AIza[0-9A-Za-z_-]{25,})"
+    r"|(?-i:(?<!\w)(?:xox[baprs]-[0-9A-Za-z-]{10,}|xapp-[0-9A-Za-z-]{15,}))"
+    r"|(?-i:(?<!\w)eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-]))"
+    r"|" + _TELEGRAM_TOKEN_PATTERN + r""
     r"|(?:https?|ftps?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|"
     r"amqps?|smtps?|ssh|ldaps?|sftp)://[^/\s:@?#]+:[^/\s@?#]+@"
     r"|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY"
@@ -66,7 +80,7 @@ SECRET = re.compile(
 def has_secret(text: str) -> bool:
     folded = text.casefold()
     if not any(needle in folded for needle in _SECRET_NEEDLES):
-        return False
+        return bool(":" in text and _TELEGRAM_TOKEN.search(text))
     return SECRET.search(text) is not None
 
 
