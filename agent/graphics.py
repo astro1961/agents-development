@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from .chart_image import chart_svg
+from .config import load_registry
 from .drawing import draw, parse_spec
 from .files import MAX_IMAGE_BYTES, Workspace
 from .image_generation import GenerationError, generate, validate_prompt
@@ -127,9 +128,20 @@ def validate_request(name: str, args: Arguments) -> None:
 
 
 class Graphics:
-    def __init__(self, workspace: Workspace, *, image_enabled: bool = True) -> None:
+    def __init__(
+        self,
+        workspace: Workspace,
+        *,
+        image_model: str | None = None,
+        image_enabled: bool | None = None,
+    ) -> None:
         self.workspace = workspace
-        self.image_enabled = image_enabled
+        if image_enabled is None:
+            self.image_enabled = True
+            self.image_model: str | None = image_model or load_registry().defaults.image_model
+        else:
+            self.image_enabled = image_enabled
+            self.image_model = image_model if image_enabled else None
 
     def compose(self, spec: dict[str, object], deadline: float) -> ET.Element:
         total = 0
@@ -229,6 +241,10 @@ class Graphics:
         )
         if not self.image_enabled or not has_magick():
             return local
+        registry = load_registry()
+        active_key = self.image_model or registry.defaults.image_model
+        active_cfg = registry.image_models.get(active_key)
+        ratios = active_cfg.aspect_ratios if active_cfg is not None else ("1:1",)
         cloud = Tool(
             ToolSpec(
                 "image_generate",
@@ -237,14 +253,10 @@ class Graphics:
                     "path": Parameter(description="Новый .png"),
                     "prompt": Parameter(description="Публичное описание"),
                     "aspect_ratio": Parameter(
-                        "str",
-                        "Соотношение сторон из поддерживаемых моделью (например 1:1, 16:9)",
+                        "enum",
+                        f"Соотношение сторон: {', '.join(ratios)}",
                         required=False,
-                    ),
-                    "provider": Parameter(
-                        "str",
-                        "Модель генерации из настроек",
-                        required=False,
+                        choices=ratios,
                     ),
                 },
                 mutating=True,

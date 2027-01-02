@@ -61,13 +61,16 @@ class Session:
         graphics = getattr(cap, "graphics", None)
         if graphics is None:
             return
-        enabled = (
-            has_magick()
-            and resolve_for_profile(self._profile.profile_id, self._profile.model_key) is not None
+        resolved = (
+            resolve_for_profile(self._profile.profile_id, self._profile.model_key)
+            if has_magick()
+            else None
         )
-        if graphics.image_enabled == enabled:
+        enabled = resolved is not None
+        if graphics.image_enabled == enabled and graphics.image_model == resolved:
             return
         graphics.image_enabled = enabled
+        graphics.image_model = resolved
         tools: list[Tool] = []
         for item in self.capabilities.values():
             tools.extend(item.tools())

@@ -193,12 +193,15 @@ class FilesCapability(Capability):
 
 class GraphicsCapability(Capability):
     def __init__(self, workspace: Workspace, profile: Profile | None = None) -> None:
-        has_model = (
-            resolve_for_profile(profile.profile_id, profile.model_key) is not None
-            if profile is not None
-            else bool(available_image_models())
+        if profile is not None:
+            selected = resolve_for_profile(profile.profile_id, profile.model_key)
+        else:
+            avail = available_image_models()
+            selected = avail[0] if avail else None
+        enabled = has_magick() and selected is not None
+        self.graphics = Graphics(
+            workspace, image_model=selected if enabled else None, image_enabled=enabled
         )
-        self.graphics = Graphics(workspace, image_enabled=has_magick() and has_model)
 
     def tools(self) -> tuple[Tool, ...]:
         return self.graphics.tools()

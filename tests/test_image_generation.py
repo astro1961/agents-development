@@ -545,3 +545,36 @@ aspect_ratios = ["1:1"]
         ):
             self.assertEqual(chat_loop(session, {}), 0)
         self.assertIn("magick", out_magick.getvalue().casefold())
+
+    def test_image_generate_schema_hides_provider_and_tracks_active_aspect_ratios(self) -> None:
+        from agent.storage import save_settings
+
+        with open_session(self.profile) as session:
+            spec = next(t for t in session.tools if t.name == "image_generate")
+            self.assertNotIn("provider", spec.parameters)
+            ar = spec.parameters["aspect_ratio"]
+            self.assertEqual(ar.kind, "enum")
+            self.assertEqual(ar.choices, ("1:1",))
+            self.assertNotIn("16:9", ar.description)
+
+            # LLM trying to pass provider or unsupported aspect_ratio is rejected before confirm().
+            approve = Mock(return_value=True)
+            bad_provider = ToolCall(
+                "image_generate", {"path": "a.png", "prompt": PROMPT, "provider": "gemini"}
+            )
+            bad_ratio = ToolCall(
+                "image_generate", {"path": "a.png", "prompt": PROMPT, "aspect_ratio": "16:9"}
+            )
+            model = Mock()
+            model.complete.side_effect = [bad_provider, bad_ratio, Answer("ок")]
+            run_task("нарисуй", session, model, approve=approve)
+            approve.assert_not_called()
+            self.transport.assert_not_called()
+
+            # Switching active image model updates aspect_ratio enum choices live.
+            save_settings(self.profile.profile_id, {"image_model": "gemini"})
+            session.sync_image_tool()
+            updated = next(t for t in session.tools if t.name == "image_generate")
+            self.assertEqual(
+                updated.parameters["aspect_ratio"].choices, ("1:1", "3:4", "4:3", "9:16", "16:9")
+            )

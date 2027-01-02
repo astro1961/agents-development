@@ -210,20 +210,17 @@ def run_task(
         if not isinstance(call.arguments, Mapping):
             return "Ошибка: аргументы инструмента должны быть объектом JSON."
         cleaned = clean_optional_args(spec, call.arguments)
-        if call.name == "image_generate":
-            resolved = resolve_for_profile(session.profile.profile_id, session.profile.model_key)
-            if resolved is None:
-                return "Ошибка: нет настроенной модели генерации изображений."
-            requested = cleaned.get("provider")
-            if requested is not None and requested != resolved:
-                return (
-                    f"Ошибка: активна модель генерации «{safe(resolved)}»; "
-                    "сменить её можно только через /image-model."
-                )
-            cleaned["provider"] = resolved
         call = replace(call, arguments=MappingProxyType(cleaned))
         try:
             tool = session.resolve(call)
+            if call.name == "image_generate":
+                resolved = resolve_for_profile(
+                    session.profile.profile_id, session.profile.model_key
+                )
+                if resolved is None:
+                    return "Ошибка: нет настроенной модели генерации изображений."
+                cleaned["provider"] = resolved
+                call = replace(call, arguments=MappingProxyType(cleaned))
             if call.name in IMAGE_TOOLS:
                 validate_request(call.name, call.arguments)
             return call, tool
