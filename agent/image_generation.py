@@ -74,6 +74,31 @@ def resolve_for_profile(profile_id: str, chat_model_key: str = "") -> str | None
     )
 
 
+def image_unavailable_reason(
+    profile_id: str, chat_model_key: str = "", *, magick_ok: bool = True
+) -> str:
+    """Return a concise explanation if image_generate is unavailable, or '' when ready."""
+    if not magick_ok:
+        return "не найдена утилита magick (ImageMagick 7)"
+    setting = load_settings(profile_id).get("image_model")
+    explicit = setting if isinstance(setting, str) and setting != "auto" else None
+    if (
+        resolve_image_model(settings_image_model=explicit, chat_model_key=chat_model_key)
+        is not None
+    ):
+        return ""
+    if explicit:
+        return f"для выбранной модели «{explicit}» нет ключа; проверьте ключи или /image-model auto"
+    registry = load_registry()
+    paid = [
+        key for key, cfg in registry.image_models.items() if not cfg.free and is_configured(key)
+    ]
+    if paid:
+        cmds = ", ".join(f"/image-model {key}" for key in paid)
+        return f"платная модель не выбирается автоматически; включить: {cmds}"
+    return "нет настроенных ключей для моделей изображений"
+
+
 def validate_prompt(args: Arguments) -> tuple[str, str, str]:
     prompt = text_arg(args, "prompt")
     if has_secret(prompt):

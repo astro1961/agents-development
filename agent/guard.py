@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from . import __version__
+from .graphics import has_magick
+from .image_generation import image_unavailable_reason
 from .observability import safe
 from .tools import IMAGE_TOOLS, ToolCall, ToolSpec
 
@@ -176,6 +178,22 @@ def build_system_prompt(session: "Session", *, final_only: bool = False) -> str:
         skill_text = session.skills.instructions().strip()
         if skill_text:
             parts.append(skill_text)
+
+    if (
+        "graphics" in session.capabilities
+        and session.profile.provider != "demo"
+        and not any(t.name == "image_generate" for t in session.active_tools())
+    ):
+        reason = image_unavailable_reason(
+            session.profile.profile_id,
+            session.profile.model_key,
+            magick_ok=has_magick(),
+        )
+        if reason:
+            parts.append(
+                f"Внешняя генерация изображений (image_generate) отключена: {reason}. "
+                "При просьбе сгенерировать картинку коротко объясни пользователю эту причину."
+            )
 
     if final_only:
         parts.append(

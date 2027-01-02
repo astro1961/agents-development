@@ -45,7 +45,12 @@ from .demo import DemoProvider
 from .graphics import has_magick
 from .guard import Deny, StepStatus, TaskEvents, approval_answer
 from .harness import Session
-from .image_generation import is_configured, resolve_image_model
+from .image_generation import (
+    available_image_models,
+    image_unavailable_reason,
+    is_configured,
+    resolve_image_model,
+)
 from .images import ImageRenderer
 from .llm import OpenAICompatibleProvider
 from .markdown import attach_images, render_markdown
@@ -838,10 +843,21 @@ class _ChatApp:
             self._say("  Локальный показ без сети и LLM")
             return
         self._show_reminders()
+        img_reason = ""
+        if "graphics" in self.session.capabilities:
+            saved_img = load_settings(self.session.profile.profile_id).get("image_model")
+            if available_image_models() or isinstance(saved_img, str):
+                img_reason = image_unavailable_reason(
+                    self.session.profile.profile_id,
+                    self.session.profile.model_key,
+                    magick_ok=has_magick(),
+                )
         if isinstance(self.view, Cockpit):
             tasks = self.session.capabilities.get("tasks")
             if isinstance(tasks, TasksCapability) and (agenda := tasks.tasks.startup_agenda()):
                 self._say(agenda)
+            if img_reason:
+                self._say(f"  Изображения: {img_reason}")
             return
         files_cap = self.session.capabilities.get("files")
         ws = getattr(files_cap, "workspace", None)
@@ -856,6 +872,8 @@ class _ChatApp:
             items.append("Память (/memory)")
         if self.session.web:
             items.append("Веб: готов" if _web_ready() else "Веб: tavily-search не найден")
+        if img_reason:
+            items.append(f"Изображения: {img_reason}")
         if self.cloud:
             items.append(f"Модели (/model {'|'.join(self.presets)})")
             items.append("Alt+Enter — перенос")

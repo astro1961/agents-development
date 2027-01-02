@@ -639,3 +639,48 @@ aspect_ratios = ["1:1"]
         bad_path.write_text(bad_params, encoding="utf-8")
         with self.assertRaises(ValueError):
             load_registry(bad_path)
+
+    def test_unavailable_image_generation_explained_in_prompt_and_banner(self) -> None:
+        from contextlib import redirect_stdout
+
+        from agent.chat import chat_loop
+        from agent.demo import DemoProvider
+
+        # 1. Only paid Gemini key configured: prompt and banner suggest /image-model gemini.
+        self.keys.side_effect = lambda url, name: "gem-key" if name == "GOOGLE_API_KEY" else ""
+        gemini_profile = replace(load_profile(model="gemini"), workspace=self.root)
+        with open_session(gemini_profile) as session:
+            self.assertNotIn("image_generate", {t.name for t in session.tools})
+            instructions = session.request("нарисуй кота").instructions
+            self.assertIn("/image-model gemini", instructions)
+            out = io.StringIO()
+            with (
+                patch("agent.chat._build_provider", return_value=DemoProvider()),
+                patch("sys.stdin", io.StringIO("/exit\n")),
+                redirect_stdout(out),
+            ):
+                self.assertEqual(chat_loop(session, {}), 0)
+            self.assertIn("/image-model gemini", out.getvalue())
+
+        # 2. Missing magick explains magick in prompt and banner.
+        self.keys.side_effect = lambda url, name: (
+            "a" * 32 if name.endswith("ACCOUNT_ID") else "test-credential"
+        )
+        with (
+            patch("agent.graphics.shutil.which", return_value=None),
+            open_session(gemini_profile) as session,
+        ):
+            self.assertIn("magick", session.request("нарисуй").instructions.casefold())
+            out_m = io.StringIO()
+            with (
+                patch("agent.chat._build_provider", return_value=DemoProvider()),
+                patch("sys.stdin", io.StringIO("/exit\n")),
+                redirect_stdout(out_m),
+            ):
+                self.assertEqual(chat_loop(session, {}), 0)
+            self.assertIn("magick", out_m.getvalue().casefold())
+
+        # 3. When image_generate IS available, no unavailability notice is injected.
+        with open_session(gemini_profile) as session:
+            self.assertIn("image_generate", {t.name for t in session.tools})
+            self.assertNotIn("отключена:", session.request("нарисуй").instructions)
